@@ -1,231 +1,299 @@
-//! HTTP 接口（协议 §2）：健康检查、配对、设备管理。WebSocket 在 [`crate::ws`]。
+//! HTTP 接口（协议 §3）：自身、配对、设备、登录、Team。WebSocket 在 [`crate::ws`]。
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::http::StatusCode;
 use axum::Json;
-use nion_agent_protocol::{now_ms, DeviceSummary, OWNER_ID};
-use serde::Deserialize;
-use serde_json::{json, Value};
+use nion_agent_protocol::crypto::{self, Role};
+use nion_agent_protocol::{
+    now_ms, Claimed, Devices, Health, JoinTeam, Me, Members, NewTeam, PairClaim, PairOffer, PutMe, Redeem,
+    Redeemed, ServerFrame, Team, TeamInvite, TeamRole, Teams, CLOSE_DEVICE_REMOVED, PAIR_OFFER_TTL_MS,
+    TEAM_INVITE_TTL_MS,
+};
 
-use crate::db::{Claim, DeviceRow};
-use crate::{display_pair_code, new_device_id, new_device_token, new_pair_code, normalize_pair_code, secret_eq, token_hash, AppState};
+use crate::auth::Auth;
+use crate::db::{ClaimOutcome, JoinOutcome, Principal};
+use crate::error::ApiError;
+use crate::AppState;
 
-/// 配对码有效期：10 分钟。
-const PAIR_TTL_MS: i64 = 10 * 60 * 1000;
+/// 解析请求体；格式不对回 400。
+fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
+    serde_json::from_slice(body).map_err(|_| ApiError::bad_request("bad_request"))
+}
 
-/// `pair/wait` 长轮询上限 50 秒（协议要求 ≤50s，留一点余量给反代超时）。
-const PAIR_WAIT_LIMIT: Duration = Duration::from_secs(50);
-
-/// `pair/wait` 轮询间隔。
-const PAIR_WAIT_POLL: Duration = Duration::from_millis(500);
-
-/// 统一的错误响应：状态码 + `{"error":"…"}`。
-pub struct ApiError(StatusCode, &'static str);
-
-impl ApiError {
-    /// 401：凭据无效。
-    fn unauthorized() -> ApiError {
-        ApiError(StatusCode::UNAUTHORIZED, "unauthorized")
+/// 要求调用者是手机；电脑调 user 端点回 403。
+fn require_user(principal: &Principal) -> Result<(), ApiError> {
+    match principal.role {
+        Role::User => Ok(()),
+        Role::Device => Err(ApiError::forbidden("forbidden")),
     }
 }
 
-impl IntoResponse for ApiError {
-    /// 错误体固定是 `{"error": code}`，客户端按 code 分支。
-    fn into_response(self) -> Response {
-        (self.0, Json(json!({"error": self.1}))).into_response()
+/// 要求调用者是电脑；手机调 device 端点回 403。
+fn require_device(principal: &Principal) -> Result<(), ApiError> {
+    match principal.role {
+        Role::Device => Ok(()),
+        Role::User => Err(ApiError::forbidden("forbidden")),
     }
 }
 
-/// 请求身份：owner 或已批准设备。
-#[derive(Debug, Clone)]
-pub enum Role {
-    Owner,
-    Device(DeviceRow),
-}
-
-impl Role {
-    /// 身份 id：owner 固定 `owner`，设备是自己的 `dev_…`。
-    pub fn id(&self) -> &str {
-        match self {
-            Role::Owner => OWNER_ID,
-            Role::Device(d) => &d.id,
-        }
+/// Team 端点共用的前置检查：没配 nion-auth 公钥回 404，未登录回 401；返回账号 id。
+fn require_login(state: &AppState, principal: &Principal) -> Result<String, ApiError> {
+    if state.config.auth_pubkey.is_none() {
+        return Err(ApiError::not_found("login_disabled"));
     }
+    principal.account_id.clone().ok_or_else(|| ApiError::unauthorized("login_required"))
 }
 
-/// 取 `Authorization: Bearer <凭据>`。
-fn bearer(headers: &HeaderMap) -> Option<&str> {
-    let value = headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?;
-    value.strip_prefix("Bearer ").map(|s| s.trim())
+/// principal 转成 `Me`，带上已登录账号。
+fn me_of(state: &AppState, principal: &Principal) -> Result<Me, ApiError> {
+    let account = match &principal.account_id {
+        Some(id) => state.db.account_by_id(id).map_err(ApiError::db)?,
+        None => None,
+    };
+    Ok(Me { id: principal.id.clone(), role: principal.role, box_pub: principal.box_pub.clone(), account })
 }
 
-/// 判定请求身份：owner 密钥或已批准设备凭据，其余一律 401。
-pub fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<Role, ApiError> {
-    let token = bearer(headers).ok_or_else(ApiError::unauthorized)?;
-    if secret_eq(token, &state.config.owner_secret) {
-        return Ok(Role::Owner);
+/// 给某 user 推一条设备上下线（presence 只发给 user）。
+fn presence(state: &AppState, user_id: &str, device: &str, online: bool) {
+    state.hub.push(user_id, ServerFrame::Presence { device: device.to_string(), online, at: now_ms() });
+}
+
+/// `GET /v2/health`：探活；`login` 表示是否配置了 nion-auth 公钥。
+pub async fn health(State(state): State<Arc<AppState>>) -> Json<Health> {
+    Json(Health {
+        ok: true,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        login: state.config.auth_pubkey.is_some(),
+    })
+}
+
+/// `PUT /v2/me`：登记 box 公钥（幂等，每次启动都可以重放）。背书不对回 400。
+pub async fn put_me(auth: Auth) -> Result<Json<Me>, ApiError> {
+    let body: PutMe = parse(&auth.body)?;
+    if !crypto::verify_box_sig(&auth.principal.sign_pub, &body.box_pub, &body.box_sig) {
+        return Err(ApiError::bad_request("bad_box_sig"));
     }
-    let device = state
+    let state = &auth.state;
+    state.db.set_box(&auth.principal.id, &body.box_pub, &body.box_sig).map_err(ApiError::db)?;
+    let principal = state
         .db
-        .device_by_token_hash(&token_hash(token))
-        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "db_error"))?
-        .filter(|d| d.approved)
-        .ok_or_else(ApiError::unauthorized)?;
-    Ok(Role::Device(device))
+        .principal_by_id(&auth.principal.id)
+        .map_err(ApiError::db)?
+        .expect("刚更新过的 principal 必然还在");
+    Ok(Json(me_of(state, &principal)?))
 }
 
-/// 按设备凭据查设备；未批准的也能查到（`pair/wait` 用）。
-fn device_from_token(state: &AppState, headers: &HeaderMap) -> Result<DeviceRow, ApiError> {
-    let token = bearer(headers).ok_or_else(ApiError::unauthorized)?;
-    state
-        .db
-        .device_by_token_hash(&token_hash(token))
-        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "db_error"))?
-        .ok_or_else(ApiError::unauthorized)
+/// `GET /v2/me`：自己的 id、角色、box 公钥与已登录账号。
+pub async fn get_me(auth: Auth) -> Result<Json<Me>, ApiError> {
+    Ok(Json(me_of(&auth.state, &auth.principal)?))
 }
 
-/// 让 owner 看到的设备摘要；在线状态取自连接表。
-fn summaries(state: &AppState) -> Result<Vec<DeviceSummary>, ApiError> {
-    let devices = state
-        .db
-        .list_devices()
-        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "db_error"))?;
-    Ok(devices.into_iter().map(|d| d.summary(state.hub.is_online(&d.id))).collect())
-}
-
-/// `GET /v1/health`：探活，不需要认证。
-pub async fn health() -> Json<Value> {
-    Json(json!({"ok": true, "version": env!("CARGO_PKG_VERSION")}))
-}
-
-/// `pair/start` 请求体。
-#[derive(Deserialize)]
-pub struct PairStartReq {
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub os: String,
-}
-
-/// `POST /v1/pair/start`：未配对设备自报门面，relay 发凭据 + 配对码。
-pub async fn pair_start(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<PairStartReq>,
-) -> Result<Json<Value>, ApiError> {
+/// `POST /v2/pair/offer`：设备拿到 10 分钟有效的扫码凭证。还没登记 box 公钥回 409。
+pub async fn pair_offer(auth: Auth) -> Result<Json<PairOffer>, ApiError> {
+    require_device(&auth.principal)?;
+    if auth.principal.box_pub.is_none() {
+        return Err(ApiError::conflict("no_box_key"));
+    }
     let now = now_ms();
-    let device_id = new_device_id();
-    let token = new_device_token();
-    let code = new_pair_code();
-    let expires_at = now + PAIR_TTL_MS;
-    // 名称/系统缺失时给个占位，保证 owner 的设备列表有东西可显示。
-    let name = if req.name.trim().is_empty() { "未命名设备".to_string() } else { req.name.trim().to_string() };
-    let os = if req.os.trim().is_empty() { "unknown".to_string() } else { req.os.trim().to_string() };
-    state
+    let expires_at = now + PAIR_OFFER_TTL_MS;
+    let pair_id = auth.state.db.create_offer(&auth.principal.id, now, expires_at).map_err(ApiError::db)?;
+    tracing::info!(device = %auth.principal.id, pair_id = %pair_id, "设备出示配对 offer");
+    Ok(Json(PairOffer { pair_id, expires_at }))
+}
+
+/// `POST /v2/pair/claim`：手机用 pair_id 绑定设备；转移时踢掉旧连接。
+pub async fn pair_claim(auth: Auth) -> Result<Json<Claimed>, ApiError> {
+    require_user(&auth.principal)?;
+    let body: PairClaim = parse(&auth.body)?;
+    let state = &auth.state;
+    match state.db.claim_offer(&body.pair_id, &auth.principal.id, now_ms()).map_err(ApiError::db)? {
+        ClaimOutcome::Ok { device, previous_owner } => {
+            if let Some(old) = &previous_owner {
+                // 转移：设备换主人，旧连接按 4403 关闭（daemon 清信任后等配对）。
+                tracing::info!(device = %device.id, from = %old, to = %auth.principal.id, "设备被转移");
+                state.hub.close(&device.id, CLOSE_DEVICE_REMOVED);
+            } else {
+                tracing::info!(device = %device.id, to = %auth.principal.id, "配对完成");
+            }
+            Ok(Json(Claimed { device: device.summary(state.hub.is_online(&device.id)) }))
+        }
+        ClaimOutcome::NotFound => Err(ApiError::not_found("not_found")),
+        ClaimOutcome::Expired => Err(ApiError::gone("expired")),
+        ClaimOutcome::Claimed => Err(ApiError::conflict("claimed")),
+        ClaimOutcome::DeviceLimit => Err(ApiError::conflict("device_limit")),
+    }
+}
+
+/// `GET /v2/devices`：手机看自己绑定的设备。
+pub async fn devices(auth: Auth) -> Result<Json<Devices>, ApiError> {
+    require_user(&auth.principal)?;
+    let state = &auth.state;
+    let devices = state.db.devices_of(&auth.principal.id).map_err(ApiError::db)?;
+    Ok(Json(Devices {
+        devices: devices.iter().map(|p| p.summary(state.hub.is_online(&p.id))).collect(),
+    }))
+}
+
+/// `DELETE /v2/devices/{id}`：手机解除绑定，设备的在线连接以 4403 关闭。
+pub async fn device_delete(Path(id): Path<String>, auth: Auth) -> Result<StatusCode, ApiError> {
+    require_user(&auth.principal)?;
+    let state = &auth.state;
+    if !state.db.unbind_owned(&id, &auth.principal.id).map_err(ApiError::db)? {
+        return Err(ApiError::not_found("not_found"));
+    }
+    state.hub.close(&id, CLOSE_DEVICE_REMOVED);
+    presence(state, &auth.principal.id, &id, false);
+    tracing::info!(device = %id, user = %auth.principal.id, "设备已解绑");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /v2/me/owner`：设备自己解绑（`nion-daemon unpair`）。
+pub async fn device_unpair(auth: Auth) -> Result<StatusCode, ApiError> {
+    require_device(&auth.principal)?;
+    let state = &auth.state;
+    let previous = state.db.unbind(&auth.principal.id).map_err(ApiError::db)?;
+    if let Some(old) = previous {
+        presence(state, &old, &auth.principal.id, false);
+    }
+    state.hub.close(&auth.principal.id, CLOSE_DEVICE_REMOVED);
+    tracing::info!(device = %auth.principal.id, "设备主动解绑");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /v2/login/redeem`：兑换 nion-auth 断言，把 principal 挂到 `(provider, subject)` 账号上。
+pub async fn redeem(auth: Auth) -> Result<Json<Redeemed>, ApiError> {
+    require_user(&auth.principal)?;
+    let state = &auth.state;
+    let Some(issuer) = &state.config.auth_pubkey else {
+        return Err(ApiError::not_found("login_disabled"));
+    };
+    let body: Redeem = parse(&auth.body)?;
+    let payload = match crypto::verify_assertion(issuer, &body.assertion, now_ms()) {
+        Ok(payload) => payload,
+        Err(crypto::AssertionError::Bad) => return Err(ApiError::bad_request("bad_assertion")),
+        Err(crypto::AssertionError::Expired) => return Err(ApiError::unauthorized("assertion_expired")),
+    };
+    if payload.principal != auth.principal.id {
+        return Err(ApiError::forbidden("principal_mismatch"));
+    }
+    if !state.db.record_jti(&payload.jti, payload.exp).map_err(ApiError::db)? {
+        return Err(ApiError::conflict("assertion_used"));
+    }
+    let account = state
         .db
-        .create_pairing(&device_id, &name, &os, &token_hash(&token), &code, expires_at, now)
-        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "db_error"))?;
-    tracing::info!(device = %device_id, "配对开始");
-    Ok(Json(json!({
-        "device_id": device_id,
-        "device_token": token,
-        "code": display_pair_code(&code),
-        "expires_at": expires_at,
-    })))
+        .upsert_account(&payload.provider, &payload.subject, &payload.display, now_ms())
+        .map_err(ApiError::db)?;
+    state.db.link_account(&auth.principal.id, Some(&account.id)).map_err(ApiError::db)?;
+    tracing::info!(you = %auth.principal.id, account = %account.id, "登录成功");
+    Ok(Json(Redeemed { account }))
 }
 
-/// `POST /v1/pair/wait`：长轮询直到 owner 批准、码过期或 50 秒超时。
-pub async fn pair_wait(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, ApiError> {
-    let device = device_from_token(&state, &headers)?;
-    let deadline = Instant::now() + PAIR_WAIT_LIMIT;
-    loop {
-        let Some(status) = state
-            .db
-            .pair_status(&device.id)
-            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "db_error"))?
-        else {
-            // 等待期间设备被 owner 删了，凭据随之失效。
-            return Err(ApiError::unauthorized());
-        };
-        if status.approved {
-            return Ok(Json(json!({"status": "approved"})));
-        }
-        if status.expires_at > 0 && now_ms() >= status.expires_at {
-            return Ok(Json(json!({"status": "expired"})));
-        }
-        if Instant::now() >= deadline {
-            return Ok(Json(json!({"status": "pending"})));
-        }
-        tokio::time::sleep(PAIR_WAIT_POLL).await;
-    }
+/// `POST /v2/logout`：principal 与账号脱钩（Team 立即不可见）。
+pub async fn logout(auth: Auth) -> Result<StatusCode, ApiError> {
+    require_user(&auth.principal)?;
+    auth.state.db.link_account(&auth.principal.id, None).map_err(ApiError::db)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
-/// `pair/claim` 请求体。
-#[derive(Deserialize)]
-pub struct ClaimReq {
-    #[serde(default)]
-    pub code: String,
+/// `GET /v2/teams`：调用者账号所在的 Team。
+pub async fn teams(auth: Auth) -> Result<Json<Teams>, ApiError> {
+    let account = require_login(&auth.state, &auth.principal)?;
+    let teams = auth.state.db.teams_of(&account).map_err(ApiError::db)?;
+    Ok(Json(Teams { teams }))
 }
 
-/// `POST /v1/pair/claim`：owner 输入配对码批准设备。
-pub async fn pair_claim(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(req): Json<ClaimReq>,
-) -> Result<Json<Value>, ApiError> {
-    let role = authenticate(&state, &headers)?;
-    if !matches!(role, Role::Owner) {
-        return Err(ApiError::unauthorized());
-    }
-    let code = normalize_pair_code(&req.code);
-    match state
+/// `POST /v2/teams`：建 Team，调用者为 owner。
+pub async fn team_create(auth: Auth) -> Result<Json<Team>, ApiError> {
+    let account = require_login(&auth.state, &auth.principal)?;
+    let body: NewTeam = parse(&auth.body)?;
+    let team = auth.state.db.create_team(&body.name, &account, now_ms()).map_err(ApiError::db)?;
+    tracing::info!(team = %team.id, account = %account, "Team 已创建");
+    Ok(Json(team))
+}
+
+/// 取调用者在 Team 里的角色：Team 不存在或不是成员都回 404。
+fn team_role(auth: &Auth, team_id: &str, account: &str) -> Result<TeamRole, ApiError> {
+    auth.state
         .db
-        .claim_code(&code, now_ms())
-        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "db_error"))?
-    {
-        Claim::Ok(device) => {
-            tracing::info!(device = %device.id, "配对完成");
-            Ok(Json(json!({"device": device.summary(false)})))
+        .member_role(team_id, account)
+        .map_err(ApiError::db)?
+        .ok_or_else(|| ApiError::not_found("not_found"))
+}
+
+/// 要求调用者是 Team 的 owner；非成员回 404，成员但不是 owner 回 403。
+fn require_team_owner(auth: &Auth, team_id: &str, account: &str) -> Result<(), ApiError> {
+    match team_role(auth, team_id, account)? {
+        TeamRole::Owner => Ok(()),
+        TeamRole::Member => Err(ApiError::forbidden("forbidden")),
+    }
+}
+
+/// `DELETE /v2/teams/{id}`：仅 owner；非成员回 404，成员但非 owner 回 403。
+pub async fn team_delete(Path(id): Path<String>, auth: Auth) -> Result<StatusCode, ApiError> {
+    let account = require_login(&auth.state, &auth.principal)?;
+    require_team_owner(&auth, &id, &account)?;
+    auth.state.db.delete_team(&id).map_err(ApiError::db)?;
+    tracing::info!(team = %id, account = %account, "Team 已删除");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /v2/teams/{id}/invites`：owner 生成 7 天内可多次使用的邀请链接。
+pub async fn team_invite(Path(id): Path<String>, auth: Auth) -> Result<Json<TeamInvite>, ApiError> {
+    let account = require_login(&auth.state, &auth.principal)?;
+    require_team_owner(&auth, &id, &account)?;
+    let now = now_ms();
+    let expires_at = now + TEAM_INVITE_TTL_MS;
+    let token = auth.state.db.create_invite(&id, now, expires_at).map_err(ApiError::db)?;
+    let url = format!("{}{}", auth.state.config.invite_base, token);
+    Ok(Json(TeamInvite { token, url, expires_at }))
+}
+
+/// `POST /v2/teams/join`：用邀请 token 加入，角色为 member。
+pub async fn team_join(auth: Auth) -> Result<Json<Team>, ApiError> {
+    let account = require_login(&auth.state, &auth.principal)?;
+    let body: JoinTeam = parse(&auth.body)?;
+    match auth.state.db.join_team(&body.token, &account, now_ms()).map_err(ApiError::db)? {
+        JoinOutcome::Ok(team) => {
+            tracing::info!(team = %team.id, account = %account, "加入 Team");
+            Ok(Json(team))
         }
-        Claim::Expired => Err(ApiError(StatusCode::GONE, "code_expired")),
-        Claim::NotFound => Err(ApiError(StatusCode::NOT_FOUND, "code_not_found")),
+        JoinOutcome::NotFound => Err(ApiError::not_found("not_found")),
+        JoinOutcome::Expired => Err(ApiError::gone("expired")),
+        JoinOutcome::AlreadyMember => Err(ApiError::conflict("already_member")),
     }
 }
 
-/// `GET /v1/devices`：owner 查看已配对设备。
-pub async fn devices(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, ApiError> {
-    let role = authenticate(&state, &headers)?;
-    if !matches!(role, Role::Owner) {
-        return Err(ApiError::unauthorized());
-    }
-    Ok(Json(json!({"devices": summaries(&state)?})))
+/// `GET /v2/teams/{id}/members`：成员都能看。
+pub async fn team_members(Path(id): Path<String>, auth: Auth) -> Result<Json<Members>, ApiError> {
+    let account = require_login(&auth.state, &auth.principal)?;
+    team_role(&auth, &id, &account)?;
+    let members = auth.state.db.members_of(&id).map_err(ApiError::db)?;
+    Ok(Json(Members { members }))
 }
 
-/// `DELETE /v1/devices/{id}`：删除设备，凭据立即失效，在线连接以 4403 关闭。
-pub async fn device_delete(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
+/// `DELETE /v2/teams/{id}/members/{account_id}`：owner 删别人、成员删自己；owner 删自己回 409。
+pub async fn team_remove_member(
+    Path((id, account_id)): Path<(String, String)>,
+    auth: Auth,
 ) -> Result<StatusCode, ApiError> {
-    let role = authenticate(&state, &headers)?;
-    if !matches!(role, Role::Owner) {
-        return Err(ApiError::unauthorized());
+    let account = require_login(&auth.state, &auth.principal)?;
+    match team_role(&auth, &id, &account)? {
+        TeamRole::Owner => {
+            if account_id == account {
+                return Err(ApiError::conflict("owner_cannot_leave"));
+            }
+            if !auth.state.db.remove_member(&id, &account_id).map_err(ApiError::db)? {
+                return Err(ApiError::not_found("not_found"));
+            }
+        }
+        TeamRole::Member => {
+            if account_id != account {
+                return Err(ApiError::forbidden("forbidden"));
+            }
+            auth.state.db.remove_member(&id, &account_id).map_err(ApiError::db)?;
+        }
     }
-    state
-        .db
-        .delete_device(&id)
-        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "db_error"))?;
-    // 先踢连接再返回：手机收到 204 时对端已经断开。
-    state.hub.close(&id, nion_agent_protocol::CLOSE_DEVICE_REMOVED);
-    tracing::info!(device = %id, "设备已删除");
     Ok(StatusCode::NO_CONTENT)
 }

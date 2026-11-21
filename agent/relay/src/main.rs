@@ -30,11 +30,11 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    // 只打长度，绝不把 owner 密钥写进日志。
     tracing::info!(
         bind = %config.bind,
         db = %config.db_path,
-        owner_secret_len = config.owner_secret.len(),
+        login = config.auth_pubkey.is_some(),
+        invite_base = %config.invite_base,
         "nion-relay 启动"
     );
     let bind = config.bind.clone();

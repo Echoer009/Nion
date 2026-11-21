@@ -1,21 +1,21 @@
-//! WebSocket 通道（协议 §3）：认证、hello、幂等 send、按 seq 补发、ack、presence、心跳。
+//! WebSocket 通道（协议 §6）：认证、hello、幂等 send、按 seq 补发、ack、presence、心跳。
+//!
+//! 认证在升级前完成（[`crate::auth::Auth`]），失败直接 401、不升级。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
-use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
-use nion_agent_protocol::{
-    now_ms, ClientFrame, ServerFrame, MAX_FRAME_BYTES, OWNER_ID,
-};
+use nion_agent_protocol::crypto::Role;
+use nion_agent_protocol::{now_ms, ClientFrame, DeviceSummary, ServerFrame, MAX_FRAME_BYTES};
 
-use crate::db::SendOutcome;
+use crate::auth::Auth;
+use crate::db::{Outgoing, Principal, SendOutcome};
+use crate::error::ApiError;
 use crate::hub::{channel, Out};
-use crate::http::{authenticate, ApiError, Role};
 use crate::AppState;
 
 /// 心跳间隔：每 25 秒发一次 WS ping。
@@ -27,70 +27,62 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// 心跳检查的节拍；5 秒一次足够细，也不会空转。
 const TICK: Duration = Duration::from_secs(5);
 
-/// 超限帧的关闭码（协议 §3：单帧 ≤ 1 MiB）。
+/// 超限帧的关闭码（协议 §6：单帧 ≤ 1 MiB）。
 const CLOSE_TOO_BIG: u16 = 1009;
 
-/// 底层允许的最大帧（比协议上限宽 3 倍，好让超限由我们自己以 1009 关闭，而不是底层直接断）。
+/// 底层允许的最大帧（比协议上限宽 4 倍，好让超限由我们自己以 1009 关闭，而不是底层直接断）。
 const SOCKET_FRAME_CEILING: usize = MAX_FRAME_BYTES * 4;
 
-/// `GET /v1/ws`：先认证（未批准设备 401），再升级为 WebSocket。
-pub async fn upgrade(
-    ws: WebSocketUpgrade,
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Result<impl IntoResponse, ApiError> {
-    let role = authenticate(&state, &headers)?;
+/// `GET /v2/ws`：认证（失败 401）后升级为 WebSocket。
+pub async fn upgrade(ws: WebSocketUpgrade, auth: Auth) -> Result<impl IntoResponse, ApiError> {
     Ok(ws
         .max_frame_size(SOCKET_FRAME_CEILING)
         .max_message_size(SOCKET_FRAME_CEILING)
-        .on_upgrade(move |socket| run(socket, state, role)))
+        .on_upgrade(move |socket| run(socket, auth.state, auth.principal)))
 }
 
 /// 一条连接的生命周期：注册 → hello → 补发积压 → 收发循环 → 注销。
-pub async fn run(socket: WebSocket, state: Arc<AppState>, role: Role) {
+pub async fn run(socket: WebSocket, state: Arc<AppState>, principal: Principal) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = channel();
-    let id = role.id().to_string();
-    let device = match &role {
-        Role::Device(d) => Some(d.id.clone()),
-        Role::Owner => None,
-    };
+    let id = principal.id.clone();
+    let owner = principal.owner_id.clone();
     // 先记下进入前的在线状态，才能判断这次是不是"刚上线"，避免重复推 presence。
     let was_online = state.hub.is_online(&id);
     let generation = state.hub.register(&id, tx);
 
-    // hello 必须是连接成功后的第一帧。
     let last_id = match state.db.sender_max_id(&id) {
-        Ok(v) => v,
+        Ok(value) => value,
         Err(e) => {
-            tracing::error!(identity = %id, error = %e, "读取已接受的最大 id 失败");
-            disconnect(&state, &id, generation, device.as_deref());
+            tracing::error!(you = %id, error = %e, "读取已接受的最大 id 失败");
+            disconnect(&state, &id, generation, owner.as_deref());
             return;
         }
     };
-    let hello = match &role {
-        Role::Owner => ServerFrame::Hello { you: id.clone(), last_id, devices: Some(device_summaries(&state)) },
-        Role::Device(_) => ServerFrame::Hello { you: id.clone(), last_id, devices: None },
-    };
+    // hello 必须是连接成功后的第一帧；user 的 hello 带设备列表。
+    let devices = (principal.role == Role::User).then(|| device_summaries(&state, &id));
+    let hello = ServerFrame::Hello { you: id.clone(), last_id, devices };
     if !write_frame(&mut sink, &hello).await {
-        disconnect(&state, &id, generation, device.as_deref());
+        disconnect(&state, &id, generation, owner.as_deref());
         return;
     }
 
-    if let Some(dev) = &device {
+    if principal.role == Role::Device {
         let at = now_ms();
-        if let Err(e) = state.db.touch_device(dev, at) {
-            tracing::error!(device = %dev, error = %e, "写入 last_seen 失败");
+        if let Err(e) = state.db.touch_last_seen(&id, at) {
+            tracing::error!(device = %id, error = %e, "写入 last_seen 失败");
         }
-        if !was_online {
-            state.hub.push(OWNER_ID, ServerFrame::Presence { device: dev.clone(), online: true, at });
+        if let Some(user) = &owner {
+            if !was_online {
+                state.hub.push(user, ServerFrame::Presence { device: id.clone(), online: true, at });
+            }
         }
     }
 
     // 连上先按 seq 补发所有未确认的消息。
     let mut sent_up_to = 0u64;
     if !flush(&mut sink, &state, &id, &mut sent_up_to).await {
-        disconnect(&state, &id, generation, device.as_deref());
+        disconnect(&state, &id, generation, owner.as_deref());
         return;
     }
 
@@ -114,7 +106,7 @@ pub async fn run(socket: WebSocket, state: Arc<AppState>, role: Role) {
                     }
                     Some(Out::Close(code)) => {
                         close_with(&mut sink, code).await;
-                        // 被顶掉（4409）时，连接表里已经是新连接，注销不能误删它。
+                        // 被顶掉（4409）或踢掉时连接表里可能已是别的连接，注销不能误删它。
                         state.hub.unregister(&id, generation);
                         return;
                     }
@@ -129,7 +121,7 @@ pub async fn run(socket: WebSocket, state: Arc<AppState>, role: Role) {
                             close_with(&mut sink, CLOSE_TOO_BIG).await;
                             break;
                         }
-                        handle_text(&mut sink, &state, &role, &text).await;
+                        handle_text(&mut sink, &state, &principal, &text).await;
                     }
                     Some(Ok(Message::Binary(_))) => {
                         // 协议只用文本帧；二进制帧不计业务，但算作连接还活着。
@@ -159,81 +151,90 @@ pub async fn run(socket: WebSocket, state: Arc<AppState>, role: Role) {
         }
     }
 
-    disconnect(&state, &id, generation, device.as_deref());
+    disconnect(&state, &id, generation, owner.as_deref());
 }
 
-/// 连接收尾：注销连接表，设备离线时给 owner 推 presence，并记录 last_seen。
-fn disconnect(state: &AppState, id: &str, generation: u64, device: Option<&str>) {
+/// 连接收尾：注销连接表；设备下线时通知它的 user 并记录 last_seen。
+fn disconnect(state: &AppState, id: &str, generation: u64, owner: Option<&str>) {
     let removed = state.hub.unregister(id, generation);
-    if let Some(dev) = device {
-        let at = now_ms();
-        if let Err(e) = state.db.touch_device(dev, at) {
-            tracing::error!(device = %dev, error = %e, "写入 last_seen 失败");
-        }
-        // 只有这条连接确实是当前登记的那条时才宣布离线（被顶掉时新连接还在线）。
-        if removed {
-            state.hub.push(OWNER_ID, ServerFrame::Presence { device: dev.to_string(), online: false, at });
-        }
+    let Some(owner) = owner else { return };
+    let at = now_ms();
+    if let Err(e) = state.db.touch_last_seen(id, at) {
+        tracing::error!(device = %id, error = %e, "写入 last_seen 失败");
+    }
+    // 只有这条连接确实是当前登记的那条时才宣布离线（被顶掉时新连接还在线）。
+    if removed {
+        state.hub.push(owner, ServerFrame::Presence { device: id.to_string(), online: false, at });
     }
 }
 
-/// 处理一帧客户端文本；未知/畸形帧直接忽略（向前兼容）。
-async fn handle_text(sink: &mut SplitSink<WebSocket, Message>, state: &Arc<AppState>, role: &Role, text: &str) {
+/// 处理一帧客户端文本；畸形帧直接忽略（向前兼容）。
+async fn handle_text(sink: &mut SplitSink<WebSocket, Message>, state: &Arc<AppState>, principal: &Principal, text: &str) {
     let frame = match serde_json::from_str::<ClientFrame>(text) {
         Ok(frame) => frame,
         Err(e) => {
-            tracing::warn!(you = %role.id(), error = %e, "无法解析的信封帧");
+            tracing::warn!(you = %principal.id, error = %e, "无法解析的信封帧");
             return;
         }
     };
     match frame {
         ClientFrame::Ack { seq } => {
-            if let Err(e) = state.db.ack(role.id(), seq) {
-                tracing::error!(you = %role.id(), seq, error = %e, "写入 ack 失败");
+            if let Err(e) = state.db.ack(&principal.id, seq) {
+                tracing::error!(you = %principal.id, seq, error = %e, "写入 ack 失败");
             }
         }
-        ClientFrame::Send { id, to, msg } => {
-            // §3.2 第 5 条：owner 只能发给已配对设备，device 只能发给 owner。
-            let allowed = match role {
-                Role::Owner => match state.db.device_by_id(&to) {
-                    Ok(Some(device)) => device.approved,
-                    Ok(None) => false,
-                    Err(e) => {
-                        tracing::error!(to = %to, error = %e, "查询收件人失败");
-                        false
-                    }
-                },
-                Role::Device(_) => to == OWNER_ID,
+        ClientFrame::Send { id, to, box_pub, ciphertext } => {
+            let allowed = match can_send(state, principal, &to) {
+                Ok(allowed) => allowed,
+                Err(e) => {
+                    // 查不到路由就不回话，客户端重连后会重发这一条。
+                    tracing::error!(you = %principal.id, to = %to, error = %e, "查询收件人失败");
+                    return;
+                }
             };
             if !allowed {
                 write_frame(sink, &ServerFrame::Rejected { id, error: "unknown_recipient".to_string() }).await;
                 return;
             }
-            match state.db.accept_send(role.id(), id, &to, now_ms(), &msg, state.config.queue_limit) {
+            let outgoing = Outgoing {
+                sender: &principal.id,
+                send_id: id,
+                to: &to,
+                at: now_ms(),
+                box_pub: box_pub.as_deref(),
+                ciphertext: &ciphertext,
+            };
+            match state.db.accept_send(&outgoing, state.config.queue_limit) {
                 Ok(SendOutcome::Duplicate) => {
                     // 重连后的重发：已经入过队，只回 accepted。
                     write_frame(sink, &ServerFrame::Accepted { id }).await;
                 }
-                Ok(SendOutcome::Enqueued) => {
+                Ok(SendOutcome::Enqueued(_)) => {
                     write_frame(sink, &ServerFrame::Accepted { id }).await;
                     state.hub.notify(&to);
                 }
                 Err(e) => {
                     // 入队失败就不回 accepted，发送方重连后会重发这一条。
-                    tracing::error!(you = %role.id(), id, to = %to, error = %e, "入队失败");
+                    tracing::error!(you = %principal.id, id, to = %to, error = %e, "入队失败");
                 }
             }
         }
     }
 }
 
+/// 协议 §6.2：user 只能发给自己绑定的设备，device 只能发给绑定它的 user。
+fn can_send(state: &AppState, principal: &Principal, to: &str) -> rusqlite::Result<bool> {
+    match principal.role {
+        Role::User => Ok(state
+            .db
+            .principal_by_id(to)?
+            .is_some_and(|peer| peer.role == Role::Device && peer.owner_id.as_deref() == Some(principal.id.as_str()))),
+        Role::Device => Ok(principal.owner_id.as_deref() == Some(to)),
+    }
+}
+
 /// 把接收方 `sent_up_to` 之后的积压按 seq 顺序发完；返回连接是否还活着。
-async fn flush(
-    sink: &mut SplitSink<WebSocket, Message>,
-    state: &Arc<AppState>,
-    id: &str,
-    sent_up_to: &mut u64,
-) -> bool {
+async fn flush(sink: &mut SplitSink<WebSocket, Message>, state: &Arc<AppState>, id: &str, sent_up_to: &mut u64) -> bool {
     let rows = match state.db.pending_rows(id, *sent_up_to) {
         Ok(rows) => rows,
         Err(e) => {
@@ -242,7 +243,17 @@ async fn flush(
         }
     };
     for row in rows {
-        let frame = ServerFrame::Deliver { seq: row.seq, from: row.sender, at: row.at, msg: row.msg };
+        let frame = match row.dropped {
+            Some(dropped) => ServerFrame::Gap { seq: row.seq, dropped },
+            None => ServerFrame::Deliver {
+                seq: row.seq,
+                from: row.from,
+                id: row.send_id,
+                at: row.at,
+                box_pub: row.box_pub,
+                ciphertext: row.ciphertext,
+            },
+        };
         if !write_frame(sink, &frame).await {
             return false;
         }
@@ -264,12 +275,12 @@ async fn close_with(sink: &mut SplitSink<WebSocket, Message>, code: u16) {
     let _ = sink.close().await;
 }
 
-/// owner hello 里带的设备列表（在线状态取自连接表）。
-fn device_summaries(state: &Arc<AppState>) -> Vec<nion_agent_protocol::DeviceSummary> {
-    match state.db.list_devices() {
-        Ok(devices) => devices.into_iter().map(|d| d.summary(state.hub.is_online(&d.id))).collect(),
+/// user hello 里带的设备列表（在线状态取自连接表）。
+fn device_summaries(state: &Arc<AppState>, user_id: &str) -> Vec<DeviceSummary> {
+    match state.db.devices_of(user_id) {
+        Ok(devices) => devices.iter().map(|p| p.summary(state.hub.is_online(&p.id))).collect(),
         Err(e) => {
-            tracing::error!(error = %e, "读取设备列表失败");
+            tracing::error!(user = %user_id, error = %e, "读取设备列表失败");
             Vec::new()
         }
     }

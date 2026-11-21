@@ -1,5 +1,6 @@
 # 生产 compose：容器加入 caddy 所在的 odysseia-guidance_bot_network，
-# 不映射宿主端口，只由 Caddy 通过 /agent/* 反代访问。
+# 不映射宿主端口，只由 Caddy 的 `handle_path /agent/*` 反代访问（/agent 前缀在 Caddy 侧剥掉，
+# 所以 relay 看到的是 /v2/...，签名里的 path 也是 /v2/...）。
 services:
   nion-relay:
     build: ./build
@@ -7,12 +8,14 @@ services:
     container_name: nion-relay
     restart: unless-stopped
     env_file:
+      # NION_RELAY_AUTH_PUBKEY / NION_RELAY_INVITE_BASE 从这里注入，见 .env.example。
       - .env
     environment:
       NION_RELAY_BIND: 0.0.0.0:8790
-      NION_RELAY_DB: /data/nion-relay.db
+      # v2 表结构，与 v1 的库文件分开（v1 数据作废，不迁移）。
+      NION_RELAY_DB: /data/nion-relay-v2.db
     volumes:
-      # sqlite 持久化：重建容器不丢设备与队列。
+      # sqlite 持久化：重建容器不丢 principal、配对与队列。
       - ./data:/data
     networks:
       - bot

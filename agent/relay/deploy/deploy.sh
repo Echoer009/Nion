@@ -3,7 +3,8 @@
 #
 # 首次部署时先手工准备（一次性的）：
 #   ssh <host> "mkdir -p /root/nion-relay/data && chmod 700 /root/nion-relay"
-#   ssh <host> "printf '%s' '<32 字节随机串>' > /root/nion-relay/.env && chmod 600 /root/nion-relay/.env"
+#   ssh <host> "cp /root/nion-relay/.env.example /root/nion-relay/.env && chmod 600 /root/nion-relay/.env"
+#   # 再按需填 NION_RELAY_AUTH_PUBKEY（不填就没有登录与 Team）
 set -euo pipefail
 
 HOST="${NION_RELAY_HOST:-echonion}"
@@ -18,14 +19,14 @@ ssh "$HOST" "mkdir -p '$DEST/build' '$DEST/data' && chmod 700 '$DEST'"
 rsync -az --delete --exclude target "$ROOT/agent/protocol/" "$HOST:$DEST/build/protocol/"
 rsync -az --delete --exclude target "$ROOT/agent/relay/" "$HOST:$DEST/build/relay/"
 scp -q "$HERE/Cargo.toml" "$HERE/Dockerfile" "$HERE/.dockerignore" "$HOST:$DEST/build/"
-scp -q "$HERE/compose.yaml" "$HOST:$DEST/compose.yaml"
+scp -q "$HERE/compose.yaml" "$HERE/.env.example" "$HOST:$DEST/"
 
 ssh "$HOST" "cd '$DEST' && docker compose up -d --build"
 
-echo "等待健康检查：$BASE_URL/v1/health"
+echo "等待健康检查：$BASE_URL/v2/health"
 for _ in $(seq 1 30); do
-    if curl -fsS "$BASE_URL/v1/health" >/dev/null 2>&1; then
-        curl -fsS "$BASE_URL/v1/health"
+    if curl -fsS "$BASE_URL/v2/health" >/dev/null 2>&1; then
+        curl -fsS "$BASE_URL/v2/health"
         echo
         exit 0
     fi

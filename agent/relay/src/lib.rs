@@ -1,9 +1,11 @@
-//! nion-relay：Super Agent 的存储转发中继（HTTP 配对接口 + WebSocket 通道）。
+//! nion-relay：Super Agent 的存储转发中继（HTTP 接口 + WebSocket 通道），协议 v2。
 //!
-//! 只解析信封（`send` / `ack`），业务消息原样透传。线协议见 `docs/super-agent/protocol.md`。
+//! relay 靠签名认人、按绑定关系路由，只转发密文。线协议见 `docs/super-agent/protocol.md`。
 
+pub mod auth;
 pub mod config;
 pub mod db;
+pub mod error;
 pub mod hub;
 pub mod http;
 pub mod ws;
@@ -12,86 +14,39 @@ use std::sync::Arc;
 
 use axum::routing::{delete, get, post};
 use axum::Router;
-use rand::rngs::OsRng;
-use rand::RngCore;
-use sha2::{Digest, Sha256};
 
 use crate::config::Config;
 use crate::db::Db;
 use crate::hub::Hub;
 
-/// 全局状态：DB、在线连接表、配置（含 owner 密钥）。
+/// 全局状态：DB、在线连接表、配置。
 pub struct AppState {
+    /// sqlite 持久层。
     pub db: Db,
+    /// 在线连接表。
     pub hub: Hub,
+    /// 运行配置。
     pub config: Config,
 }
 
 /// 构造全部 HTTP 路由；测试和 `main` 用同一份。
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
-        .route("/v1/health", get(http::health))
-        .route("/v1/pair/start", post(http::pair_start))
-        .route("/v1/pair/wait", post(http::pair_wait))
-        .route("/v1/pair/claim", post(http::pair_claim))
-        .route("/v1/devices", get(http::devices))
-        .route("/v1/devices/{id}", delete(http::device_delete))
-        .route("/v1/ws", get(ws::upgrade))
+        .route("/v2/health", get(http::health))
+        .route("/v2/me", get(http::get_me).put(http::put_me))
+        .route("/v2/me/owner", delete(http::device_unpair))
+        .route("/v2/pair/offer", post(http::pair_offer))
+        .route("/v2/pair/claim", post(http::pair_claim))
+        .route("/v2/devices", get(http::devices))
+        .route("/v2/devices/{id}", delete(http::device_delete))
+        .route("/v2/login/redeem", post(http::redeem))
+        .route("/v2/logout", post(http::logout))
+        .route("/v2/teams", get(http::teams).post(http::team_create))
+        .route("/v2/teams/join", post(http::team_join))
+        .route("/v2/teams/{id}", delete(http::team_delete))
+        .route("/v2/teams/{id}/invites", post(http::team_invite))
+        .route("/v2/teams/{id}/members", get(http::team_members))
+        .route("/v2/teams/{id}/members/{account_id}", delete(http::team_remove_member))
+        .route("/v2/ws", get(ws::upgrade))
         .with_state(state)
-}
-
-/// 设备凭据的 SHA-256 十六进制摘要（relay 只存摘要，不存原文）。
-pub fn token_hash(token: &str) -> String {
-    let digest = Sha256::digest(token.as_bytes());
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
-}
-
-/// 生成 `dev_` + 12 位小写字母数字的设备 id。
-pub fn new_device_id() -> String {
-    let mut buf = [0u8; 12];
-    OsRng.fill_bytes(&mut buf);
-    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-    let suffix: String = buf.iter().map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char).collect();
-    format!("dev_{suffix}")
-}
-
-/// 生成 `devtok_` + 32 位随机字母数字的设备凭据。
-pub fn new_device_token() -> String {
-    let mut buf = [0u8; 32];
-    OsRng.fill_bytes(&mut buf);
-    const ALPHABET: &[u8] =
-        b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    let suffix: String = buf.iter().map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char).collect();
-    format!("devtok_{suffix}")
-}
-
-/// 生成 8 位配对码（无歧义字母表），返回内部形式（无横线）。
-pub fn new_pair_code() -> String {
-    let mut buf = [0u8; 8];
-    OsRng.fill_bytes(&mut buf);
-    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    buf.iter().map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char).collect()
-}
-
-/// 把内部配对码渲染成 `XXXX-XXXX`。
-pub fn display_pair_code(code: &str) -> String {
-    format!("{}-{}", &code[..4], &code[4..])
-}
-
-/// 归一化用户输入的配对码：去横线与空格、转大写。
-pub fn normalize_pair_code(input: &str) -> String {
-    input.chars().filter(|c| *c != '-' && !c.is_whitespace()).flat_map(|c| c.to_uppercase()).collect()
-}
-
-/// 常量时间比较，避免用响应耗时逐字节猜 owner 密钥。
-pub fn secret_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
