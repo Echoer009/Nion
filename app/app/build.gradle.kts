@@ -12,8 +12,8 @@ android {
         applicationId = "com.echonion.nion"
         minSdk = 26
         targetSdk = 36
-        versionCode = 26
-        versionName = "0.9.4"
+        versionCode = 27
+        versionName = "1.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

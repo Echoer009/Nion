@@ -111,7 +111,7 @@ private fun deviceNotFound(devices: List<AgentDevice>, deviceId: String): String
         for (d in devices) {
             put(JSONObject().apply {
                 put("id", d.id)
-                put("name", d.name)
+                put("name", d.displayName())
                 put("online", d.online)
             })
         }
@@ -165,8 +165,9 @@ object AgentDevicesTool : Tool {
             for (device in api.devices.value) {
                 put(JSONObject().apply {
                     put("id", device.id)
-                    put("name", device.name)
-                    put("os", device.os)
+                    put("name", device.displayName())
+                    // 系统决定 cwd 路径大小写敏感与否，只在 device.info 里
+                    put("os", device.info?.os.orEmpty())
                     put("online", device.online)
                     put("last_seen", device.lastSeen ?: JSONObject.NULL)
                     // 只把 ready 的 agent 给模型，未就绪的（没装 / initialize 失败）不暴露
@@ -230,7 +231,7 @@ object AgentWorkersTool : Tool {
         val deviceId = params.optString("device_id", "")
         val includeEnded = params.optBoolean("include_ended", false)
         // 设备 id → 名字，用于把 device 名一并给模型（它要告诉用户"派给了哪台设备"）
-        val deviceNames = api.devices.value.associate { it.id to it.name }
+        val deviceNames = api.devices.value.associate { it.id to it.displayName() }
 
         val workers = api.workers.value
             .filter { deviceId.isEmpty() || it.deviceId == deviceId }
@@ -338,22 +339,22 @@ object AgentSpawnTool : Tool {
         // 校验 1：agent 必须在该设备上 ready（daemon 没报过 device.info 时也拦下，让模型等设备上线）
         val info = device.info
             ?: return JSONObject().apply {
-                put("error", "设备「${device.name}」还没上报过信息（没连上 relay），现在不知道上面有哪些 agent；" +
+                put("error", "设备「${device.displayName()}」还没上报过信息（没连上 relay），现在不知道上面有哪些 agent；" +
                     "等它上线，或换一台设备")
             }.toString()
         val readyAgents = info.agents.filter { it.ready }
         if (readyAgents.none { it.id == agentId }) {
             return JSONObject().apply {
-                put("error", "设备「${device.name}」上没有就绪的 agent「$agentId」，可用的是 " +
+                put("error", "设备「${device.displayName()}」上没有就绪的 agent「$agentId」，可用的是 " +
                     readyAgents.joinToString(", ") { it.id }.ifEmpty { "无（这台设备暂时不能派活）" })
                 put("ready_agents", stringArray(readyAgents.map { it.id }))
             }.toString()
         }
 
         // 校验 2：cwd 必须在 roots 之下（daemon 会再校验一次，这里提前让模型改）
-        if (!isCwdUnderRoots(cwd, info.roots, device.os)) {
+        if (!isCwdUnderRoots(cwd, info.roots, info.os)) {
             return JSONObject().apply {
-                put("error", "cwd「$cwd」不在设备「${device.name}」允许的根目录下，roots 是 " +
+                put("error", "cwd「$cwd」不在设备「${device.displayName()}」允许的根目录下，roots 是 " +
                     info.roots.joinToString(", ").ifEmpty { "空（这台设备没配 roots，不能派活）" })
                 put("roots", stringArray(info.roots))
             }.toString()
@@ -379,7 +380,7 @@ object AgentSpawnTool : Tool {
 
         return JSONObject().apply {
             put("worker_id", workerId)
-            put("device", device.name)
+            put("device", device.displayName())
             put("agent", agentId)
             put("cwd", cwd)
             put("title", title)

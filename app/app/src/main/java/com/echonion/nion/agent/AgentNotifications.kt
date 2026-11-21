@@ -70,9 +70,9 @@ object AgentNotifications {
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
-            .setContentIntent(openAppIntent(context, notificationId(permission.workerId, permission.requestId)))
+            .setContentIntent(openAppIntent(context, permissionId(permission.workerId, permission.requestId)))
             .build()
-        manager(context).notify(notificationId(permission.workerId, permission.requestId), notification)
+        manager(context).notify(permissionId(permission.workerId, permission.requestId), notification)
     }
 
     /**
