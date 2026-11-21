@@ -1,14 +1,20 @@
 //! `nion-daemon`：手机上的伙伴当 Router，本机 agent 当 Worker。
 //!
-//! 子命令：`pair`（配对）/ `run`（常驻）/ `install` / `uninstall`（开机自启）/ `status`（自检）。
+//! 子命令：`pair`（扫码配对）/ `unpair`（解绑）/ `run`（常驻）/ `install` / `uninstall`（开机自启）/
+//! `status`（自检）。
 
 mod acp;
 mod agents;
-mod banner;
+mod api;
+mod ask;
 mod config;
 mod hub;
+mod identity;
 mod pair;
+mod pairpage;
 mod process;
+mod qr;
+mod registry;
 mod relay;
 mod service;
 mod store;
@@ -16,7 +22,7 @@ mod worker;
 
 use std::sync::Arc;
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use tokio::sync::mpsc;
 
@@ -35,22 +41,25 @@ struct Cli {
 /// 子命令。
 #[derive(Subcommand, Debug)]
 enum Cmd {
-    /// 与手机配对：打印配对码，批准后把凭据写进配置
+    /// 扫码配对：打印二维码并在浏览器打开本地配对页
     Pair {
-        /// relay 基址，例如 https://echonion.org/agent
+        /// 已经配对时只打印信任的 user id 后退出（安装脚本用）
         #[arg(long)]
-        relay: String,
-        /// 设备显示名（默认用主机名）
-        #[arg(long)]
-        name: Option<String>,
+        if_unpaired: bool,
     },
+    /// 解除与本机的手机绑定（relay 与本地同时清掉）
+    Unpair,
     /// 常驻运行：连 relay，按协议驱动本机 agent
     Run,
-    /// 注册开机自启
-    Install,
+    /// 注册开机自启（重复执行 = 刷新服务定义并重启）
+    Install {
+        /// relay 基址，例如 https://echonion.org/agent（默认 echonion）
+        #[arg(long)]
+        relay: Option<String>,
+    },
     /// 取消开机自启
     Uninstall,
-    /// 打印配置、探测到的 agent 与本地 Worker
+    /// 打印身份、配对状态与识别到的 agent
     Status,
 }
 
@@ -61,31 +70,34 @@ fn main() -> Result<()> {
         .build()?;
     runtime.block_on(async move {
         match cli.command {
-            Cmd::Pair { relay, name } => pair::run(&relay, name).await,
+            Cmd::Pair { if_unpaired } => pair::run(if_unpaired).await,
+            Cmd::Unpair => pair::unpair().await,
             Cmd::Run => run_daemon().await,
-            Cmd::Install => service::install(),
+            Cmd::Install { relay } => service::install(relay.as_deref()),
             Cmd::Uninstall => service::uninstall(),
             Cmd::Status => service::status().await,
         }
     })
 }
 
-/// `run`：装配持久化、Hub 与 relay 客户端，常驻到进程退出。
+/// `run`：装配身份、持久化、Hub 与 relay 客户端，常驻到进程退出。
 async fn run_daemon() -> Result<()> {
     let cfg = Config::load()?;
-    if cfg.device_token.is_empty() {
-        bail!("还没配对：先运行 nion-daemon pair --relay <url>");
-    }
+    let identity = Arc::new(identity::load_or_create()?);
     eprintln!(
-        "[daemon] 启动 nion-daemon {}（{}，relay {}）",
+        "[daemon] 启动 nion-daemon {}（{}，relay {}，设备 {}）",
         env!("CARGO_PKG_VERSION"),
         config::os_name(),
-        cfg.base_url()
+        cfg.base_url(),
+        identity.id()
     );
 
     let store = Arc::new(Store::open(&Config::db_path())?);
+    if store.trust()?.is_none() {
+        eprintln!("[daemon] 还没配对：另开一个终端运行 nion-daemon pair 扫码");
+    }
     let (wake_tx, wake_rx) = mpsc::unbounded_channel();
-    let ctx = Arc::new(Ctx::new(cfg, store, wake_tx));
+    let ctx = Arc::new(Ctx::new(cfg, store, identity, wake_tx));
     let hub = Arc::new(Hub::new(ctx.clone()));
 
     // 上次没跑完的 Worker：能恢复的等下次发言恢复会话，不能恢复的标 failed。

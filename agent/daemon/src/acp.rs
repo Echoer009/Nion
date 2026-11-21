@@ -19,6 +19,15 @@ use crate::process;
 /// stderr 只保留最后这么多行。
 const STDERR_LINES: usize = 20;
 
+/// ACP `initialize` 的参数：只声明 `elicitation.form` 能力，不提供 fs / terminal
+/// （协议 §8.2）。agent 只有在看到 elicitation 能力时才会向用户提问。
+pub fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": 1,
+        "clientCapabilities": {"elicitation": {"form": {}}},
+    })
+}
+
 /// 一条解析后的 JSON-RPC 消息（请求 / 通知 / 响应统一表示）。
 #[derive(Debug, Clone)]
 pub struct Incoming {

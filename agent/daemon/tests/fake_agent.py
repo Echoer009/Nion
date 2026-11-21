@@ -10,6 +10,7 @@
   load        同 ok，但 initialize 声明 loadSession=true 并接受 session/load
   slow        同 ok，但先睡 0.4 秒（给测试留出“排队一条消息”的窗口）
   child       prompt 时再起一个长命子进程并把 pid 写进 GRANDCHILD_PID_FILE（测进程树清理）
+  ask         prompt 时发 elicitation/create 向用户提问，收到回答后把 action/content 回显
 """
 
 import json
@@ -114,6 +115,50 @@ def handle_prompt(request):
         chunk("agent_message_chunk", "做完了")
         send({"jsonrpc": "2.0", "id": prompt_id(request), "result": {"stopReason": "end_turn"}})
         return
+
+    if MODE == "ask":
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 901,
+                "method": "elicitation/create",
+                "params": {
+                    "sessionId": SESSION,
+                    "mode": "form",
+                    "message": "agent 想确认几个问题",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {
+                            "q1": {
+                                "type": "string",
+                                "title": "用哪个方案",
+                                "enum": ["方案甲", "方案乙"],
+                                "default": "方案甲",
+                            },
+                            "q1__other": {"type": "string", "title": "其他（自己填）"},
+                            "q2": {"type": "string", "title": "补充说明"},
+                        },
+                    },
+                },
+            }
+        )
+        while True:
+            line = sys.stdin.readline()
+            if not line:
+                sys.exit(0)
+            msg = json.loads(line)
+            if msg.get("id") == 901 and "method" not in msg:
+                outcome = msg.get("result") or {}
+                action = outcome.get("action")
+                content = outcome.get("content") or {}
+                chunk(
+                    "agent_message_chunk",
+                    "action=%s content=%s"
+                    % (action, json.dumps(content, ensure_ascii=False, sort_keys=True)),
+                )
+                reason = "cancelled" if action == "cancel" else "end_turn"
+                send({"jsonrpc": "2.0", "id": prompt_id(request), "result": {"stopReason": reason}})
+                return
 
     if MODE == "permission":
         send(

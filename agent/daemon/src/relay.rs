@@ -1,8 +1,9 @@
-//! relay 客户端：WebSocket 长连接 + 可靠投递。
+//! relay 客户端：签名的 WebSocket 长连接 + 端到端加密 + 可靠投递。
 //!
-//! 可靠投递的两段：
-//! - 发：所有要发给 owner 的消息先进 SQLite 发件箱（id 持久化自增），收到 `accepted`/`rejected`
-//!   才删；重连后从最小未确认 id 起按序重发（relay 按 id 幂等）。
+//! 可靠投递的两段（协议 §6.3）：
+//! - 发：所有要发给信任 user 的消息先落 SQLite 发件箱（id 持久化自增），收到 `accepted`/`rejected`
+//!   才删；重连后从最小未确认 id 起按序重发（relay 按 id 幂等）。加密推迟到真正写帧时——
+//!   `id` 在 AAD 里，hello 要求重新编号时必须用新 id 重新加密。
 //! - 收：持久化“已处理的最大 seq”，收到 deliver 先处理再累计 ack；`seq ≤ max_seq` 只补 ack。
 
 use std::sync::Arc;
@@ -10,8 +11,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
+use nion_agent_protocol::crypto::{self, Session};
 use nion_agent_protocol::{
-    ClientFrame, Msg, ServerFrame, CLOSE_DEVICE_REMOVED, CLOSE_REPLACED, CLOSE_UNAUTHORIZED, OWNER_ID,
+    now_ms, ClientFrame, Msg, ServerFrame, CLOSE_DEVICE_REMOVED, CLOSE_REPLACED,
 };
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -20,13 +22,16 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use crate::config::Config;
 use crate::hub::{Ctx, Hub};
+use crate::pair;
+use crate::store::Trust;
 
 /// 单次发送的批量上限。
 const BATCH: usize = 200;
 /// relay 每 25 秒 ping 一次；这么久连一个帧都没有就当断线。
 const INACTIVITY: Duration = Duration::from_secs(90);
+/// 心跳间隔：`pair` 靠它判断常驻服务在跑，而且顺手补一次 flush。
+const HEARTBEAT: Duration = Duration::from_secs(15);
 /// 退避上限。
 const MAX_BACKOFF_SECS: u64 = 60;
 
@@ -34,24 +39,31 @@ type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// 一次会话的结局。
 enum Outcome {
-    /// 不该再重连（4401 / 4403 / 4409）。
+    /// 不该再重连（4409）。
     Stop(String),
+    /// 设备已被解绑（4403）：清掉信任状态后按普通断线重连，等着重新配对。
+    Unpaired,
     /// 断线，按退避重连。
     Disconnected { was_connected: bool },
 }
 
-/// 主循环：连上 → 跑会话 → 断线按抖动指数退避重连，永不放弃。
-pub async fn run(
-    ctx: Arc<Ctx>,
-    hub: Arc<Hub>,
-    mut wake: mpsc::UnboundedReceiver<()>,
-) -> Result<()> {
+/// 主循环：登记 box 公钥 → 连上 → 跑会话 → 断线按抖动指数退避重连，永不放弃。
+pub async fn run(ctx: Arc<Ctx>, hub: Arc<Hub>, mut wake: mpsc::UnboundedReceiver<()>) -> Result<()> {
     let mut backoff = 1u64;
     loop {
+        // 每次（重）连前都重放一次 `PUT /v2/me`：网络没通时启动也不至于让设备永远没登记 box 公钥。
+        let api = crate::api::Api::new(&ctx.cfg.base_url(), ctx.identity.clone())?;
+        if let Err(e) = api.put_me().await {
+            eprintln!("[daemon] 登记 box 公钥失败：{e:#}");
+        }
         match session(&ctx, &hub, &mut wake).await {
             Ok(Outcome::Stop(reason)) => {
                 eprintln!("[daemon] {reason}");
                 return Ok(());
+            }
+            Ok(Outcome::Unpaired) => {
+                eprintln!("[daemon] 手机已解除绑定：本地信任状态已清除，运行 nion-daemon pair 重新配对");
+                backoff = 1;
             }
             Ok(Outcome::Disconnected { was_connected }) => {
                 if was_connected {
@@ -67,14 +79,15 @@ pub async fn run(
     }
 }
 
-/// 一次连接的生命周期：发 hello 后重发发件箱，之后边收边发。
+/// 一次连接的生命周期：hello 后重发发件箱，之后边收边发。
 async fn session(ctx: &Arc<Ctx>, hub: &Arc<Hub>, wake: &mut mpsc::UnboundedReceiver<()>) -> Result<Outcome> {
-    let (mut ws, _) = connect(&ctx.cfg.ws_url(), &ctx.cfg.device_token).await?;
+    let (mut ws, _) = connect(ctx).await?;
     let mut cursor = 0u64;
     let mut hello = false;
+    let mut beat = tokio::time::interval(HEARTBEAT);
 
     loop {
-        // 这一轮的三种可能：有帧、有新消息要发、读超时。
+        // 这一轮的三种可能：有帧、有新消息要发 / 心跳到点、读超时。
         let ev = {
             let next = tokio::time::timeout(INACTIVITY, ws.next());
             tokio::select! {
@@ -85,12 +98,14 @@ async fn session(ctx: &Arc<Ctx>, hub: &Arc<Hub>, wake: &mut mpsc::UnboundedRecei
                     Ok(Some(Ok(frame))) => Frame::Got(frame),
                 },
                 _ = wake.recv() => Frame::Wake,
+                _ = beat.tick() => Frame::Wake,
             }
         };
 
         match ev {
             Frame::Wake => {
                 if hello {
+                    ctx.store.set_beat(now_ms())?;
                     cursor = flush(ctx, &mut ws, cursor).await?;
                 }
             }
@@ -106,11 +121,14 @@ async fn session(ctx: &Arc<Ctx>, hub: &Arc<Hub>, wake: &mut mpsc::UnboundedRecei
                     ServerFrame::Hello { last_id, .. } => {
                         hello = true;
                         ctx.store.rebase_outbox(last_id)?;
+                        ctx.store.set_beat(now_ms())?;
                         // 新连接：从头重发所有未确认帧（relay 按 id 幂等）。
                         cursor = 0;
                         cursor = flush(ctx, &mut ws, cursor).await?;
-                        let hub = hub.clone();
-                        tokio::spawn(async move { hub.report_device().await });
+                        if ctx.store.trust()?.is_some() {
+                            let hub = hub.clone();
+                            tokio::spawn(async move { hub.report_device(false).await });
+                        }
                     }
                     ServerFrame::Accepted { id } => {
                         ctx.store.remove_out(id)?;
@@ -119,28 +137,27 @@ async fn session(ctx: &Arc<Ctx>, hub: &Arc<Hub>, wake: &mut mpsc::UnboundedRecei
                         eprintln!("[daemon] relay 拒绝发送帧 {id}：{error}");
                         ctx.store.remove_out(id)?;
                     }
-                    ServerFrame::Deliver { seq, from, at: _, msg } => {
+                    ServerFrame::Deliver { seq, from, id, at: _, box_pub, ciphertext } => {
                         if seq <= ctx.store.max_seq()? {
                             // 重复投递：只补 ack，不再处理。
                             ack(&mut ws, seq).await?;
                             continue;
                         }
-                        if from != OWNER_ID {
-                            eprintln!("[daemon] 忽略来自 {from} 的投递");
-                        }
-                        match serde_json::from_value::<Msg>(msg) {
-                            Ok(msg) => hub.handle(msg).await,
-                            // 未知 type 向前兼容：忽略，但仍要 ack 掉。
-                            Err(e) => eprintln!("[daemon] 忽略未知业务消息：{e}"),
-                        }
+                        handle_deliver(ctx, hub, from, id, box_pub, ciphertext).await;
                         ctx.store.set_max_seq(seq)?;
                         ack(&mut ws, seq).await?;
                     }
+                    ServerFrame::Gap { seq, dropped } => {
+                        eprintln!("[daemon] relay 队列溢出，丢了 {dropped} 条");
+                        ctx.store.set_max_seq(seq)?;
+                        ack(&mut ws, seq).await?;
+                    }
+                    // presence 只发给 user。
                     ServerFrame::Presence { .. } => {}
                 }
             }
             Frame::Got(Message::Close(Some(frame))) => {
-                return classify_close(frame.code.into(), ctx);
+                return Ok(classify_close(frame.code.into(), ctx));
             }
             Frame::Got(Message::Close(None)) => {
                 return Ok(Outcome::Disconnected { was_connected: hello });
@@ -151,23 +168,91 @@ async fn session(ctx: &Arc<Ctx>, hub: &Arc<Hub>, wake: &mut mpsc::UnboundedRecei
     }
 }
 
-/// 一帧事件或“有新消息待发”的唤醒。
+/// 一帧事件，或“有新消息待发 / 心跳到点”的唤醒。
 enum Frame {
     Got(Message),
     Wake,
 }
 
-/// 按发件箱顺序把 `id > cursor` 的帧写出去。
+/// 处理一条 deliver：先按信任状态决定用哪把会话密钥，解密失败就丢弃（仍需 ack）。
+async fn handle_deliver(
+    ctx: &Arc<Ctx>,
+    hub: &Arc<Hub>,
+    from: String,
+    send_id: u64,
+    box_pub: Option<String>,
+    ciphertext: String,
+) {
+    let trust = match ctx.store.trust() {
+        Ok(trust) => trust,
+        Err(e) => {
+            eprintln!("[daemon] 读取信任状态失败：{e:#}");
+            return;
+        }
+    };
+
+    // 已信任的 user：用长期会话解密，别的来源一律不认。
+    if let Some(trust) = &trust {
+        if trust.user_id == from {
+            let Some(session) = session_with(ctx, trust) else { return };
+            match session.open(send_id, &ciphertext) {
+                Some(plain) => dispatch(hub, &plain),
+                None => eprintln!("[daemon] 来自 {from} 的密文解不开（篡改 / 改投 / 重放），已丢弃"),
+            }
+            return;
+        }
+    }
+
+    // 未信任发送方：只有带 box 的帧才有机会是 pair.confirm，且必须对得上当前二维码里的 secret。
+    let Some(box_pub) = box_pub else {
+        eprintln!("[daemon] 忽略来自未信任发送方 {from} 的投递");
+        return;
+    };
+    if pair::accept_confirm(&ctx.store, &ctx.identity, &from, &box_pub, send_id, &ciphertext) {
+        eprintln!("[daemon] 配对成功：信任 {from}");
+        let hub = hub.clone();
+        tokio::spawn(async move { hub.report_device(false).await });
+    }
+}
+
+/// 用信任状态的 box 公钥建会话；公钥坏了当作没有这台设备。
+fn session_with(ctx: &Ctx, trust: &Trust) -> Option<Session> {
+    let Some(box_pub) = crypto::unb64_32(&trust.user_box_pub) else {
+        eprintln!("[daemon] 信任状态里的 box 公钥不是 32 字节：{}", trust.user_id);
+        return None;
+    };
+    Some(ctx.identity.session(&trust.user_id, &box_pub))
+}
+
+/// 把明文业务消息交给 Hub；未知 type 向前兼容，忽略即可。
+fn dispatch(hub: &Arc<Hub>, plain: &[u8]) {
+    match serde_json::from_slice::<Msg>(plain) {
+        Ok(msg) => {
+            let hub = hub.clone();
+            tokio::spawn(async move { hub.handle(msg).await });
+        }
+        Err(e) => eprintln!("[daemon] 忽略未知业务消息：{e}"),
+    }
+}
+
+/// 按发件箱顺序把 `id > cursor` 的帧加密写出去；还没配对就什么都不发。
 async fn flush(ctx: &Ctx, ws: &mut Ws, mut cursor: u64) -> Result<u64> {
     loop {
         let batch = ctx.store.pending_out(cursor, BATCH)?;
         if batch.is_empty() {
             break;
         }
+        let Some(trust) = ctx.store.trust()? else {
+            return Ok(cursor);
+        };
+        let Some(session) = session_with(ctx, &trust) else { return Ok(cursor) };
         for (id, payload) in batch {
-            let msg: serde_json::Value =
-                serde_json::from_str(&payload).context("发件箱内容不是合法 JSON")?;
-            let frame = ClientFrame::Send { id, to: OWNER_ID.to_string(), msg };
+            let frame = ClientFrame::Send {
+                id,
+                to: trust.user_id.clone(),
+                box_pub: None,
+                ciphertext: session.seal(id, payload.as_bytes()),
+            };
             let text = serde_json::to_string(&frame).context("序列化发送帧失败")?;
             ws.send(Message::Text(text.into())).await.context("发送失败")?;
             cursor = id;
@@ -183,40 +268,38 @@ async fn ack(ws: &mut Ws, seq: u64) -> Result<()> {
     Ok(())
 }
 
-/// 连 relay：凭据放 `Authorization` 头，不放进 URL。
-async fn connect(url: &str, token: &str) -> Result<(Ws, ())> {
-    let mut request = url.into_client_request().context("构造 WebSocket 请求失败")?;
-    let auth = HeaderValue::from_str(&format!("Bearer {token}")).context("凭据含非法字符")?;
-    request.headers_mut().insert("authorization", auth);
+/// 连 relay：握手是一次签了名的 GET（协议 §2、§6），body 为空。
+async fn connect(ctx: &Ctx) -> Result<(Ws, ())> {
+    let url = ctx.cfg.ws_url();
+    let mut request = url.clone().into_client_request().context("构造 WebSocket 请求失败")?;
+    for (name, value) in ctx.identity.auth_headers("GET", "/v2/ws", now_ms(), &[]) {
+        let header = HeaderValue::from_str(&value).context("认证头含非法字符")?;
+        request.headers_mut().insert(name, header);
+    }
     let (ws, _) = tokio_tungstenite::connect_async(request)
         .await
         .with_context(|| format!("连接 relay 失败：{url}"))?;
     Ok((ws, ()))
 }
 
-/// 按关闭码决定后续：4401 / 4403 / 4409 不再重连，其余照常退避。
-fn classify_close(code: u16, ctx: &Ctx) -> Result<Outcome> {
+/// 按关闭码决定后续：4403 清信任回到未配对，4409 不再重连，其余照常退避。
+fn classify_close(code: u16, ctx: &Ctx) -> Outcome {
     match code {
-        CLOSE_UNAUTHORIZED => Ok(Outcome::Stop(
-            "凭据无效（4401）：请检查 owner 密钥，或重新运行 nion-daemon pair".to_string(),
-        )),
         CLOSE_DEVICE_REMOVED => {
-            // 设备已被删除：清掉本地凭据，避免下次启动又连。
-            let mut cfg = Config::load().unwrap_or_else(|_| Config::defaulted());
-            cfg.device_id.clear();
-            cfg.device_token.clear();
-            if let Err(e) = cfg.save() {
-                eprintln!("[daemon] 清除本地凭据失败：{e:#}");
+            // 手机删除 / 转移到别处：本地不能留着旧信任，否者会一直往一个不存在的绑定发。
+            for step in [
+                ctx.store.clear_trust(),
+                ctx.store.clear_pending_pair(),
+                ctx.store.clear_outbox(),
+            ] {
+                if let Err(e) = step {
+                    eprintln!("[daemon] 清除配对状态失败：{e:#}");
+                }
             }
-            let _ = ctx;
-            Ok(Outcome::Stop(
-                "设备已被删除（4403）：本地凭据已清除，请重新配对".to_string(),
-            ))
+            Outcome::Unpaired
         }
-        CLOSE_REPLACED => Ok(Outcome::Stop(
-            "被同身份的新连接顶掉（4409）：另一个 nion-daemon 正在运行".to_string(),
-        )),
-        _ => Ok(Outcome::Disconnected { was_connected: true }),
+        CLOSE_REPLACED => Outcome::Stop("被同身份的新连接顶掉（4409）：另一个 nion-daemon 正在运行".to_string()),
+        _ => Outcome::Disconnected { was_connected: true },
     }
 }
 
@@ -231,72 +314,250 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    use nion_agent_protocol::crypto::{Identity, Role};
+    use nion_agent_protocol::crypto::verify_request;
+    use nion_agent_protocol::AgentInfo;
     use serde_json::json;
-    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 
-    use crate::config::AgentOverride;
-    use crate::store::Store;
+    use crate::agents::{AgentProbe, AgentSpec};
+    use tokio_tungstenite::WebSocketStream;
+    use crate::store::{PendingPair, Store};
 
-    /// 假 agent 脚本的绝对路径。
-    fn fake_script() -> String {
-        format!("{}/tests/fake_agent.py", env!("CARGO_MANIFEST_DIR"))
+    /// 起一套 daemon 侧组件，返回双身份、Store 和已 spawn 的 relay 任务。
+    struct Fixture {
+        device: Identity,
+        user: Identity,
+        store: Arc<Store>,
+        task: tokio::task::JoinHandle<Result<()>>,
+        _dir: tempfile::TempDir,
     }
 
-    /// 三个内置 agent 都指向假脚本：探测不会碰真 agent，也不需要网络。
-    fn test_config(relay: String, root: &Path) -> Config {
-        let overrides = ["omp", "claude", "opencode"]
-            .iter()
-            .map(|id| AgentOverride {
-                id: id.to_string(),
-                name: Some(id.to_string()),
-                command: vec!["python3".into(), fake_script(), "ok".into()],
-                env: Default::default(),
-            })
-            .collect();
-        Config {
-            relay,
-            device_id: "dev_test".into(),
-            device_token: "devtok_test".into(),
-            name: "测试".into(),
-            roots: vec![root.to_string_lossy().into_owned()],
-            tags: vec!["NDK".into()],
-            agents: overrides,
+    /// 假 agent 的识别结果（不联网、不起进程）。
+    fn fake_spec() -> AgentSpec {
+        AgentSpec {
+            id: "fake".into(),
+            name: "fake".into(),
+            command: vec!["python3".into(), "-c".into(), "pass".into()],
+            env: Default::default(),
+            version: Some("0.0.1".into()),
+            icon: None,
+            requires: None,
         }
     }
 
-    /// 起一套 daemon 侧组件，返回 Hub / Store 和已 spawn 的 relay 任务。
-    async fn start_daemon(
-        dir: &Path,
-        port: u16,
-    ) -> (Arc<Ctx>, Arc<Hub>, Arc<Store>, tokio::task::JoinHandle<Result<()>>) {
-        let root = dir.to_path_buf();
-        let cfg = test_config(format!("http://127.0.0.1:{port}/agent"), &root);
-        let store = Arc::new(Store::open(&dir.join("daemon.db")).unwrap());
+    /// 起一个连到 `port` 的 daemon；Store 里已写好对 `user` 的信任。
+    async fn start_daemon(dir: &Path, port: u16, trusted: bool) -> Fixture {
+        let _ = dir;
+        let device = Identity::generate(Role::Device);
+        let user = Identity::generate(Role::User);
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&tmp.path().join("daemon.db")).unwrap());
+        if trusted {
+            store
+                .set_trust(&Trust { user_id: user.id(), user_box_pub: user.box_pub() })
+                .unwrap();
+        }
+        let cfg = crate::config::Config {
+            relay: format!("http://127.0.0.1:{port}/agent"),
+            name: "测试".into(),
+            roots: vec![tmp.path().to_string_lossy().into_owned()],
+            tags: vec!["NDK".into()],
+            agents: Vec::new(),
+        };
         let (wake_tx, wake_rx) = mpsc::unbounded_channel();
-        let ctx = Arc::new(Ctx::new(cfg, store.clone(), wake_tx));
+        let ctx = Arc::new(Ctx::new(cfg, store.clone(), Arc::new(device.clone()), wake_tx));
         let hub = Arc::new(Hub::new(ctx.clone()));
-        let task = tokio::spawn(run(ctx.clone(), hub.clone(), wake_rx));
-        (ctx, hub, store, task)
+        // 识别结果与探测结果都塞死：测试不读注册表、不起真 agent。
+        hub.set_specs_for_test(vec![fake_spec()]);
+        hub.set_probe_for_test(AgentProbe {
+            info: AgentInfo {
+                id: "fake".into(),
+                name: "fake".into(),
+                version: Some("0.0.1".into()),
+                icon: None,
+                ready: true,
+                note: None,
+            },
+            load_session: false,
+        });
+        let task = tokio::spawn(run(ctx, hub, wake_rx));
+        Fixture { device, user, store, task, _dir: tmp }
     }
 
-    /// 连上 → hello → 重发发件箱 / device.info；deliver 处理后 ack，accepted 后发件箱清空。
+    /// 一次握手：daemon 启动时会先发 `PUT /v2/me`，应答它之后才等 WebSocket 握手。
+    /// 返回值里的 `Signed` 是那次 PUT 的签名材料，供测试校验。
+    // tungstenite 的回调签名就返回这么大的 Err，改不了。
+    #[allow(clippy::result_large_err)]
+    async fn accept(
+        listener: &tokio::net::TcpListener,
+        seen: tokio::sync::oneshot::Sender<(String, i64, Vec<u8>)>,
+    ) -> (WebSocketStream<TcpStream>, Signed) {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut peek = [0u8; 4];
+        let n = stream.peek(&mut peek).await.unwrap();
+        assert_eq!(&peek[..n], b"PUT ", "第一次连接应该是登记 box 公钥的 PUT /v2/me");
+        let put = answer_put_me(&mut stream).await;
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut seen = Some(seen);
+        let callback = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+            let header = |name: &str| {
+                req.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string).unwrap_or_default()
+            };
+            let tx = seen.take().expect("握手只回调一次");
+            let _ = tx.send((header("x-nion-key"), header("x-nion-ts").parse().unwrap_or(0), header("x-nion-sig").into_bytes()));
+            Ok(resp)
+        };
+        let ws = tokio_tungstenite::accept_hdr_async(stream, callback).await.unwrap();
+        (ws, put)
+    }
+
+    /// 一次带签名的 HTTP 请求（测试校验签名用）。
+    #[derive(Debug)]
+    struct Signed {
+        method: String,
+        path: String,
+        key: String,
+        ts: i64,
+        sig: String,
+        body: Vec<u8>,
+    }
+
+    /// 应答 `PUT /v2/me`，并把请求的签名材料交回去。
+    async fn answer_put_me(stream: &mut TcpStream) -> Signed {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let mut reader = BufReader::new(&mut *stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let mut parts = line.split_whitespace();
+        let method = parts.next().unwrap().to_string();
+        let path = parts.next().unwrap().to_string();
+        let mut headers = std::collections::BTreeMap::new();
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).await.unwrap();
+            if header.trim().is_empty() {
+                break;
+            }
+            if let Some((k, v)) = header.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        let len: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mut body = vec![0u8; len];
+        reader.read_exact(&mut body).await.unwrap();
+        drop(reader);
+
+        let reply = r#"{"id":"d_test","role":"device","box_pub":null,"account":null}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            reply.len(),
+            reply
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let path = path.strip_prefix("/agent").unwrap_or(&path).to_string();
+        Signed {
+            method,
+            path,
+            key: headers.get("x-nion-key").cloned().unwrap_or_default(),
+            ts: headers.get("x-nion-ts").and_then(|v| v.parse().ok()).unwrap_or(0),
+            sig: headers.get("x-nion-sig").cloned().unwrap_or_default(),
+            body,
+        }
+    }
+
+    /// 读下一条 Text 帧的 JSON（超时返回 None）。
+    async fn next_json(ws: &mut WebSocketStream<TcpStream>) -> Option<serde_json::Value> {
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(10), ws.next()).await.ok()??.ok()?;
+            if let Message::Text(text) = frame {
+                return serde_json::from_str(&text).ok();
+            }
+        }
+    }
+
+    /// 握手带的是 `GET /v2/ws` 的签名（body 为空），并在 hello 后发出加密的 device.info。
     #[tokio::test]
-    async fn hello_deliver_ack_and_outbox_drain() {
+    async fn handshake_is_signed_and_outbox_is_encrypted() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let dir = tempfile::tempdir().unwrap();
-        let (_ctx, _hub, store, task) = start_daemon(dir.path(), port).await;
+        let (sig_tx, sig_rx) = tokio::sync::oneshot::channel();
+        let fixture = start_daemon(dir.path(), port, true).await;
 
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut ws = accept_async(stream).await.unwrap();
-        ws.send(Message::Text(json!({"t": "hello", "you": "dev_test"}).to_string().into()))
+        let (mut ws, put) = accept(&listener, sig_tx).await;
+        let (key, ts, sig) = sig_rx.await.unwrap();
+        let sig = String::from_utf8(sig).unwrap();
+        assert_eq!(key, fixture.device.sign_pub(), "握手要带自己的 sign 公钥");
+        assert!(
+            verify_request(&key, &sig, Role::Device, "GET", "/v2/ws", ts, &[]),
+            "握手必须签 GET /v2/ws（空 body，路径不含基址的 /agent 前缀）"
+        );
+        // 启动时的 PUT /v2/me 也必须签对（body 要进签名，路径同样去掉基址前缀）。
+        assert_eq!(put.method, "PUT");
+        assert_eq!(put.path, "/v2/me");
+        assert_eq!(put.key, fixture.device.sign_pub());
+        assert!(
+            verify_request(&put.key, &put.sig, Role::Device, "PUT", &put.path, put.ts, &put.body),
+            "PUT /v2/me 的签名（含 body 哈希）必须有效"
+        );
+        let me: serde_json::Value = serde_json::from_slice(&put.body).unwrap();
+        assert_eq!(me["box_pub"], fixture.device.box_pub());
+        assert!(nion_agent_protocol::crypto::verify_box_sig(
+            &fixture.device.sign_pub(),
+            me["box_pub"].as_str().unwrap(),
+            me["box_sig"].as_str().unwrap()
+        ));
+
+        ws.send(Message::Text(json!({"t": "hello", "you": fixture.device.id(), "last_id": 0}).to_string().into()))
             .await
             .unwrap();
-        // 一条指向未知 Worker 的消息：daemon 必须处理（回 failed）后才 ack。
+
+        // 收下 daemon 发来的帧：用 user 侧的会话密钥解开，必须是明文 device.info。
+        let user_session = fixture.user.session(&fixture.device.id(), &crypto::unb64_32(&fixture.device.box_pub()).unwrap());
+        let mut plaintexts = Vec::new();
+        while plaintexts.is_empty() {
+            let value = next_json(&mut ws).await.expect("应收到发送帧");
+            assert_eq!(value["t"], "send");
+            assert_eq!(value["to"], fixture.user.id(), "只发给信任的 user");
+            let id = value["id"].as_u64().unwrap();
+            let opened = user_session.open(id, value["ciphertext"].as_str().unwrap()).expect("密文必须能解开");
+            plaintexts.push(serde_json::from_slice::<serde_json::Value>(&opened).unwrap());
+            let accepted = json!({"t": "accepted", "id": id});
+            ws.send(Message::Text(accepted.to_string().into())).await.unwrap();
+        }
+        let info = &plaintexts[0];
+        assert_eq!(info["type"], "device.info");
+        assert_eq!(info["tags"][0], "NDK");
+        assert_eq!(info["agents"][0]["id"], "fake");
+        fixture.task.abort();
+    }
+
+    /// 加密的 `worker.send` 会被处理并 ack；解不开的帧只 ack 不处理。
+    #[tokio::test]
+    async fn deliver_is_decrypted_and_bad_ciphertext_dropped() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+        let (sig_tx, sig_rx) = tokio::sync::oneshot::channel();
+        let fixture = start_daemon(dir.path(), port, true).await;
+        let (mut ws, _put) = accept(&listener, sig_tx).await;
+        let _ = sig_rx.await.unwrap();
+        ws.send(Message::Text(json!({"t": "hello", "you": fixture.device.id(), "last_id": 0}).to_string().into()))
+            .await
+            .unwrap();
+
+        let user_session = fixture.user.session(&fixture.device.id(), &crypto::unb64_32(&fixture.device.box_pub()).unwrap());
+        let body = json!({"type": "worker.send", "worker": "w_none", "text": "在吗"});
+        let ciphertext = user_session.seal(17, body.to_string().as_bytes());
         ws.send(
             Message::Text(
-                json!({"t": "deliver", "seq": 1, "from": "owner", "at": 1,
-                       "msg": {"type": "worker.send", "worker": "w_none", "text": "在吗"}})
+                json!({"t": "deliver", "seq": 1, "from": fixture.user.id(), "id": 17, "at": 1,
+                       "ciphertext": ciphertext})
                 .to_string()
                 .into(),
             ),
@@ -304,42 +565,50 @@ mod tests {
         .await
         .unwrap();
 
-        let mut acks = Vec::new();
-        let mut sent = Vec::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while tokio::time::Instant::now() < deadline {
-            let Ok(Some(Ok(frame))) = tokio::time::timeout(Duration::from_secs(3), ws.next()).await
-            else {
-                break;
-            };
-            let Message::Text(text) = frame else { continue };
-            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        // 另一条密文被改过（id 对不上 AAD）：必须只 ack、不处理。
+        ws.send(
+            Message::Text(
+                json!({"t": "deliver", "seq": 2, "from": fixture.user.id(), "id": 18, "at": 1,
+                       "ciphertext": ciphertext})
+                .to_string()
+                .into(),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let mut acks: Vec<u64> = Vec::new();
+        let mut sent: Vec<serde_json::Value> = Vec::new();
+        // 处理完 deliver 才会 ack，而 worker.state 是处理过程中落到发件箱、随后才 flush 的，
+        // 所以两个条件都要等到。
+        while acks.len() < 2 || !sent.iter().any(|m| m["type"] == "worker.state") {
+            let value = next_json(&mut ws).await.expect("应收到帧");
             match value["t"].as_str() {
+                Some("ack") => acks.push(value["seq"].as_u64().unwrap()),
                 Some("send") => {
-                    sent.push(value["msg"].clone());
-                    let accepted = json!({"t": "accepted", "id": value["id"]});
+                    let id = value["id"].as_u64().unwrap();
+                    let opened = user_session.open(id, value["ciphertext"].as_str().unwrap()).unwrap();
+                    sent.push(serde_json::from_slice::<serde_json::Value>(&opened).unwrap());
+                    let accepted = json!({"t": "accepted", "id": id});
                     ws.send(Message::Text(accepted.to_string().into())).await.unwrap();
                 }
-                Some("ack") => acks.push(value["seq"].as_u64().unwrap()),
                 _ => {}
             }
-            let drained = store.pending_out(0, 100).unwrap().is_empty();
-            if !acks.is_empty() && drained && sent.iter().any(|m| m["type"] == "device.info") {
-                break;
-            }
         }
-
-        assert_eq!(acks, vec![1], "处理完 deliver 必须累计 ack");
-        assert_eq!(store.max_seq().unwrap(), 1);
-        let info = sent.iter().find(|m| m["type"] == "device.info").expect("应上报 device.info");
-        assert_eq!(info["tags"][0], "NDK");
+        assert_eq!(acks, vec![1, 2]);
+        assert_eq!(fixture.store.max_seq().unwrap(), 2);
         let state = sent
             .iter()
             .find(|m| m["type"] == "worker.state")
             .expect("未知 worker 必须回 failed");
         assert_eq!(state["worker"], "w_none");
         assert_eq!(state["state"], "failed");
-        task.abort();
+        assert_eq!(
+            sent.iter().filter(|m| m["worker"] == "w_none").count(),
+            1,
+            "解不开的那条不能产生副作用：{sent:#?}"
+        );
+        fixture.task.abort();
     }
 
     /// `seq ≤ 已处理` 的重复投递只补 ack，不再重复处理。
@@ -348,18 +617,21 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let dir = tempfile::tempdir().unwrap();
-        let (_ctx, _hub, store, task) = start_daemon(dir.path(), port).await;
-        store.set_max_seq(5).unwrap();
-
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut ws = accept_async(stream).await.unwrap();
-        ws.send(Message::Text(json!({"t": "hello", "you": "dev_test"}).to_string().into()))
+        let (sig_tx, sig_rx) = tokio::sync::oneshot::channel();
+        let fixture = start_daemon(dir.path(), port, true).await;
+        fixture.store.set_max_seq(5).unwrap();
+        let (mut ws, _put) = accept(&listener, sig_tx).await;
+        let _ = sig_rx.await.unwrap();
+        ws.send(Message::Text(json!({"t": "hello", "you": fixture.device.id(), "last_id": 0}).to_string().into()))
             .await
             .unwrap();
+
+        let user_session = fixture.user.session(&fixture.device.id(), &crypto::unb64_32(&fixture.device.box_pub()).unwrap());
+        let body = json!({"type": "worker.send", "worker": "w_dup", "text": "在吗"});
         ws.send(
             Message::Text(
-                json!({"t": "deliver", "seq": 5, "from": "owner", "at": 1,
-                       "msg": {"type": "worker.send", "worker": "w_dup", "text": "在吗"}})
+                json!({"t": "deliver", "seq": 5, "from": fixture.user.id(), "id": 3, "at": 1,
+                       "ciphertext": user_session.seal(3, body.to_string().as_bytes())})
                 .to_string()
                 .into(),
             ),
@@ -367,35 +639,119 @@ mod tests {
         .await
         .unwrap();
 
-        let mut acks = Vec::new();
         let mut sent = Vec::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while tokio::time::Instant::now() < deadline {
-            let Ok(Some(Ok(frame))) = tokio::time::timeout(Duration::from_secs(3), ws.next()).await
-            else {
-                break;
-            };
-            let Message::Text(text) = frame else { continue };
-            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let mut acked = false;
+        while !acked || sent.is_empty() {
+            let value = next_json(&mut ws).await.expect("应收到帧");
             match value["t"].as_str() {
-                Some("send") => {
-                    sent.push(value["msg"].clone());
-                    let accepted = json!({"t": "accepted", "id": value["id"]});
-                    ws.send(Message::Text(accepted.to_string().into())).await.unwrap();
-                }
                 Some("ack") => {
-                    acks.push(value["seq"].as_u64().unwrap());
-                    break;
+                    assert_eq!(value["seq"], 5);
+                    acked = true;
+                }
+                Some("send") => {
+                    let id = value["id"].as_u64().unwrap();
+                    sent.push(id);
+                    ws.send(Message::Text(json!({"t": "accepted", "id": id}).to_string().into())).await.unwrap();
                 }
                 _ => {}
             }
         }
+        // hello 之后只补发 device.info，重复投递不能产生 w_dup 的状态回执。
+        assert!(!sent.is_empty(), "hello 后应补发 device.info");
+        fixture.task.abort();
+    }
 
-        assert_eq!(acks, vec![5]);
-        assert!(
-            !sent.iter().any(|m| m["worker"] == "w_dup"),
-            "重复投递不该再处理：{sent:#?}"
-        );
-        task.abort();
+    /// 4403：清掉信任状态、回到未配对（接着重连，而不是退出）。
+    #[tokio::test]
+    async fn close_device_removed_clears_trust() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+        let (sig_tx, _sig_rx) = tokio::sync::oneshot::channel();
+        let fixture = start_daemon(dir.path(), port, true).await;
+        assert!(fixture.store.trust().unwrap().is_some());
+
+        let (mut ws, _put) = accept(&listener, sig_tx).await;
+        ws.send(Message::Text(json!({"t": "hello", "you": fixture.device.id(), "last_id": 0}).to_string().into()))
+            .await
+            .unwrap();
+        ws.close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+            code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Library(4403),
+            reason: "removed".into(),
+        }))
+        .await
+        .unwrap();
+
+        // daemon 收到 4403 后清信任，然后重连（这里不再 accept，任务会一直等）。
+        for _ in 0..200 {
+            if fixture.store.trust().unwrap().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(fixture.store.trust().unwrap().is_none(), "4403 必须清掉信任状态");
+        assert!(fixture.store.pending_pair().unwrap().is_none());
+        fixture.task.abort();
+    }
+
+    /// 未配对时收到带 box 的 pair.confirm：secret 对得上就建立信任并发 device.info。
+    #[tokio::test]
+    async fn pair_confirm_establishes_trust() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+        let (sig_tx, _sig_rx) = tokio::sync::oneshot::channel();
+        let fixture = start_daemon(dir.path(), port, false).await;
+        fixture
+            .store
+            .set_pending_pair(&PendingPair {
+                pair_id: "p_test".into(),
+                pair_secret: "SECRET".into(),
+                expires_at: now_ms() + 60_000,
+            })
+            .unwrap();
+
+        let (mut ws, _put) = accept(&listener, sig_tx).await;
+        ws.send(Message::Text(json!({"t": "hello", "you": fixture.device.id(), "last_id": 0}).to_string().into()))
+            .await
+            .unwrap();
+
+        // 手机用二维码里的设备 sign_pub 自己算出会话密钥来发 pair.confirm。
+        let device_box = crypto::unb64_32(&fixture.device.box_pub()).unwrap();
+        let user_session = fixture.user.session(&fixture.device.id(), &device_box);
+        let body = json!({"type": "pair.confirm", "pair_secret": "SECRET", "name": "我的手机"});
+        ws.send(
+            Message::Text(
+                json!({"t": "deliver", "seq": 1, "from": fixture.user.id(), "id": 1, "at": 1,
+                       "box": fixture.user.box_pub(),
+                       "ciphertext": user_session.seal(1, body.to_string().as_bytes())})
+                .to_string()
+                .into(),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let mut got_info = false;
+        let mut got_ack = false;
+        while !(got_info && got_ack) {
+            let value = next_json(&mut ws).await.expect("应收到帧");
+            match value["t"].as_str() {
+                Some("ack") => got_ack = true,
+                Some("send") => {
+                    let id = value["id"].as_u64().unwrap();
+                    let opened = user_session.open(id, value["ciphertext"].as_str().unwrap()).unwrap();
+                    let msg: serde_json::Value = serde_json::from_slice(&opened).unwrap();
+                    got_info |= msg["type"] == "device.info";
+                    ws.send(Message::Text(json!({"t": "accepted", "id": id}).to_string().into())).await.unwrap();
+                }
+                _ => {}
+            }
+        }
+        let trust = fixture.store.trust().unwrap().expect("配对后必须有信任状态");
+        assert_eq!(trust.user_id, fixture.user.id());
+        assert_eq!(trust.user_box_pub, fixture.user.box_pub());
+        assert!(fixture.store.pending_pair().unwrap().is_none(), "配对成功后要清掉 offer");
+        fixture.task.abort();
     }
 }

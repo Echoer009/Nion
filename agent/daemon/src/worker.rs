@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-use nion_agent_protocol::{now_ms, BlockOp, EventKind, Msg, PermissionOption, PlanEntry, WorkerState};
+use nion_agent_protocol::{
+    now_ms, AskAnswer, AskQuestion, BlockOp, EventKind, Msg, PermissionOption, PlanEntry, WorkerState,
+};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -35,6 +37,8 @@ pub enum WorkerCmd {
     Send(String),
     /// 回答一次权限请求。
     Decide { request_id: String, option_id: String },
+    /// 回答一次提问（`None` 表示拒绝回答 → decline）。
+    Answer { request_id: String, answers: Option<Vec<AskAnswer>> },
     /// 取消当前这一轮。
     Cancel,
     /// 结束 Worker（杀进程树）。
@@ -53,6 +57,14 @@ struct Buf {
 struct PendingPerm {
     jsonrpc_id: Value,
     request_id: String,
+}
+
+/// 一个等待手机回答的 elicitation 请求。
+struct PendingAsk {
+    jsonrpc_id: Value,
+    request_id: String,
+    /// 请求里的 schema，回答时用它把 label 换回真正的值。
+    schema: Value,
 }
 
 /// 已发出、还没收到响应的请求。
@@ -81,6 +93,7 @@ pub struct Worker {
     inflight: HashMap<u64, Inflight>,
     next_req: u64,
     perm: Option<PendingPerm>,
+    ask: Option<PendingAsk>,
     buf: Option<Buf>,
     agent_block: Option<String>,
     thought_block: Option<String>,
@@ -105,6 +118,7 @@ impl Worker {
             inflight: HashMap::new(),
             next_req: 1,
             perm: None,
+            ask: None,
             buf: None,
             agent_block: None,
             thought_block: None,
@@ -153,6 +167,7 @@ impl Worker {
             WorkerCmd::Decide { request_id, option_id } => {
                 self.on_decide(&request_id, &option_id).await
             }
+            WorkerCmd::Answer { request_id, answers } => self.on_answer(&request_id, answers).await,
             WorkerCmd::Cancel => self.on_cancel().await,
             WorkerCmd::Stop => {
                 self.on_stop().await;
@@ -214,8 +229,7 @@ impl Worker {
         let mut conn = AcpChild::spawn(&self.spec, std::path::Path::new(&cwd)).await?;
 
         let id = self.next_req_id();
-        conn.request(id, "initialize", json!({"protocolVersion": 1, "clientCapabilities": {}}))
-            .await?;
+        conn.request(id, "initialize", crate::acp::initialize_params()).await?;
         conn.await_response(id, REQUEST_TIMEOUT).await?;
         self.conn = Some(conn);
 
@@ -287,7 +301,33 @@ impl Worker {
         }
     }
 
-    /// `worker.cancel`：撤掉待决权限，并给 agent 发 `session/cancel`。
+    /// `worker.answer`：把手机的回答填回 elicitation 的 content 回 accept；`answers=None` 回 decline。
+    async fn on_answer(&mut self, request_id: &str, answers: Option<Vec<AskAnswer>>) {
+        let Some(ask) = self.ask.take() else {
+            // 请求已失效（手机重试 / 迟到 / 已取消）：让手机收起这张提问卡。
+            self.emit_ask_resolved(request_id);
+            return;
+        };
+        if ask.request_id != request_id {
+            self.ask = Some(ask);
+            self.emit_ask_resolved(request_id);
+            return;
+        }
+        let response = match answers {
+            Some(answers) => json!({"action": "accept", "content": crate::ask::content(&ask.schema, &answers)}),
+            None => json!({"action": "decline"}),
+        };
+        if let Some(conn) = self.conn.as_mut() {
+            let _ = conn.respond_result(&ask.jsonrpc_id, response).await;
+        }
+        self.emit_ask_resolved(&ask.request_id);
+        if self.state == WorkerState::Waiting {
+            let next = if self.running { WorkerState::Running } else { WorkerState::Idle };
+            self.emit_state(next, None, None);
+        }
+    }
+
+    /// `worker.cancel`：撤掉待决的权限请求与提问，并给 agent 发 `session/cancel`。
     async fn on_cancel(&mut self) {
         if let Some(perm) = self.perm.take() {
             if let Some(conn) = self.conn.as_mut() {
@@ -297,6 +337,7 @@ impl Worker {
             }
             self.emit_resolved(&perm.request_id, None);
         }
+        self.cancel_ask().await;
         if self.running {
             if let (Some(conn), Some(session)) = (self.conn.as_mut(), self.row.session_id.clone()) {
                 let _ = conn.notify("session/cancel", json!({"sessionId": session})).await;
@@ -319,6 +360,7 @@ impl Worker {
             }
             self.emit_resolved(&perm.request_id, None);
         }
+        self.cancel_ask().await;
         self.flush_buf();
         self.row.queue.clear();
         self.close_conn();
@@ -332,6 +374,8 @@ impl Worker {
                 self.on_update(msg.params);
             } else if method == "session/request_permission" {
                 self.on_permission(msg.id, msg.params).await;
+            } else if method == "elicitation/create" {
+                self.on_elicitation(msg.id, msg.params).await;
             } else if let Some(id) = msg.id {
                 // fs/*、terminal/* 等一律不支持（clientCapabilities 是空的）。
                 if let Some(conn) = self.conn.as_mut() {
@@ -508,6 +552,47 @@ impl Worker {
         self.emit_state(WorkerState::Waiting, None, None);
     }
 
+    /// agent 请求用户回答（`elicitation/create`）→ `worker.ask`，等手机作答。
+    ///
+    /// 只处理 `mode:"form"`：schema 归一成题目列表，答案再按同一份 schema 填回 content。
+    async fn on_elicitation(&mut self, id: Option<Value>, params: Option<Value>) {
+        let Some(id) = id else { return };
+        let params = params.unwrap_or(Value::Null);
+        let message = params.get("message").and_then(Value::as_str).unwrap_or("agent 需要你确认一下");
+        let schema = params.get("requestedSchema").cloned().unwrap_or(Value::Null);
+        let questions: Vec<AskQuestion> = crate::ask::questions(&schema, message);
+        if questions.is_empty() {
+            // agent 发了没有可问字段的 schema（例如只有 mode:"url"）：回 decline，别让这一轮卡住。
+            if let Some(conn) = self.conn.as_mut() {
+                let _ = conn.respond_result(&id, json!({"action": "decline"})).await;
+            }
+            return;
+        }
+
+        self.flush_buf();
+        let request_id = match &id {
+            Value::String(s) => format!("ask_{s}"),
+            other => format!("ask_{other}"),
+        };
+        self.ask = Some(PendingAsk { jsonrpc_id: id, request_id: request_id.clone(), schema });
+        self.ctx.emit(&Msg::WorkerAsk {
+            worker: self.row.id.clone(),
+            request_id,
+            questions,
+            at: now_ms(),
+        });
+        self.emit_state(WorkerState::Waiting, None, None);
+    }
+
+    /// 撤掉待决的提问：回 `{"action":"cancel"}` 并让手机收起卡片。
+    async fn cancel_ask(&mut self) {
+        let Some(ask) = self.ask.take() else { return };
+        if let Some(conn) = self.conn.as_mut() {
+            let _ = conn.respond_result(&ask.jsonrpc_id, json!({"action": "cancel"})).await;
+        }
+        self.emit_ask_resolved(&ask.request_id);
+    }
+
     /// 追加一条流式碎片（同一块攒起来，到点或到 4 KB 才发）。
     fn push_chunk(&mut self, kind: EventKind, text: String) {
         if text.is_empty() {
@@ -586,6 +671,9 @@ impl Worker {
         self.fail_detail = Some(detail.clone());
         if let Some(perm) = self.perm.take() {
             self.emit_resolved(&perm.request_id, None);
+        }
+        if let Some(ask) = self.ask.take() {
+            self.emit_ask_resolved(&ask.request_id);
         }
         self.close_conn();
         self.row.queue.clear();
@@ -690,6 +778,14 @@ impl Worker {
         });
     }
 
+    /// 通知手机收起这张提问卡。
+    fn emit_ask_resolved(&self, request_id: &str) {
+        self.ctx.emit(&Msg::WorkerAskResolved {
+            worker: self.row.id.clone(),
+            request_id: request_id.to_string(),
+        });
+    }
+
     /// 通知手机撤掉权限卡片。
     fn emit_resolved(&self, request_id: &str, option_id: Option<String>) {
         self.ctx.emit(&Msg::WorkerPermissionResolved {
@@ -731,11 +827,18 @@ mod tests {
 
     use crate::agents::AgentSpec;
     use crate::config::Config;
-    use crate::store::Store;
+    use crate::store::{Store, Trust};
 
     /// 假 agent 脚本的绝对路径。
     fn fake_script() -> String {
         format!("{}/tests/fake_agent.py", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    /// Worker 测试用的设备身份（Worker 自己不碰网络，只需要一个 `Ctx`）。
+    fn test_identity() -> Arc<nion_agent_protocol::crypto::Identity> {
+        Arc::new(nion_agent_protocol::crypto::Identity::generate(
+            nion_agent_protocol::crypto::Role::Device,
+        ))
     }
 
     /// 一个跑起来的假 Worker（连同它的临时目录与数据库）。
@@ -759,21 +862,25 @@ mod tests {
         let root = dir.path().to_path_buf();
         let cfg = Config {
             relay: "http://127.0.0.1:9".into(),
-            device_id: "dev_test".into(),
-            device_token: "devtok_test".into(),
             name: "测试".into(),
             roots: vec![root.to_string_lossy().into_owned()],
             tags: Vec::new(),
             agents: Vec::new(),
         };
         let store = Arc::new(Store::open(&dir.path().join("daemon.db")).unwrap());
+        // 已配对：Worker 发的事件才会进发件箱。
+        store
+            .set_trust(&Trust { user_id: "u_test".into(), user_box_pub: "BOX".into() })
+            .unwrap();
         let (wake, _wake_rx) = mpsc::unbounded_channel();
-        let ctx = Arc::new(Ctx::new(cfg, store.clone(), wake));
+        let ctx = Arc::new(Ctx::new(cfg, store.clone(), test_identity(), wake));
         let spec = AgentSpec {
             id: "fake".into(),
             name: "fake".into(),
             command: vec!["python3".into(), fake_script(), mode.into()],
             env: Default::default(),
+            version: None,
+            icon: None,
             requires: None,
         };
         let row = WorkerRow {
@@ -988,16 +1095,18 @@ mod tests {
         let pid_file = dir.path().join("grandchild.pid");
         let cfg = Config {
             relay: "http://127.0.0.1:9".into(),
-            device_id: "dev_test".into(),
-            device_token: "devtok_test".into(),
             name: "测试".into(),
             roots: vec![root.to_string_lossy().into_owned()],
             tags: Vec::new(),
             agents: Vec::new(),
         };
         let store = Arc::new(Store::open(&dir.path().join("daemon.db")).unwrap());
+        // 已配对：Worker 发的事件才会进发件箱。
+        store
+            .set_trust(&Trust { user_id: "u_test".into(), user_box_pub: "BOX".into() })
+            .unwrap();
         let (wake, _wake_rx) = mpsc::unbounded_channel();
-        let ctx = Arc::new(Ctx::new(cfg, store.clone(), wake));
+        let ctx = Arc::new(Ctx::new(cfg, store.clone(), test_identity(), wake));
         let mut env = std::collections::BTreeMap::new();
         env.insert(
             "GRANDCHILD_PID_FILE".to_string(),
@@ -1008,6 +1117,8 @@ mod tests {
             name: "fake".into(),
             command: vec!["python3".into(), fake_script(), "child".into()],
             env,
+            version: None,
+            icon: None,
             requires: None,
         };
         let row = WorkerRow {
@@ -1063,6 +1174,93 @@ mod tests {
             .unwrap_or(false)
     }
 
+    /// `elicitation/create` → `worker.ask`；`worker.answer` 反向填 content 后 agent 收到 accept。
+    #[tokio::test]
+    async fn elicitation_becomes_ask_and_answer_fills_content() {
+        let f = start("ask").await;
+        f.send(WorkerCmd::Send("问一下".into()));
+
+        let msgs = wait_until(&f.store, "提问", |m| m.iter().any(|x| x["type"] == "worker.ask")).await;
+        let ask = msgs.iter().find(|m| m["type"] == "worker.ask").unwrap();
+        let questions = ask["questions"].as_array().unwrap();
+        assert_eq!(questions.len(), 2, "伴生字段不能单独成题：{ask}");
+        assert_eq!(questions[0]["id"], "q1");
+        assert_eq!(questions[0]["question"], "用哪个方案");
+        assert_eq!(questions[0]["options"].as_array().unwrap().len(), 2);
+        assert_eq!(questions[0]["recommended"], 0, "default 是方案甲");
+        assert_eq!(questions[1]["id"], "q2");
+        let request_id = ask["request_id"].as_str().unwrap().to_string();
+        // 提问期间 Worker 处于 waiting（手机据此把输入框挂成提问态）。
+        wait_until(&f.store, "waiting", |m| has_state(m, "waiting")).await;
+
+        f.send(WorkerCmd::Answer {
+            request_id: request_id.clone(),
+            answers: Some(vec![
+                AskAnswer {
+                    id: "q1".into(),
+                    selected: vec!["方案乙".into()],
+                    custom: None,
+                },
+                AskAnswer {
+                    id: "q2".into(),
+                    selected: Vec::new(),
+                    custom: Some("越快越好".into()),
+                },
+            ]),
+        });
+        let msgs = wait_until(&f.store, "idle", |m| has_state(m, "idle")).await;
+
+        let resolved = msgs
+            .iter()
+            .find(|m| m["type"] == "worker.ask_resolved")
+            .expect("回答完要收起提问卡");
+        assert_eq!(resolved["request_id"], request_id.as_str());
+        let agent = events(&msgs, "agent");
+        assert!(
+            agent[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("action=accept content={\"q1\": \"方案乙\", \"q2\": \"越快越好\"}"),
+            "{:?}",
+            agent[0]["text"]
+        );
+        assert_eq!(events(&msgs, "turn_end")[0]["text"], "end_turn");
+    }
+
+    /// `answers=null` → decline；`worker.cancel` → cancel（agent 那一轮以 cancelled 结束）。
+    #[tokio::test]
+    async fn declining_and_cancelling_asks_reach_the_agent() {
+        let f = start("ask").await;
+        f.send(WorkerCmd::Send("问一下".into()));
+        let msgs = wait_until(&f.store, "提问", |m| m.iter().any(|x| x["type"] == "worker.ask")).await;
+        let request_id = msgs
+            .iter()
+            .find(|m| m["type"] == "worker.ask")
+            .unwrap()["request_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        f.send(WorkerCmd::Answer { request_id, answers: None });
+        let msgs = wait_until(&f.store, "decline", |m| {
+            events(m, "agent").iter().any(|e| e["text"].as_str().unwrap_or("").contains("action=decline"))
+        })
+        .await;
+        assert!(msgs.iter().any(|m| m["type"] == "worker.ask_resolved"));
+        wait_until(&f.store, "idle", |m| has_state(m, "idle")).await;
+
+        // 第二轮：提问期间直接 cancel，agent 应该收到 action=cancel。
+        let f2 = start("ask").await;
+        f2.send(WorkerCmd::Send("再问一次".into()));
+        wait_until(&f2.store, "提问", |m| m.iter().any(|x| x["type"] == "worker.ask")).await;
+        f2.send(WorkerCmd::Cancel);
+        let msgs = wait_until(&f2.store, "cancel", |m| {
+            events(m, "agent").iter().any(|e| e["text"].as_str().unwrap_or("").contains("action=cancel"))
+        })
+        .await;
+        assert_eq!(events(&msgs, "turn_end")[0]["text"], "cancelled");
+        assert!(msgs.iter().any(|m| m["type"] == "worker.ask_resolved"));
+    }
+
     /// 真机冒烟（手动跑）：直接对 `omp acp` 说一句话，确认能拿到文本和 idle。
     #[tokio::test]
     #[ignore = "需要本机安装 omp，手动执行：cargo test -p nion-daemon smoke_real_omp -- --ignored --nocapture"]
@@ -1071,20 +1269,28 @@ mod tests {
         let root = dir.path().to_path_buf();
         let cfg = Config {
             relay: "http://127.0.0.1:9".into(),
-            device_id: "dev_smoke".into(),
-            device_token: "devtok_smoke".into(),
             name: "冒烟".into(),
             roots: vec![root.to_string_lossy().into_owned()],
             tags: Vec::new(),
             agents: Vec::new(),
         };
         let store = Arc::new(Store::open(&dir.path().join("daemon.db")).unwrap());
-        let (wake, _wake_rx) = mpsc::unbounded_channel();
-        let ctx = Arc::new(Ctx::new(cfg, store.clone(), wake));
-        let spec = crate::agents::builtin_specs(&Config::defaulted())
-            .into_iter()
-            .find(|s| s.id == "omp")
+        // 已配对：Worker 发的事件才会进发件箱。
+        store
+            .set_trust(&Trust { user_id: "u_test".into(), user_box_pub: "BOX".into() })
             .unwrap();
+        let (wake, _wake_rx) = mpsc::unbounded_channel();
+        let ctx = Arc::new(Ctx::new(cfg, store.clone(), test_identity(), wake));
+        // 冒烟只跑本机真的装了的 omp（内置补充表的启动方式就是 `omp acp`）。
+        let spec = AgentSpec {
+            id: "omp".into(),
+            name: "omp".into(),
+            command: vec!["omp".into(), "acp".into()],
+            env: Default::default(),
+            version: None,
+            icon: None,
+            requires: None,
+        };
         let row = WorkerRow {
             id: "w_smoke".into(),
             agent: "omp".into(),

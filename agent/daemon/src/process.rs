@@ -28,14 +28,18 @@ fn pathext() -> Vec<String> {
 
 /// 把命令名解析成真实路径：含路径分隔符就直接检查，否则按 PATH（Windows 还要按 PATHEXT）查找。
 pub fn resolve_program(name: &str) -> Option<PathBuf> {
+    find_in_path(name, &std::env::var_os("PATH")?)
+}
+
+/// 在给定的 PATH 串里找命令（agent 识别用临时 PATH 做测试，所以路径来源显式传入）。
+pub fn find_in_path(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
     let looks_like_path = name.contains('/') || (cfg!(windows) && name.contains('\\'));
     if looks_like_path {
         let p = PathBuf::from(name);
         return if p.is_file() { Some(p) } else { None };
     }
-    let path = std::env::var_os("PATH")?;
     let exts = pathext();
-    for dir in std::env::split_paths(&path) {
+    for dir in std::env::split_paths(path) {
         let direct = dir.join(name);
         if direct.is_file() {
             return Some(direct);

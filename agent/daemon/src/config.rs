@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 /// 默认 relay 地址（用户 VPS 上的部署）。
 pub const DEFAULT_RELAY: &str = "https://echonion.org/agent";
 
-/// `config.toml` 里的 `[[agents]]`：追加或覆盖内置 agent 表。
+/// `config.toml` 里的 `[[agents]]`：覆盖识别结果，或补上注册表里没有的 agent。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentOverride {
-    /// agent 标识，与内置表同 id 即覆盖，否则追加。
+    /// agent 标识，与识别结果同 id 即覆盖，否则追加。
     pub id: String,
     /// 显示名。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -25,17 +25,11 @@ pub struct AgentOverride {
     pub env: BTreeMap<String, String>,
 }
 
-/// daemon 的全部本地配置。
+/// daemon 的全部本地配置。身份密钥与信任状态不在这个文件里（见 `identity` 与 `store`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// relay 基址，例如 `https://echonion.org/agent`。
     pub relay: String,
-    /// 配对得到的设备 id（`dev_…`）。
-    #[serde(default)]
-    pub device_id: String,
-    /// 配对得到的设备凭据（`devtok_…`）。
-    #[serde(default)]
-    pub device_token: String,
     /// 设备显示名，手机会显示它。
     #[serde(default)]
     pub name: String,
@@ -45,7 +39,7 @@ pub struct Config {
     /// 用户自填的标签，例如 `["NDK", "签名 key"]`。
     #[serde(default)]
     pub tags: Vec<String>,
-    /// 追加或覆盖内置 agent 表。
+    /// 覆盖或追加 agent 识别结果。
     #[serde(default)]
     pub agents: Vec<AgentOverride>,
 }
@@ -85,17 +79,25 @@ impl Config {
         Self::dir().join("config.toml")
     }
 
-    /// SQLite 路径（发件箱、已处理 seq、Worker 状态）。
+    /// SQLite 路径（发件箱、已处理 seq、Worker 状态、信任状态）。
     pub fn db_path() -> PathBuf {
         Self::dir().join("daemon.db")
     }
 
-    /// 还没有配对过时的默认配置。
+    /// 身份密钥文件路径。
+    pub fn identity_path() -> PathBuf {
+        Self::dir().join("identity.json")
+    }
+
+    /// ACP 注册表缓存路径。
+    pub fn registry_cache_path() -> PathBuf {
+        Self::dir().join("registry.json")
+    }
+
+    /// 还没生成过配置时的默认值。
     pub fn defaulted() -> Self {
         Self {
             relay: DEFAULT_RELAY.to_string(),
-            device_id: String::new(),
-            device_token: String::new(),
             name: host_name(),
             roots: vec![home_dir().to_string_lossy().into_owned()],
             tags: Vec::new(),
@@ -103,7 +105,7 @@ impl Config {
         }
     }
 
-    /// 从磁盘读配置；文件不存在返回默认配置，并把默认值补齐（roots / name）。
+    /// 从磁盘读配置；文件不存在返回默认配置，并把默认值补齐（roots / name / relay）。
     pub fn load() -> Result<Self> {
         let path = Self::path();
         let mut cfg = if path.exists() {
@@ -136,19 +138,12 @@ impl Config {
         Ok(())
     }
 
-    /// 记录配对结果。
-    pub fn set_pairing(&mut self, relay: &str, device_id: &str, device_token: &str) {
-        self.relay = relay.trim_end_matches('/').to_string();
-        self.device_id = device_id.to_string();
-        self.device_token = device_token.to_string();
-    }
-
     /// HTTP 基址（去掉结尾斜杠）。
     pub fn base_url(&self) -> String {
         self.relay.trim_end_matches('/').to_string()
     }
 
-    /// WebSocket 地址：`https://host/agent` → `wss://host/agent/v1/ws`。
+    /// WebSocket 地址：`https://host/agent` → `wss://host/agent/v2/ws`。
     pub fn ws_url(&self) -> String {
         let base = self.base_url();
         let ws = if let Some(rest) = base.strip_prefix("https://") {
@@ -158,7 +153,7 @@ impl Config {
         } else {
             base
         };
-        format!("{ws}/v1/ws")
+        format!("{ws}/v2/ws")
     }
 }
 
@@ -171,15 +166,13 @@ mod tests {
     fn config_roundtrip_keeps_agent_overrides() {
         let text = r#"
 relay = "https://echonion.org/agent"
-device_id = "dev_abc"
-device_token = "devtok_x"
 name = "MacBook"
 roots = ["/Users/me"]
 tags = ["NDK"]
 
 [[agents]]
-id = "claude"
-name = "Claude Code"
+id = "claude-acp"
+name = "Claude Agent"
 command = ["npx", "-y", "@agentclientprotocol/claude-agent-acp"]
 
 [agents.env]
@@ -197,5 +190,16 @@ CLAUDE_CODE_EXECUTABLE = "/usr/local/bin/claude"
         let again: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
         assert_eq!(again.agents[0].env, cfg.agents[0].env);
         assert_eq!(again.relay, cfg.relay);
+    }
+
+    /// 带路径前缀的基址只影响 HTTP/WS 地址，签名路径由调用方传 `/v2/...`。
+    #[test]
+    fn ws_url_keeps_base_path() {
+        let mut cfg = Config::defaulted();
+        cfg.relay = "https://echonion.org/agent/".into();
+        assert_eq!(cfg.base_url(), "https://echonion.org/agent");
+        assert_eq!(cfg.ws_url(), "wss://echonion.org/agent/v2/ws");
+        cfg.relay = "http://127.0.0.1:8790".into();
+        assert_eq!(cfg.ws_url(), "ws://127.0.0.1:8790/v2/ws");
     }
 }

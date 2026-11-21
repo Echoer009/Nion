@@ -1,7 +1,8 @@
-//! SQLite 持久化：发件箱（outbox）、已处理的最大 seq、Worker 状态与计数器。
+//! SQLite 持久化：发件箱（outbox）、已处理的最大 seq、Worker 状态与计数器、信任状态、待配对 offer。
 //!
 //! 发件箱的 `id` 用 `AUTOINCREMENT`，即协议要求的“发送方自增 id（持久化）”。
-//! 之所以不用内存游标，是因为 relay 的幂等规则只需要 id 单调且不重用。
+//! 发件箱里存的是**明文**业务消息：`id` 进 AAD，hello 要求重新编号时必须在发送前重新加密，
+//! 所以加密推迟到真正写出帧的那一刻（见 `relay`）。
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -10,12 +11,31 @@ use anyhow::{Context, Result};
 use nion_agent_protocol::WorkerState;
 use rusqlite::{params, Connection, OptionalExtension};
 
+/// 信任状态：设备只认这一个 user（协议 §5）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Trust {
+    /// 手机 principal id（`u_…`）。
+    pub user_id: String,
+    /// 手机的 box 公钥（b64url）；会话密钥由它和本机 box 私钥推出。
+    pub user_box_pub: String,
+}
+
+/// 当前打印在二维码里的那次配对 offer；常驻服务收到 `pair.confirm` 时拿它核对。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingPair {
+    pub pair_id: String,
+    /// base64url 的 32 字节，只出现在二维码里，不发给 relay。
+    pub pair_secret: String,
+    /// Unix 毫秒。
+    pub expires_at: i64,
+}
+
 /// 一个 Worker 在磁盘上的状态。
 #[derive(Debug, Clone)]
 pub struct WorkerRow {
     /// 手机生成的 `w_<uuid>`。
     pub id: String,
-    /// agent 标识（`omp` / `claude` / …）。
+    /// agent 标识（注册表 id 或内置补充表 id）。
     pub agent: String,
     /// 工作目录（启动时已校验在 roots 之下）。
     pub cwd: String,
@@ -54,6 +74,11 @@ impl Store {
                  payload TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS trust (
+                 slot INTEGER PRIMARY KEY CHECK (slot = 1),
+                 user_id TEXT NOT NULL,
+                 user_box_pub TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS workers (
                  id TEXT PRIMARY KEY,
                  agent TEXT NOT NULL,
@@ -72,7 +97,78 @@ impl Store {
         Ok(Self { conn: Mutex::new(conn) })
     }
 
-    /// 把一条要发给 owner 的业务消息写进发件箱，返回它的 `id`。
+    /// 读信任状态（只有一份）；未配对返回 `None`。
+    pub fn trust(&self) -> Result<Option<Trust>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT user_id, user_box_pub FROM trust WHERE slot = 1", [], |r| {
+            Ok(Trust { user_id: r.get(0)?, user_box_pub: r.get(1)? })
+        })
+        .optional()
+        .context("读取信任状态失败")
+    }
+
+    /// 写入信任状态（重新配对直接替换）。
+    pub fn set_trust(&self, trust: &Trust) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM trust", []).context("清除旧信任状态失败")?;
+        conn.execute(
+            "INSERT INTO trust (slot, user_id, user_box_pub) VALUES (1, ?1, ?2)",
+            params![trust.user_id, trust.user_box_pub],
+        )
+        .context("写入信任状态失败")?;
+        Ok(())
+    }
+
+    /// 清掉信任状态，回到未配对。
+    pub fn clear_trust(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM trust", []).context("清除信任状态失败")?;
+        Ok(())
+    }
+
+    /// 读当前待配对的 offer。
+    pub fn pending_pair(&self) -> Result<Option<PendingPair>> {
+        let Some(text) = self.meta("pending_pair")? else { return Ok(None) };
+        let value: serde_json::Value = serde_json::from_str(&text).context("解析 pending_pair 失败")?;
+        Ok(Some(PendingPair {
+            pair_id: string_field(&value, "pair_id")?,
+            pair_secret: string_field(&value, "pair_secret")?,
+            expires_at: value
+                .get("expires_at")
+                .and_then(serde_json::Value::as_i64)
+                .context("pending_pair 缺 expires_at")?,
+        }))
+    }
+
+    /// 记住这次 offer（刷新二维码时直接覆盖）。
+    pub fn set_pending_pair(&self, pair: &PendingPair) -> Result<()> {
+        let value = serde_json::json!({
+            "pair_id": pair.pair_id,
+            "pair_secret": pair.pair_secret,
+            "expires_at": pair.expires_at,
+        });
+        self.set_meta("pending_pair", &serde_json::to_string(&value)?)
+    }
+
+    /// 配对完成（或被新 offer 取代）后清掉 offer。
+    pub fn clear_pending_pair(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM meta WHERE k = 'pending_pair'", [])
+            .context("清除 pending_pair 失败")?;
+        Ok(())
+    }
+
+    /// 常驻服务的心跳时刻（Unix 毫秒，0 表示从没跑过）。
+    pub fn beat(&self) -> Result<i64> {
+        Ok(self.meta("beat")?.and_then(|v| v.parse().ok()).unwrap_or(0))
+    }
+
+    /// 记一次心跳。`pair` 靠它判断常驻服务在不在跑。
+    pub fn set_beat(&self, at: i64) -> Result<()> {
+        self.set_meta("beat", &at.to_string())
+    }
+
+    /// 把一条要发给信任 user 的业务消息写进发件箱，返回它的 `id`。
     pub fn enqueue_out(&self, msg: &serde_json::Value) -> Result<u64> {
         let payload = serde_json::to_string(msg).context("序列化业务消息失败")?;
         let conn = self.conn.lock().unwrap();
@@ -81,8 +177,15 @@ impl Store {
         Ok(conn.last_insert_rowid() as u64)
     }
 
-    /// relay 已接受的最大 id 超过本地分配过的最大 id（本地库被删过）时，把未确认帧按原顺序重新编号到
-    /// `last_id` 之后，并把自增计数推到新的最大值；否则什么都不做。见协议 §3.2。
+    /// 清空发件箱（对象没了：解绑、被删除）。已分配的 id 不回退，继续单调递增。
+    pub fn clear_outbox(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM outbox", []).context("清空发件箱失败")?;
+        Ok(())
+    }
+
+    /// relay 已接受的最大 id 超过本地分配过的最大 id（本地库被清过）时，把未确认帧按原顺序重新编号到
+    /// `last_id` 之后，并把自增计数推到新的最大值；否则什么都不做。见协议 §6.3。
     pub fn rebase_outbox(&self, last_id: u64) -> Result<()> {
         let mut conn = self.conn.lock().unwrap();
         let allocated: i64 = conn
@@ -142,12 +245,7 @@ impl Store {
 
     /// 已处理的最大 deliver seq（没有就是 0）。
     pub fn max_seq(&self) -> Result<u64> {
-        let conn = self.conn.lock().unwrap();
-        let v: Option<String> = conn
-            .query_row("SELECT v FROM meta WHERE k = 'max_seq'", [], |r| r.get(0))
-            .optional()
-            .context("读取 max_seq 失败")?;
-        Ok(v.and_then(|s| s.parse().ok()).unwrap_or(0))
+        Ok(self.meta("max_seq")?.and_then(|v| v.parse().ok()).unwrap_or(0))
     }
 
     /// 记录已处理的最大 seq（只增不减）。
@@ -258,6 +356,35 @@ impl Store {
             .context("分配块序号失败")?;
         Ok(k as u64)
     }
+
+    /// 读一个 meta 字符串。
+    fn meta(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT v FROM meta WHERE k = ?1", params![key], |r| r.get(0))
+            .optional()
+            .context("读取 meta 失败")
+    }
+
+    /// 写一个 meta 字符串。
+    fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO meta (k, v) VALUES (?1, ?2)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![key, value],
+        )
+        .context("写 meta 失败")?;
+        Ok(())
+    }
+}
+
+/// 取 JSON 里的字符串字段。
+fn string_field(value: &serde_json::Value, key: &str) -> Result<String> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .with_context(|| format!("pending_pair 缺 {key}"))
 }
 
 #[cfg(test)]
@@ -307,6 +434,74 @@ mod tests {
         assert_eq!(pending.iter().map(|r| r.0).collect::<Vec<_>>(), vec![41, 42]);
         assert!(pending[0].1.contains("\"a\""));
         assert_eq!(store.enqueue_out(&serde_json::json!({"type":"c"})).unwrap(), 43);
+    }
+
+    /// 信任状态只有一份：重新配对直接替换，清掉后回到未配对；要跨重启保留。
+    #[test]
+    fn trust_holds_exactly_one_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.db");
+        {
+            let store = Store::open(&path).unwrap();
+            assert!(store.trust().unwrap().is_none());
+            store
+                .set_trust(&Trust { user_id: "u_old".into(), user_box_pub: "OLD".into() })
+                .unwrap();
+            store
+                .set_trust(&Trust { user_id: "u_new".into(), user_box_pub: "NEW".into() })
+                .unwrap();
+            let rows: i64 = store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM trust", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(rows, 1, "信任状态不能攒出多行");
+            assert_eq!(store.trust().unwrap().unwrap().user_id, "u_new");
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.trust().unwrap().unwrap().user_box_pub, "NEW");
+        store.clear_trust().unwrap();
+        assert!(store.trust().unwrap().is_none());
+    }
+
+    /// 待配对 offer 写完能被常驻服务读到，清掉后读到 None；心跳 0 表示从没跑过。
+    #[test]
+    fn pending_pair_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.db");
+        {
+            let store = Store::open(&path).unwrap();
+            assert!(store.pending_pair().unwrap().is_none());
+            assert_eq!(store.beat().unwrap(), 0);
+            store.set_beat(1_763_750_000_000).unwrap();
+            store
+                .set_pending_pair(&PendingPair {
+                    pair_id: "p_abc".into(),
+                    pair_secret: "SECRET".into(),
+                    expires_at: 1_763_750_600_000,
+                })
+                .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let pending = store.pending_pair().unwrap().unwrap();
+        assert_eq!(pending.pair_id, "p_abc");
+        assert_eq!(pending.pair_secret, "SECRET");
+        assert_eq!(pending.expires_at, 1_763_750_600_000);
+        assert_eq!(store.beat().unwrap(), 1_763_750_000_000);
+        store.clear_pending_pair().unwrap();
+        assert!(store.pending_pair().unwrap().is_none());
+    }
+
+    /// 清空发件箱后 id 不回退（relay 按 id 幂等，重用会让新帧被当成旧帧）。
+    #[test]
+    fn clear_outbox_keeps_ids_monotonic() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("daemon.db")).unwrap();
+        store.enqueue_out(&serde_json::json!({"type":"a"})).unwrap();
+        store.clear_outbox().unwrap();
+        assert!(store.pending_out(0, 10).unwrap().is_empty());
+        assert_eq!(store.enqueue_out(&serde_json::json!({"type":"b"})).unwrap(), 2);
     }
 
     /// Worker 行、事件序号与块序号都要跨重启保留。

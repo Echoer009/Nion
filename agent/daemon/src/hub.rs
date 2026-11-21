@@ -4,31 +4,44 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
+use nion_agent_protocol::crypto::Identity;
 use nion_agent_protocol::{now_ms, AgentInfo, EventKind, Msg, WorkerState};
 use tokio::sync::mpsc;
 
-use crate::agents::{builtin_specs, probe_all, AgentProbe, AgentSpec};
+use crate::agents::{probe_all, AgentProbe, AgentSpec, Installed};
 use crate::config::{home_dir, host_name, os_name, Config};
 use crate::process;
+use crate::registry;
 use crate::store::{Store, WorkerRow};
 use crate::worker::{Worker, WorkerCmd};
 
-/// 共享上下文：配置、持久化、外发唤醒。
+/// 共享上下文：配置、持久化、身份、外发唤醒。
 pub struct Ctx {
     pub cfg: Config,
     pub store: Arc<Store>,
+    pub identity: Arc<Identity>,
     /// 只是“有新消息待发”的唤醒信号；真正的内容在 SQLite 发件箱里。
     wake: mpsc::UnboundedSender<()>,
 }
 
 impl Ctx {
     /// 新建上下文。
-    pub fn new(cfg: Config, store: Arc<Store>, wake: mpsc::UnboundedSender<()>) -> Self {
-        Self { cfg, store, wake }
+    pub fn new(cfg: Config, store: Arc<Store>, identity: Arc<Identity>, wake: mpsc::UnboundedSender<()>) -> Self {
+        Self { cfg, store, identity, wake }
     }
 
     /// 把一个业务消息落进发件箱，并叫醒 relay 任务。
+    ///
+    /// 还没配对时直接丢掉：没有信任的 user 就没有收件人，攒着只会把发件箱塞满永远发不出去的帧。
     pub fn emit(&self, msg: &Msg) {
+        match self.store.trust() {
+            Ok(Some(_)) => {}
+            Ok(None) => return,
+            Err(e) => {
+                eprintln!("[daemon] 读信任状态失败：{e:#}");
+                return;
+            }
+        }
         let value = serde_json::to_value(msg).expect("业务消息必须可序列化");
         if let Err(e) = self.store.enqueue_out(&value) {
             eprintln!("[daemon] 写发件箱失败：{e:#}");
@@ -43,25 +56,36 @@ pub struct Hub {
     pub ctx: Arc<Ctx>,
     /// 活着的 Worker：id → 指令通道。
     workers: Mutex<HashMap<String, mpsc::UnboundedSender<WorkerCmd>>>,
-    /// 内置 agent 表（含配置覆盖）。
-    specs: Vec<AgentSpec>,
-    /// 最近一次探测结果。
+    /// 识别结果（首次使用时算一次，`device.detect` 与重启时重算）。
+    specs: Mutex<Option<Vec<AgentSpec>>>,
+    /// 最近一次探测结果（含不可用的，spawn 时要看 note）。
     probes: Mutex<HashMap<String, AgentProbe>>,
-    /// 串行化探测，避免 hello 与 device.refresh 同时起一堆进程。
+    /// 串行化探测，避免 hello 与 device.detect 同时起一堆进程。
     probe_gate: tokio::sync::Mutex<()>,
 }
 
 impl Hub {
     /// 建 Hub（不探测，探测在 `restore` / `report_device` 里做）。
     pub fn new(ctx: Arc<Ctx>) -> Self {
-        let specs = builtin_specs(&ctx.cfg);
         Self {
             ctx,
             workers: Mutex::new(HashMap::new()),
-            specs,
+            specs: Mutex::new(None),
             probes: Mutex::new(HashMap::new()),
             probe_gate: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// 本机可尝试的 agent 列表；第一次算的时候要读注册表（可能联网）。
+    async fn specs(&self) -> Vec<AgentSpec> {
+        if let Some(specs) = self.specs.lock().unwrap().clone() {
+            return specs;
+        }
+        let installed = Installed::detect().await;
+        let registry = registry::load().await;
+        let specs = crate::agents::specs(&self.ctx.cfg, &registry, &installed);
+        *self.specs.lock().unwrap() = Some(specs.clone());
+        specs
     }
 
     /// daemon 启动时整理上次留下的 Worker：能恢复的变 idle（下次发言时 loadSession），
@@ -71,7 +95,7 @@ impl Hub {
         if rows.is_empty() {
             return Ok(());
         }
-        self.probe_all_agents().await;
+        self.probe_all_agents(false).await;
         for mut row in rows {
             let interrupted = matches!(
                 row.state,
@@ -96,16 +120,30 @@ impl Hub {
     }
 
     /// 上报 `device.info`，并给每个已知 Worker 补一条 `worker.state`。
-    pub async fn report_device(self: &Arc<Self>) {
-        let agents = self.probe_all_agents().await;
-        let info = self.device_info(agents);
-        self.ctx.emit(&info);
+    /// `redetect` 为真时重新识别并重新探测（`device.detect`），否则复用缓存。
+    pub async fn report_device(self: &Arc<Self>, redetect: bool) {
+        if redetect {
+            *self.specs.lock().unwrap() = None;
+        }
+        let _agents = self.probe_all_agents(redetect).await;
+        self.ctx.emit(&self.device_info());
         self.emit_worker_states();
     }
 
-    /// 组装 `device.info` 的内容（本机信息全部来自配置与运行时）。
-    fn device_info(&self, agents: Vec<AgentInfo>) -> Msg {
+    /// 组装 `device.info`：已识别且可用的 agent 才上报（失败的手机用不了，不列）。
+    fn device_info(&self) -> Msg {
         let cfg = &self.ctx.cfg;
+        let mut agents: Vec<AgentInfo> = Vec::new();
+        if let Some(specs) = self.specs.lock().unwrap().clone() {
+            let probes = self.probes.lock().unwrap();
+            for spec in specs {
+                if let Some(probe) = probes.get(&spec.id) {
+                    if probe.info.ready {
+                        agents.push(probe.info.clone());
+                    }
+                }
+            }
+        }
         Msg::DeviceInfo {
             name: cfg.name.clone(),
             os: os_name().to_string(),
@@ -119,35 +157,42 @@ impl Hub {
         }
     }
 
-    /// 处理一条 owner 发来的业务消息。
+    /// 处理一条 user 发来的业务消息。
     pub async fn handle(self: &Arc<Self>, msg: Msg) {
         match msg {
             Msg::DeviceRefresh => {
                 let hub = self.clone();
-                tokio::spawn(async move { hub.report_device().await });
+                tokio::spawn(async move { hub.report_device(false).await });
+            }
+            Msg::DeviceDetect => {
+                let hub = self.clone();
+                tokio::spawn(async move { hub.report_device(true).await });
             }
             Msg::WorkerSpawn { worker, agent, cwd, title, prompt } => {
                 self.spawn(worker, agent, cwd, title, prompt).await;
             }
             Msg::WorkerSend { worker, text } => {
-                self.dispatch(&worker, WorkerCmd::Send(text));
+                self.dispatch(&worker, WorkerCmd::Send(text)).await;
             }
             Msg::WorkerDecide { worker, request_id, option_id } => {
-                self.dispatch(&worker, WorkerCmd::Decide { request_id, option_id });
+                self.dispatch(&worker, WorkerCmd::Decide { request_id, option_id }).await;
+            }
+            Msg::WorkerAnswer { worker, request_id, answers } => {
+                self.dispatch(&worker, WorkerCmd::Answer { request_id, answers }).await;
             }
             Msg::WorkerCancel { worker } => {
-                self.dispatch(&worker, WorkerCmd::Cancel);
+                self.dispatch(&worker, WorkerCmd::Cancel).await;
             }
             Msg::WorkerStop { worker } => {
-                self.dispatch(&worker, WorkerCmd::Stop);
+                self.dispatch(&worker, WorkerCmd::Stop).await;
             }
-            // device → owner 的类型不该从 owner 来；未知类型前面已经被忽略。
+            // device → user 的类型不该从 user 来；未知类型前面已经被忽略。
             _ => {}
         }
     }
 
     /// 启动一个 Worker：先做不依赖探测的校验（agent 在不在表里、cwd 边界）并落盘，
-    /// 再交给后台任务等探测结果、拉起进程。这样 relay 读取任务不会被 30 秒探测卡住。
+    /// 再交给后台任务等探测结果、拉起进程。这样 relay 读取任务不会被探测卡住。
     async fn spawn(self: &Arc<Self>, worker: String, agent: String, cwd: String, title: String, prompt: String) {
         // 幂等：relay 可能重投同一帧。
         let known = self.workers.lock().unwrap().contains_key(&worker)
@@ -155,7 +200,7 @@ impl Hub {
         if known {
             return;
         }
-        let Some(spec) = self.specs.iter().find(|s| s.id == agent).cloned() else {
+        let Some(spec) = self.specs().await.into_iter().find(|s| s.id == agent) else {
             self.failed_row(worker, agent.clone(), cwd, title, format!("未知 agent：{agent}"));
             return;
         };
@@ -189,7 +234,7 @@ impl Hub {
     /// 探测完 agent、确认可用后真正拉起 Worker，并把首条 prompt 交给它。
     async fn start_worker(self: Arc<Self>, mut row: WorkerRow, spec: AgentSpec, prompt: String) {
         if self.probes.lock().unwrap().is_empty() {
-            self.probe_all_agents().await;
+            self.probe_all_agents(false).await;
         }
         let probe = self.probes.lock().unwrap().get(&row.agent).cloned();
         let not_ready = match probe {
@@ -211,7 +256,7 @@ impl Hub {
     }
 
     /// 把指令交给对应 Worker；没有活着的运行时（daemon 重启过）就按磁盘状态重建。
-    fn dispatch(self: &Arc<Self>, worker: &str, cmd: WorkerCmd) {
+    async fn dispatch(self: &Arc<Self>, worker: &str, cmd: WorkerCmd) {
         if let Some(tx) = self.workers.lock().unwrap().get(worker).cloned() {
             if tx.send(cmd.clone()).is_ok() {
                 return;
@@ -221,14 +266,14 @@ impl Hub {
             self.stop_row(worker);
             return;
         }
-        if self.revive(worker, &cmd) {
+        if self.revive(worker, &cmd).await {
             return;
         }
         self.failed_unknown(worker);
     }
 
     /// 按磁盘上的 Worker 行重建运行时（daemon 重启后第一次收到消息时）。
-    fn revive(self: &Arc<Self>, worker: &str, cmd: &WorkerCmd) -> bool {
+    async fn revive(self: &Arc<Self>, worker: &str, cmd: &WorkerCmd) -> bool {
         let Ok(Some(row)) = self.ctx.store.load_worker(worker) else { return false };
         if !matches!(
             row.state,
@@ -236,7 +281,7 @@ impl Hub {
         ) {
             return false;
         }
-        let Some(spec) = self.specs.iter().find(|s| s.id == row.agent).cloned() else {
+        let Some(spec) = self.specs().await.into_iter().find(|s| s.id == row.agent) else {
             return false;
         };
         if row.session_id.is_some() && !self.load_session(&row.agent) {
@@ -292,12 +337,7 @@ impl Hub {
                 };
                 (detail, r.agent, r.cwd, r.title)
             }
-            None => (
-                "未知 worker".to_string(),
-                String::new(),
-                String::new(),
-                String::new(),
-            ),
+            None => ("未知 worker".to_string(), String::new(), String::new(), String::new()),
         };
         self.ctx.emit(&Msg::WorkerStateMsg {
             worker: worker.to_string(),
@@ -385,22 +425,51 @@ impl Hub {
         self.fail_row(&mut row, detail);
     }
 
-    /// 探测全部 agent 并刷新缓存，返回给手机看的顺序化列表。
-    async fn probe_all_agents(&self) -> Vec<AgentInfo> {
+    /// 探测全部候选 agent；`redetect` 为假且已有缓存时直接复用（15 秒 × N 个进程，不能每次重跑）。
+    async fn probe_all_agents(&self, redetect: bool) -> Vec<AgentInfo> {
         let _gate = self.probe_gate.lock().await;
-        let probes = probe_all(&self.specs).await;
-        let mut cache = self.probes.lock().unwrap();
-        cache.clear();
-        for probe in probes {
-            cache.insert(probe.info.id.clone(), probe);
+        if !redetect && !self.probes.lock().unwrap().is_empty() {
+            return self.ready_agents();
         }
-        self.specs.iter().filter_map(|s| cache.get(&s.id).map(|p| p.info.clone())).collect()
+        let specs = self.specs().await;
+        let probes = probe_all(&specs).await;
+        {
+            let mut cache = self.probes.lock().unwrap();
+            cache.clear();
+            for probe in probes {
+                cache.insert(probe.info.id.clone(), probe);
+            }
+            // 锁必须先放掉：下面的 ready_agents 还要读它。
+        }
+        self.ready_agents()
     }
 
-    #[cfg(test)]
+    /// 缓存的探测结果里可用的那些（顺序同识别结果）。
+    fn ready_agents(&self) -> Vec<AgentInfo> {
+        let Some(specs) = self.specs.lock().unwrap().clone() else { return Vec::new() };
+        let probes = self.probes.lock().unwrap();
+        specs
+            .iter()
+            .filter_map(|spec| probes.get(&spec.id).filter(|p| p.info.ready).map(|p| p.info.clone()))
+            .collect()
+    }
+
+    #[cfg(all(test, unix))]
+    /// 测试用：固定识别结果，避免读注册表 / 联网。
+    pub(crate) fn set_specs_for_test(&self, specs: Vec<AgentSpec>) {
+        *self.specs.lock().unwrap() = Some(specs);
+    }
+
+    #[cfg(all(test, unix))]
     /// 测试用：直接塞一条探测结果，避免真的拉起本机 agent。
-    fn set_probe_for_test(&self, probe: AgentProbe) {
+    pub(crate) fn set_probe_for_test(&self, probe: AgentProbe) {
         self.probes.lock().unwrap().insert(probe.info.id.clone(), probe);
+    }
+
+    #[cfg(all(test, unix))]
+    /// 测试用：清掉预置的探测结果，让下一次上报真的走一遍探测。
+    pub(crate) fn clear_probes_for_test(&self) {
+        self.probes.lock().unwrap().clear();
     }
 
     /// 某 agent 是否支持 `session/load`（未探测到就算不支持）。
@@ -415,10 +484,24 @@ mod tests {
     use std::sync::Arc;
 
     use crate::config::{os_name, AgentOverride};
+    use crate::store::Trust;
 
     /// 假 agent 脚本的绝对路径。
     fn fake_script() -> String {
         format!("{}/tests/fake_agent.py", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    /// 假 agent 的识别结果（`fake` 指向假脚本）。
+    fn fake_spec(mode: &str) -> AgentSpec {
+        AgentSpec {
+            id: "fake".into(),
+            name: "fake".into(),
+            command: vec!["python3".into(), fake_script(), mode.into()],
+            env: Default::default(),
+            version: Some("0.0.1".into()),
+            icon: None,
+            requires: None,
+        }
     }
 
     /// 建一个 Hub，`fake` agent 用假脚本实现（探测结果由测试直接塞进去）。
@@ -430,8 +513,6 @@ mod tests {
     fn hub_with_fake_mode(dir: &std::path::Path, root: &std::path::Path, mode: &str) -> Arc<Hub> {
         let cfg = Config {
             relay: "http://127.0.0.1:9".into(),
-            device_id: "dev_test".into(),
-            device_token: "devtok_test".into(),
             name: "测试".into(),
             roots: vec![root.to_string_lossy().into_owned()],
             tags: Vec::new(),
@@ -443,13 +524,20 @@ mod tests {
             }],
         };
         let store = Arc::new(Store::open(&dir.join("daemon.db")).unwrap());
+        // 已配对：发件箱才有收件人，emit 不会被丢掉。
+        store
+            .set_trust(&Trust { user_id: "u_test".into(), user_box_pub: "BOX".into() })
+            .unwrap();
         let (wake, _rx) = mpsc::unbounded_channel();
-        let hub = Arc::new(Hub::new(Arc::new(Ctx::new(cfg, store, wake))));
+        let identity = Arc::new(Identity::generate(nion_agent_protocol::crypto::Role::Device));
+        let hub = Arc::new(Hub::new(Arc::new(Ctx::new(cfg, store, identity, wake))));
+        hub.set_specs_for_test(vec![fake_spec(mode)]);
         hub.set_probe_for_test(AgentProbe {
             info: AgentInfo {
                 id: "fake".into(),
                 name: "fake".into(),
                 version: Some("0.0.1".into()),
+                icon: None,
                 ready: true,
                 note: None,
             },
@@ -572,6 +660,7 @@ mod tests {
                 id: "fake".into(),
                 name: "fake".into(),
                 version: Some("0.0.1".into()),
+                icon: None,
                 ready: true,
                 note: None,
             },
@@ -614,9 +703,7 @@ mod tests {
 
         // 恢复会话前先有一条 system 事件，然后是 user 块和 agent 文本。
         assert!(msgs.iter().any(|m| m["kind"] == "system" && m["text"] == "已恢复上次的会话"));
-        assert!(msgs
-            .iter()
-            .any(|m| m["kind"] == "agent" && m["text"] == "你好，我是假 agent"));
+        assert!(msgs.iter().any(|m| m["kind"] == "agent" && m["text"] == "你好，我是假 agent"));
     }
 
     /// agent 不支持 `session/load` 时，重启后的 Worker 直接 failed。
@@ -660,20 +747,13 @@ mod tests {
         );
     }
 
-    /// `device.info` 的设备字段来自配置，agent 列表原样带上探测结果。
+    /// `device.info` 的设备字段来自配置，只带可用的 agent；没有识别结果时列表为空。
     #[tokio::test]
-    async fn device_info_reports_config_and_agents() {
+    async fn device_info_reports_config_and_ready_agents() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let hub = hub_with_fake(dir.path(), &root);
-        let info = hub.device_info(vec![AgentInfo {
-            id: "fake".into(),
-            name: "fake".into(),
-            version: Some("0.0.1".into()),
-            ready: true,
-            note: None,
-        }]);
-        hub.ctx.emit(&info);
+        hub.ctx.emit(&hub.device_info());
 
         let msgs = messages(&hub);
         let info = msgs
@@ -684,11 +764,62 @@ mod tests {
         assert_eq!(info["roots"][0], root.to_string_lossy().as_ref());
         assert_eq!(info["tags"].as_array().unwrap().len(), 0);
         assert_eq!(info["name"], "测试");
-        assert!(info["home"].as_str().unwrap().len() > 0);
-        assert!(info["daemon_version"].as_str().unwrap().len() > 0);
+        assert!(!info["home"].as_str().unwrap().is_empty());
+        assert!(!info["daemon_version"].as_str().unwrap().is_empty());
         let fake = &info["agents"][0];
         assert_eq!(fake["id"], "fake");
         assert_eq!(fake["ready"], true);
         assert_eq!(fake["version"], "0.0.1");
+
+        // 不可用的 agent 不上报（手机只看到真能用的）。
+        hub.set_probe_for_test(AgentProbe {
+            info: AgentInfo {
+                id: "fake".into(),
+                name: "fake".into(),
+                version: None,
+                icon: None,
+                ready: false,
+                note: Some("未找到命令 omp".into()),
+            },
+            load_session: false,
+        });
+        let info = hub.device_info();
+        assert!(matches!(info, Msg::DeviceInfo { agents, .. } if agents.is_empty()));
+    }
+
+    /// 真走一遍探测（假 agent 的 initialize 成功）：只有成功的 agent 会出现在 device.info 里。
+    ///
+    /// 这条同时守住“探测后仍持有探测缓存锁”的死锁回归：真死锁时这里会超时变红。
+    #[tokio::test]
+    async fn report_device_probes_and_reports_only_ready_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let hub = hub_with_fake(dir.path(), &root);
+        hub.clear_probes_for_test();
+
+        tokio::time::timeout(std::time::Duration::from_secs(30), hub.report_device(false))
+            .await
+            .expect("探测路径死锁了");
+
+        let msgs = messages(&hub);
+        let info = msgs
+            .iter()
+            .find(|m| m["type"] == "device.info")
+            .expect("探测完必须上报 device.info");
+        let agents = info["agents"].as_array().unwrap();
+        assert_eq!(agents.len(), 1, "{info}");
+        assert_eq!(agents[0]["id"], "fake");
+        assert_eq!(agents[0]["version"], "0.0.1");
+    }
+
+    /// 还没配对时发件箱不该攒任何东西（没有收件人，攒着只会无限增长）。
+    #[tokio::test]
+    async fn nothing_is_queued_without_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let hub = hub_with_fake(dir.path(), &root);
+        hub.ctx.store.clear_trust().unwrap();
+        hub.ctx.emit(&hub.device_info());
+        assert!(messages(&hub).is_empty());
     }
 }
