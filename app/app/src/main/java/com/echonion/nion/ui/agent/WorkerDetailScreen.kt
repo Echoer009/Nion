@@ -58,6 +58,7 @@ import com.echonion.nion.agent.AgentWorker
 import com.echonion.nion.agent.WorkerBlock
 import com.echonion.nion.agent.WorkerState
 import com.echonion.nion.ui.companion.MarkdownText
+import com.echonion.nion.ui.companion.rememberAskState
 import com.echonion.nion.ui.icons.LucideIcons
 import com.echonion.nion.ui.theme.NionAlpha
 import kotlinx.coroutines.launch
@@ -88,9 +89,13 @@ fun WorkerDetailScreen(
     val blocksFlow = remember(worker.id) { hub.blocks(worker.id) }
     val blocks by blocksFlow.collectAsState(initial = emptyList())
     val permissions by hub.permissions.collectAsState()
+    val asks by hub.asks.collectAsState()
 
     // 本 Worker 的待审批请求，固定在输入框上方
     val workerPermissions = permissions.filter { it.workerId == worker.id }
+    // 本 Worker 正在等你回答的提问（同一时刻只会有一个），题目嵌进输入框
+    val pendingAsk = asks.firstOrNull { it.workerId == worker.id }
+    val askState = pendingAsk?.let { rememberAskState(it.requestId, it.questions) }
 
     var input by remember { mutableStateOf("") }
     var sendError by remember { mutableStateOf<String?>(null) }
@@ -223,7 +228,16 @@ fun WorkerDetailScreen(
                     },
                     onSend = {
                         val text = input.trim()
-                        if (text.isNotEmpty()) {
+                        if (askState != null && pendingAsk != null) {
+                            // 提问挂起时，打的字是当前题的自定义回答：最后一题就交卷，否则翻到下一题
+                            askState.setCustom(text)
+                            input = ""
+                            if (askState.isLast) {
+                                runAction { hub.answer(worker.id, pendingAsk.requestId, askState.answers()) }
+                            } else {
+                                askState.next()
+                            }
+                        } else if (text.isNotEmpty()) {
                             scope.launch {
                                 try {
                                     hub.send(worker.id, text)
@@ -238,6 +252,10 @@ fun WorkerDetailScreen(
                     },
                     enabled = canSend,
                     placeholder = if (canSend) "说点什么..." else "Worker 已结束",
+                    ask = askState,
+                    onAskSubmit = { answers ->
+                        pendingAsk?.let { runAction { hub.answer(worker.id, it.requestId, answers) } }
+                    },
                 )
             }
         },

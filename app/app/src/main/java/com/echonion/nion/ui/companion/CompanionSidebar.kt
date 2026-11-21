@@ -81,6 +81,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.collectAsState
+import com.echonion.nion.agent.AskAnswer
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -2050,6 +2052,8 @@ private fun ChatHeader(
  * @param commandSuggestions 匹配到的斜杠命令列表；空则不显示补全区
  * @param onPickCommand 用户点击某条补全命令时触发，回调传入触发词（如 "/隐藏"）
  * @param focusRequester 输入框焦点控制器，用于补全后把焦点与光标收回输入框末尾
+ * @param ask 伙伴挂起中的提问；非空时题目嵌进输入框顶部，输入框向上长高，打字即当前题的自定义回答
+ * @param onAskSubmit 用户点选项/「提交」交卷时触发
  */
 @Composable
 private fun ChatInputBar(
@@ -2063,6 +2067,8 @@ private fun ChatInputBar(
     commandSuggestions: List<SlashCommandHandler.CommandSuggestion> = emptyList(),
     onPickCommand: (String) -> Unit = {},
     focusRequester: FocusRequester = FocusRequester(),
+    ask: AskState? = null,
+    onAskSubmit: (List<AskAnswer>) -> Unit = {},
 ) {
     val focusState = remember { mutableStateOf(false) }
     val isFocused = focusState.value
@@ -2165,9 +2171,16 @@ private fun ChatInputBar(
                 else
                     MaterialTheme.colorScheme.outline,
             ),
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                // 提问出现/提交时输入框整体向上长高/缩回
+                .animateContentSize(spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow)),
         ) {
             Column {
+                // 伙伴的提问：与斜杠命令补全同一位置（二者不会同时出现）
+                if (ask != null) {
+                    AskQuestionsSection(state = ask, onSubmit = onAskSubmit)
+                }
                 // 斜杠命令补全：嵌入输入框内部顶部，输入框整体增高（无独立阴影/卡片）
                 if (hasCommands) {
                     for (s in commandSuggestions) {
@@ -2254,7 +2267,7 @@ private fun ChatInputBar(
                         Box(Modifier.fillMaxWidth()) {
                             if (inputText.isEmpty()) {
                                 Text(
-                                    "说点什么...",
+                                    if (ask != null) "也可以直接打字回答" else "说点什么...",
                                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_SUBTITLE),
                                 )
                             }
@@ -2558,12 +2571,16 @@ private fun ChatContent(
         val matchedCmds = remember(inputText) { SlashCommandHandler.matchSuggestions(inputText) }
         // 输入框焦点控制器：补全命令后请求焦点，配合 ChatInputBar 内部把光标置末尾
         val inputFocusRequester = remember { FocusRequester() }
+        // 伙伴调用 ask_user 挂起时的提问：题目嵌进输入框顶部，状态与 sendMessage 共用同一份 AskState
+        val pendingAsk by viewModel.pendingAsk.collectAsState()
         // 输入框容器（命令补全区嵌入其内部）
         ChatInputBar(
             inputText = inputText,
             onInputTextChanged = { viewModel.inputText = it },
             onSendClick = { viewModel.sendMessage() },
-            isLoading = isLoading,
+            isLoading = viewModel.inputLocked,
+            ask = pendingAsk?.state,
+            onAskSubmit = { viewModel.answerAsk(it) },
             pendingImageUris = viewModel.pendingImageUris,
             onPickImage = {
                 pickImageLauncher.launch(

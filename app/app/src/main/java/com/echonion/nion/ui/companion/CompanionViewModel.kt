@@ -13,11 +13,13 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
 import com.echonion.nion.NionApp
 import com.echonion.nion.agent.AgentHubRegistry
+import com.echonion.nion.agent.AskAnswer
 import com.echonion.nion.agent.WorkerReport
 import com.echonion.nion.agent.WorkerState
 import com.echonion.nion.core
 import com.echonion.nion.ui.companion.sticker.StickerService
-import com.echonion.nion.ui.companion.tools.AgentTools
+import com.echonion.nion.ui.companion.tools.AskUserBroker
+import com.echonion.nion.ui.companion.tools.PendingCompanionAsk
 import com.echonion.nion.ui.companion.tools.ToolExecutor
 import com.echonion.nion.ui.companion.tools.ToolResult
 import com.echonion.nion.ui.companion.tools.ToolRegistry
@@ -33,6 +35,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -297,23 +300,45 @@ class CompanionViewModel(
 
     // ── Super Agent（伙伴当 Router） ──
 
-    /**
-     * Super Agent 总开关（settings 表 agent_enabled == "true"）。
-     *
-     * 控制两件事：是否把 agent_* 工具注入给 LLM、是否在系统提示词里追加 Router 说明。
-     * 关闭时两者都与引入该功能之前完全一致，保证 tools JSON 与提示词前缀的字节不变。
-     */
-    var agentEnabled by mutableStateOf(false)
-        private set
-
     /** 还没转述给用户的 Worker 汇报（API 没配好 / 正在回复时先攒在这里） */
     private val pendingWorkerReports = ArrayDeque<WorkerReport>()
 
-    /** Worker 汇报订阅任务：开启 Super Agent 后启动，hub 会在有订阅者时补发未处理的汇报 */
+    /** Worker 汇报订阅任务：hub 会在有订阅者时补发未处理的汇报 */
     private var reportCollectorJob: Job? = null
 
     /** 是否正在把 Worker 汇报转述进对话，防止并发发起两轮 Agent Loop */
     private var flushingReports = false
+
+    // ── 向用户提问（ask_user） ──
+
+    /**
+     * 挂起中的提问，非空时输入框顶部展开提问区。
+     * 直接暴露 [AskUserBroker] 的流，UI 观察它来渲染提问（含 [PendingCompanionAsk.state]）、收起后输入框缩回。
+     */
+    val pendingAsk: StateFlow<PendingCompanionAsk?> = AskUserBroker.pending
+
+    /**
+     * 输入行是否应该锁住：只有加载中且没有挂起提问时才锁。
+     * 提问挂起期间用户必须能打字回答，所以 isLoading 不能禁用输入。
+     */
+    val inputLocked: Boolean
+        get() = isLoading && AskUserBroker.pending.value == null
+
+    /**
+     * 提交当前提问的回答，挂起的 ask_user 工具随即返回。
+     *
+     * @param answers 完整回答列表
+     */
+    fun answerAsk(answers: List<AskAnswer>) {
+        AskUserBroker.answer(answers)
+    }
+
+    /** 放弃当前提问（用户关闭侧栏/取消这一轮），工具返回 cancelled */
+    fun cancelAsk() {
+        if (AskUserBroker.pending.value == null) return
+        AskUserBroker.cancel()
+        inputText = ""
+    }
 
     /**
      * 用户偏好列表 —— AI 记住的用户要求，每次对话都注入系统提示词。
@@ -557,43 +582,8 @@ class CompanionViewModel(
             isInitialized = true
         }
 
-        // 同步 Super Agent 开关：开启时才会注入 agent_* 工具、追加 Router 提示词、订阅 Worker 汇报
-        refreshAgentEnabled()
-    }
-
-    /**
-     * 重新读取 Super Agent 开关并同步到 [ToolRegistry]。
-     *
-     * 两个作用点：
-     * 1. [ToolRegistry.agentEnabled] 决定下一次请求的 tools JSON 是否包含 agent_* 工具；
-     * 2. 开启时启动 Worker 汇报订阅（hub 在有订阅者时会补发之前没送达的汇报，
-     *    所以"伙伴界面没开时"产生的汇报会在下次打开伙伴时被处理）。
-     *
-     * 每次发起对话前也会调用一次，保证用户在设置里刚切换的开关立刻生效。
-     */
-    private suspend fun refreshAgentEnabled() {
-        // settings 读取内部有互斥锁，切到 IO 线程避免阻塞主线程
-        val enabled = withContext(Dispatchers.IO) { AgentTools.isEnabled(core) }
-        agentEnabled = enabled
-        // 工具列表按这个开关增删；tools JSON 缓存以工具名为 key，开关切换不会复用错条目
-        ToolRegistry.agentEnabled = enabled
-        if (enabled) {
-            startWorkerReportCollector()
-            // 重新开启时把关闭期间攒下的汇报补上（队列保留，不清空）
-            viewModelScope.launch { flushWorkerReports() }
-        } else {
-            // 关闭后不再处理新的汇报，等用户重新开启再补
-            stopWorkerReportCollector()
-        }
-    }
-
-    /**
-     * 停止订阅 Worker 汇报流（Super Agent 被关闭时）。
-     * 已排队未转述的汇报保留在队列里，重新开启后会补上。
-     */
-    private fun stopWorkerReportCollector() {
-        reportCollectorJob?.cancel()
-        reportCollectorJob = null
+        // Worker 汇报始终订阅（Agent 工具对所有用户可用）
+        startWorkerReportCollector()
     }
 
     /**
@@ -620,7 +610,6 @@ class CompanionViewModel(
      * 条件不满足时（正在回复、初始化未完成、API 未配置）直接返回，队列保留到下次触发。
      */
     private suspend fun flushWorkerReports() {
-        if (!agentEnabled) return
         if (flushingReports || isLoading || isDataLoading) return
         if (pendingWorkerReports.isEmpty()) return
         // API 没配好就先攒着（用户配置好 API 后，下一次打开伙伴或发消息会再触发）
@@ -1712,10 +1701,28 @@ class CompanionViewModel(
      *    - tool_calls → 执行工具 → 结果追加到对话历史 → 再次调用 LLM
      *    - 纯文本 → 显示给用户 → 退出循环
      * 4. 达到最大迭代次数 → 提示用户 → 退出循环
+     *
+     * 如果有挂起中的提问（ask_user 正在等待），文字不进入 Agent Loop，
+     * 而是作为当前题的自定义回答：最后一题直接提交，否则翻到下一题。
      */
     fun sendMessage() {
         val text = inputText.trim()
         val hasImages = pendingImageUris.isNotEmpty()
+
+        // ── 提问挂起：文字按当前题的自定义回答处理，不开新一轮对话 ──
+        val ask = AskUserBroker.pending.value
+        if (ask != null) {
+            if (text.isEmpty()) return
+            inputText = ""
+            ask.state.setCustom(text)
+            if (ask.state.isLast) {
+                answerAsk(ask.state.answers())
+            } else {
+                ask.state.next()
+            }
+            return
+        }
+
         if ((text.isEmpty() && !hasImages) || isLoading) return
 
         // ── 斜杠命令拦截 ──
@@ -1757,10 +1764,6 @@ class CompanionViewModel(
 
         Log.d(TAG, "[sendMessage] 启动 AgentLoop → msgCount=${messages.size}")
         viewModelScope.launch {
-            // 每次对话前同步 Super Agent 开关：工具列表和系统提示词都按它增删，
-            // 用户刚在设置里切换过也不用重启 App
-            refreshAgentEnabled()
-
             // 优先使用预编码缓存，未完成的在 IO 线程补编
             val encodedImages = if (imageUris.isNotEmpty()) {
                 imageUris.mapNotNull { uri ->
@@ -1910,6 +1913,7 @@ class CompanionViewModel(
             "agent_spawn" -> "正在派活给电脑..."
             "agent_send" -> "正在给 Worker 传话..."
             "agent_stop" -> "正在结束 Worker..."
+            "ask_user" -> "正在问你几个问题..."
             else -> "正在执行操作..."
         }
     }
@@ -2038,6 +2042,7 @@ class CompanionViewModel(
                     val subKey = if (count > 0) "search_results" else "search_empty"
                     ToolPhrasePool.pick(companionStyle, subKey, mapOf("count" to count.toString()))
                 }
+                "ask_user" -> if (resultJson.optBoolean("cancelled", false)) "先不问了" else "收到你的回答"
                 else -> ToolPhrasePool.pick(companionStyle, "create_generic")
             }
         } catch (_: Exception) {
@@ -2537,12 +2542,9 @@ class CompanionViewModel(
             }
             // 注入表情包标签列表，让 AI 知道可以在回复中使用哪些表情
             append(buildStickerPrompt())
-            // Super Agent 开启时追加固定的 Router 说明（放在稳定前缀末尾、纯静态文本，
-            // 关闭时不拼接，提示词与引入该功能前逐字节一致）
-            if (agentEnabled) {
-                append("\n\n")
-                append(PromptDefaults.AGENT_ROUTER)
-            }
+            // 追加固定的 Router 说明（放在稳定前缀末尾、纯静态文本）
+            append("\n\n")
+            append(PromptDefaults.AGENT_ROUTER)
         }
         apiMessages.add(JSONObject().apply {
             put("role", "system")

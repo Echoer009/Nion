@@ -138,6 +138,19 @@ dependencies {
     // UniFFI - generated bindings will be included as source
     implementation("net.java.dev.jna:jna:5.16.0@aar")
 
+    // BouncyCastle —— Super Agent 的 Ed25519 / X25519 / HKDF / ChaCha20-Poly1305
+    // （minSdk 26 只有 Ed25519，没有系统 X25519 与 ChaCha20-Poly1305）
+    implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
+
+    // CameraX —— 扫码配对页的预览与逐帧分析
+    implementation("androidx.camera:camera-core:1.4.2")
+    implementation("androidx.camera:camera-camera2:1.4.2")
+    implementation("androidx.camera:camera-lifecycle:1.4.2")
+    implementation("androidx.camera:camera-view:1.4.2")
+
+    // ML Kit 条码扫描（bundled：模型打包进 App，不依赖 Google Play 服务）
+    implementation("com.google.mlkit:barcode-scanning:17.3.0")
+
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 

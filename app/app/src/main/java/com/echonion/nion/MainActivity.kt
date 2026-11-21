@@ -13,6 +13,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.echonion.nion.agent.AgentLinks
 import com.echonion.nion.ui.NionApp
 import com.echonion.nion.ui.music.MusicSettings
 import com.echonion.nion.ui.music.MusicSource
@@ -122,6 +123,10 @@ class MainActivity : ComponentActivity() {
         // 音乐注册深链与通知 extras 互不干扰：先尝试深链（ACTION_VIEW + data），
         // 匹配到 nion://musicauth 就落库并交给 Compose 层，否则走原通知解析
         handleMusicAuthDeepLink(intent)
+
+        // Super Agent 深链（nion://pair、nion://agentauth、nion://team、https://echonion.org/t/…）
+        // 只负责投递，配对/兑换/加 Team 由 UI 消费后决定
+        AgentLinks.fromIntent(intent)?.let(AgentLinks::publish)
 
         val reminderAction = intent.getStringExtra("reminder_action")
         val reminderTaskId = intent.getStringExtra("reminder_task_id")

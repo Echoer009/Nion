@@ -233,6 +233,9 @@ val Minus: ImageVector by lazy { buildLucide("Minus", listOf("M5,12h14")) }
 /** lucide:circle */
 val Circle: ImageVector by lazy { buildLucide("Circle", listOf("M22,12A10,10 0 0,1 12,22A10,10 0 0,1 2,12A10,10 0 0,1 22,12Z")) }
 
+/** lucide:users */
+val Users: ImageVector by lazy { buildLucide("Users", listOf("M16,21v-2a4,4 0 0,0 -4,-4H6a4,4 0 0,0 -4,4v2", "M13,7A4,4 0 0,1 9,11A4,4 0 0,1 5,7A4,4 0 0,1 13,7Z", "M22,21v-2a4,4 0 0,0 -3,-3.87", "M16,3.13a4,4 0 0,1 0,7.75")) }
+
 /** lucide:locate-fixed */
 val LocateFixed: ImageVector by lazy { buildLucide("LocateFixed", listOf("M2,12L5,12", "M19,12L22,12", "M12,2L12,5", "M12,19L12,22", "M19,12A7,7 0 0,1 12,19A7,7 0 0,1 5,12A7,7 0 0,1 19,12Z", "M15,12A3,3 0 0,1 12,15A3,3 0 0,1 9,12A3,3 0 0,1 15,12Z")) }
 

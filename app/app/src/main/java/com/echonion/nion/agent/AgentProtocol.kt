@@ -3,28 +3,31 @@ package com.echonion.nion.agent
 /**
  * relay 的设备摘要（`hello.devices` 与 `pair/claim` 的响应）。
  *
- * @property id 设备 id（`dev_...`）
- * @property name 用户在配对时起的名字
- * @property os macos / windows / linux
+ * 设备名、系统、agent 列表都在密文的 `device.info` 里，relay 只知道下面这些。
+ *
+ * @property id 设备 id（`d_…`，由 sign 公钥推出）
+ * @property signPub 设备 sign 公钥（b64）
+ * @property boxPub 设备 box 公钥（b64）
+ * @property boxSig sign 公钥对 box 公钥的背书（b64）
  * @property online relay 判定的在线状态
  * @property lastSeen 最后一次在线的 Unix 毫秒，从未在线为 null
  * @property pairedAt 配对完成时间（Unix 毫秒）
  */
 data class DeviceSummary(
     val id: String,
-    val name: String,
-    val os: String,
+    val signPub: String,
+    val boxPub: String,
+    val boxSig: String,
     val online: Boolean,
     val lastSeen: Long?,
     val pairedAt: Long,
 )
 
 /**
- * relay 发来的信封帧。未知 `t` 解码为 null，由调用方忽略（向前兼容）。
- * 帧格式见 `docs/super-agent/protocol.md` §3.1。
+ * relay 发来的信封帧（协议 §6.1）。未知 `t` 解码为 null，由调用方忽略（向前兼容）。
  */
 sealed interface ServerFrame {
-    /** 连接成功后的第一帧。owner 连接时 devices 非空，device 连接时为 null。lastId：relay 已接受的我方最大发送 id。 */
+    /** 连接成功后的第一帧。user 连接时 devices 非空；lastId 是 relay 已接受的我方最大发送 id。 */
     data class Hello(val you: String, val lastId: Long, val devices: List<DeviceSummary>?) : ServerFrame
 
     /** 我发出的 id 已入队，可以删掉本地发件箱里的这条。 */
@@ -33,10 +36,20 @@ sealed interface ServerFrame {
     /** 我发出的 id 被永久拒绝，也要删掉本地发件箱里的这条。 */
     data class Rejected(val id: Long, val error: String) : ServerFrame
 
-    /** relay 投递一条消息，seq 是该接收方队列的自增序号。 */
-    data class Deliver(val seq: Long, val from: String, val at: Long, val msg: Map<String, Any?>) : ServerFrame
+    /** relay 投递一条密文。`id` 是发送方 send 帧的 id（拼 AAD 用）；`box` 只有 pair.confirm 带。 */
+    data class Deliver(
+        val seq: Long,
+        val from: String,
+        val id: Long,
+        val at: Long,
+        val box: String?,
+        val ciphertext: String,
+    ) : ServerFrame
 
-    /** 设备上下线（只发给 owner）。 */
+    /** 队列溢出，丢了 `dropped` 条；占一个 seq，要 ack。 */
+    data class Gap(val seq: Long, val dropped: Long) : ServerFrame
+
+    /** 设备上下线（只发给 user）。 */
     data class Presence(val device: String, val online: Boolean, val at: Long) : ServerFrame
 }
 
@@ -88,18 +101,18 @@ data class BlockEvent(
 )
 
 /**
- * `device.info` 消息的解析结果：设备展示信息 + 详细信息。
+ * `device.info` 消息的解析结果：设备名与系统（relay 看不到，只在密文里）+ 详细信息。
  *
  * @property name 设备名
- * @property os 操作系统
- * @property info 详细信息（arch/hostname/roots/agents…）
+ * @property os macos / windows / linux
+ * @property info 详细信息（arch/hostname/roots/agents…，已带上 name/os）
  */
 data class DeviceInfoMsg(val name: String, val os: String, val info: DeviceInfo)
 
 /**
- * 投递确认器 —— 保证 relay 的重复投递不重复处理，并把 ack 做成累计语义（协议 §3.2 第 2、3 条）。
+ * 投递确认器 —— 保证 relay 的重复投递不重复处理，并把 ack 做成累计语义（协议 §6.3 第 2、3 条）。
  *
- * relay 按 seq 顺序投递，因此"已处理的最大 seq"就代表 seq 及之前的全部消息都已处理：
+ * relay 按 seq 顺序投递，因此「已处理的最大 seq」就代表 seq 及之前的全部消息都已处理：
  * - `seq <= maxProcessed` 的 deliver 只需再 ack 一次，不再处理；
  * - 处理完一条新消息后把 maxProcessed 推进到它的 seq，ack 时带上这个值即可累计确认。
  *
@@ -127,6 +140,13 @@ class InboxTracker(maxProcessed: Long = 0L) {
     fun markProcessed(seq: Long) {
         if (seq > maxProcessed) maxProcessed = seq
     }
+
+    /**
+     * 换服务器后把游标清零（新服务器有自己的队列）。
+     */
+    fun reset() {
+        maxProcessed = 0L
+    }
 }
 
 /**
@@ -134,13 +154,7 @@ class InboxTracker(maxProcessed: Long = 0L) {
  */
 object AgentProtocol {
 
-    /** owner（手机）在 relay 上的固定身份 id */
-    const val OWNER_ID = "owner"
-
-    /** 关闭码：凭据无效，停止重连 */
-    const val CLOSE_UNAUTHORIZED = 4401
-
-    /** 关闭码：设备已被删除，删掉本地凭据并停止重连 */
+    /** 关闭码：设备已被删除 / 转移（收到后清掉信任，等重新配对） */
     const val CLOSE_DEVICE_REMOVED = 4403
 
     /** 关闭码：被同身份新连接顶掉，不自动重连 */
@@ -150,7 +164,7 @@ object AgentProtocol {
      * 解码 relay 发来的信封帧。
      *
      * @param text WebSocket 文本帧原文
-     * @return 解析出的帧；不是合法 JSON 或 `t` 未知时返回 null（调用方忽略）
+     * @return 解析出的帧；不是合法 JSON、`t` 未知或字段不全时返回 null（调用方忽略）
      */
     fun decodeServerFrame(text: String): ServerFrame? {
         val root = runCatching { AgentJson.parse(text) }.getOrNull() as? Map<String, Any?> ?: return null
@@ -167,7 +181,19 @@ object AgentProtocol {
             }
             "deliver" -> {
                 val seq = root.long("seq") ?: return null
-                ServerFrame.Deliver(seq, root.str("from") ?: "", root.long("at") ?: 0L, root.obj("msg") ?: emptyMap())
+                val ciphertext = root.str("ciphertext") ?: return null
+                ServerFrame.Deliver(
+                    seq = seq,
+                    from = root.str("from") ?: "",
+                    id = root.long("id") ?: 0L,
+                    at = root.long("at") ?: 0L,
+                    box = root.str("box"),
+                    ciphertext = ciphertext,
+                )
+            }
+            "gap" -> {
+                val seq = root.long("seq") ?: return null
+                ServerFrame.Gap(seq, root.long("dropped") ?: 0L)
             }
             "presence" -> {
                 val device = root.str("device") ?: return null
@@ -178,15 +204,21 @@ object AgentProtocol {
     }
 
     /**
-     * 组装 send 信封。`msgJson` 是业务消息的 JSON 文本，原样嵌入（不重新解析，避免多余拷贝）。
+     * 组装 send 信封（协议 §6.1）。`ciphertext` 已加密好，这里只拼 JSON。
      *
-     * @param id 发送方自增序号
+     * @param id 发送方自增序号（也是 AAD 里的序号）
      * @param to 收件身份（device id）
-     * @param msgJson 业务消息 JSON
+     * @param ciphertext `b64(nonce || 密文)`
+     * @param box 只有 `pair.confirm` 才带：发送方 box 公钥
      * @return 可直接写进 WebSocket 的文本
      */
-    fun encodeSend(id: Long, to: String, msgJson: String): String =
-        "{\"t\":\"send\",\"id\":$id,\"to\":${AgentJson.stringify(to)},\"msg\":$msgJson}"
+    fun encodeSend(id: Long, to: String, ciphertext: String, box: String?): String = buildString {
+        append("{\"t\":\"send\",\"id\":").append(id)
+        append(",\"to\":").append(AgentJson.stringify(to))
+        if (box != null) append(",\"box\":").append(AgentJson.stringify(box))
+        append(",\"ciphertext\":").append(AgentJson.stringify(ciphertext))
+        append('}')
+    }
 
     /**
      * 组装累计 ack 信封。
@@ -197,18 +229,18 @@ object AgentProtocol {
     fun encodeAck(seq: Long): String = "{\"t\":\"ack\",\"seq\":$seq}"
 
     /**
-     * 解析设备摘要（`hello.devices[]`、`pair/claim` 响应）。
+     * 解析设备摘要（`hello.devices[]`、`pair/claim`、`GET /v2/devices`）。
      *
      * @param value 原始 JSON 值
-     * @return 解析结果；缺少 id 时返回 null
+     * @return 解析结果；缺 id 或公钥字段时返回 null
      */
     fun parseDeviceSummary(value: Any?): DeviceSummary? {
         val m = value.asStringMap() ?: return null
-        val id = m.str("id") ?: return null
         return DeviceSummary(
-            id = id,
-            name = m.str("name") ?: id,
-            os = m.str("os") ?: "",
+            id = m.str("id") ?: return null,
+            signPub = m.str("sign_pub") ?: return null,
+            boxPub = m.str("box_pub") ?: return null,
+            boxSig = m.str("box_sig") ?: return null,
             online = m.bool("online") ?: false,
             lastSeen = m.long("last_seen"),
             pairedAt = m.long("paired_at") ?: 0L,
@@ -216,24 +248,39 @@ object AgentProtocol {
     }
 
     /**
+     * 解析带 `devices` 数组的响应（`GET /v2/devices`）。
+     *
+     * @param root 响应根对象
+     * @return 设备列表；没有数组时为空
+     */
+    fun parseDeviceList(root: Map<String, Any?>): List<DeviceSummary> =
+        root.arr("devices").orEmpty().mapNotNull { parseDeviceSummary(it) }
+
+    /**
      * 解析 `device.info` 业务消息。
      *
      * @param msg 业务消息
      * @return 解析结果；缺字段时用空串/空列表兜底
      */
-    fun parseDeviceInfoMsg(msg: Map<String, Any?>): DeviceInfoMsg = DeviceInfoMsg(
-        name = msg.str("name") ?: "",
-        os = msg.str("os") ?: "",
-        info = DeviceInfo(
-            arch = msg.str("arch") ?: "",
-            hostname = msg.str("hostname") ?: "",
-            daemonVersion = msg.str("daemon_version") ?: "",
-            home = msg.str("home") ?: "",
-            roots = msg.arr("roots").orEmpty().mapNotNull { it as? String },
-            tags = msg.arr("tags").orEmpty().mapNotNull { it as? String },
-            agents = msg.arr("agents").orEmpty().mapNotNull { parseAgentInfo(it) },
-        ),
-    )
+    fun parseDeviceInfoMsg(msg: Map<String, Any?>): DeviceInfoMsg {
+        val name = msg.str("name") ?: ""
+        val os = msg.str("os") ?: ""
+        return DeviceInfoMsg(
+            name = name,
+            os = os,
+            info = DeviceInfo(
+                name = name,
+                os = os,
+                arch = msg.str("arch") ?: "",
+                hostname = msg.str("hostname") ?: "",
+                daemonVersion = msg.str("daemon_version") ?: "",
+                home = msg.str("home") ?: "",
+                roots = msg.arr("roots").orEmpty().mapNotNull { it as? String },
+                tags = msg.arr("tags").orEmpty().mapNotNull { it as? String },
+                agents = msg.arr("agents").orEmpty().mapNotNull { parseAgentInfo(it) },
+            ),
+        )
+    }
 
     /**
      * 解析一个 agent 的可用情况。
@@ -248,6 +295,7 @@ object AgentProtocol {
             id = id,
             name = map.str("name") ?: id,
             version = map.str("version"),
+            icon = map.str("icon"),
             ready = map.bool("ready") ?: false,
             note = map.str("note"),
         )
@@ -276,17 +324,12 @@ object AgentProtocol {
      * @return 解析结果；缺少 worker/block/kind/op/n 之一时返回 null
      */
     fun parseBlockEvent(msg: Map<String, Any?>): BlockEvent? {
-        val worker = msg.str("worker") ?: return null
-        val block = msg.str("block") ?: return null
-        val kind = msg.str("kind") ?: return null
-        val op = msg.str("op") ?: return null
-        val n = msg.long("n") ?: return null
         return BlockEvent(
-            worker = worker,
-            n = n,
-            block = block,
-            kind = kind,
-            op = op,
+            worker = msg.str("worker") ?: return null,
+            n = msg.long("n") ?: return null,
+            block = msg.str("block") ?: return null,
+            kind = msg.str("kind") ?: return null,
+            op = msg.str("op") ?: return null,
             text = msg.str("text"),
             title = msg.str("title"),
             status = msg.str("status"),
@@ -308,6 +351,40 @@ object AgentProtocol {
             val content = map.str("content") ?: return@mapNotNull null
             content to (map.str("status") ?: "")
         }
+    }
+
+    /**
+     * 解析一道提问。
+     *
+     * @param value 原始 JSON 值
+     * @return 解析结果；缺少 id 时返回 null
+     */
+    fun parseAskQuestion(value: Any?): AskQuestion? {
+        val map = value.asStringMap() ?: return null
+        return AskQuestion(
+            id = map.str("id") ?: return null,
+            question = map.str("question") ?: "",
+            options = map.arr("options").orEmpty().mapNotNull { item ->
+                val option = item.asStringMap() ?: return@mapNotNull null
+                AskOption(option.str("label") ?: return@mapNotNull null, option.str("description"))
+            },
+            multi = map.bool("multi") ?: false,
+            recommended = map.long("recommended")?.toInt(),
+        )
+    }
+
+    /**
+     * 把回答编成 `worker.answer` 的 `answers` 字段。
+     *
+     * @param answers 回答；null 表示拒绝回答，线上协议里就是 JSON null
+     * @return 可交给 [AgentJson.stringify] 的值
+     */
+    fun encodeAnswers(answers: List<AskAnswer>?): Any? = answers?.map { answer ->
+        mapOf(
+            "id" to answer.id,
+            "selected" to answer.selected,
+            "custom" to answer.custom,
+        )
     }
 
     /**
@@ -344,7 +421,7 @@ object AgentProtocol {
     fun shouldApplyEvent(lastAppliedN: Long, n: Long): Boolean = n > lastAppliedN
 
     /**
-     * 把 worker.event 应用到已有块上（协议 §4.3）：
+     * 把 worker.event 应用到已有块上（协议 §9）：
      * - `set`：整块替换，未提供的字段变成空；
      * - `append`：只把 text 追加到末尾，其他字段保持原值。
      *
@@ -363,6 +440,79 @@ object AgentProtocol {
             entries = if (append && event.entries == null) prev?.entries else event.entries,
         )
     }
+
+    /**
+     * 解析已登录账号（`Me.account` 与 `POST /v2/login/redeem` 的响应）。
+     *
+     * @param value 原始 JSON 值
+     * @return 账号；null 值、缺字段或 provider 未知时返回 null
+     */
+    fun parseAccount(value: Any?): AgentAccount? {
+        val map = value.asStringMap() ?: return null
+        val provider = when (map.str("provider")) {
+            "email" -> LoginProvider.EMAIL
+            "discord" -> LoginProvider.DISCORD
+            else -> return null
+        }
+        return AgentAccount(
+            id = map.str("id") ?: return null,
+            provider = provider,
+            display = map.str("display") ?: "",
+        )
+    }
+
+    /**
+     * 解析一个 Team。
+     *
+     * @param value 原始 JSON 值
+     * @return Team；缺 id 时返回 null
+     */
+    fun parseTeam(value: Any?): AgentTeam? {
+        val map = value.asStringMap() ?: return null
+        return AgentTeam(
+            id = map.str("id") ?: return null,
+            name = map.str("name") ?: "",
+            role = if (map.str("role") == "owner") TeamRole.OWNER else TeamRole.MEMBER,
+            createdAt = map.long("created_at") ?: 0L,
+        )
+    }
+
+    /**
+     * 解析一个 Team 成员。
+     *
+     * @param value 原始 JSON 值
+     * @return 成员；缺 account_id 时返回 null
+     */
+    fun parseTeamMember(value: Any?): TeamMember? {
+        val map = value.asStringMap() ?: return null
+        val provider = when (map.str("provider")) {
+            "email" -> LoginProvider.EMAIL
+            "discord" -> LoginProvider.DISCORD
+            else -> return null
+        }
+        return TeamMember(
+            accountId = map.str("account_id") ?: return null,
+            display = map.str("display") ?: "",
+            provider = provider,
+            role = if (map.str("role") == "owner") TeamRole.OWNER else TeamRole.MEMBER,
+            joinedAt = map.long("joined_at") ?: 0L,
+        )
+    }
+
+    /**
+     * 解析邀请链接（`POST /v2/teams/{id}/invites` 的响应）。
+     *
+     * @param value 原始 JSON 值
+     * @return 邀请；缺 token 时返回 null
+     */
+    fun parseTeamInvite(value: Any?): TeamInvite? {
+        val map = value.asStringMap() ?: return null
+        return TeamInvite(
+            token = map.str("token") ?: return null,
+            url = map.str("url") ?: "",
+            expiresAt = map.long("expires_at") ?: 0L,
+        )
+    }
 }
 
 /**
@@ -371,4 +521,4 @@ object AgentProtocol {
  * @return 字符串键的对象；不是对象时返回 null
  */
 @Suppress("UNCHECKED_CAST")
-private fun Any?.asStringMap(): Map<String, Any?>? = this as? Map<String, Any?>
+internal fun Any?.asStringMap(): Map<String, Any?>? = this as? Map<String, Any?>

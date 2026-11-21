@@ -43,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -75,14 +76,18 @@ import kotlinx.coroutines.launch
  * 详情打开时拦截系统返回，先回列表而不是直接退出页面。
  *
  * @param hub AgentHub 实现；null 表示服务尚未就绪，展示占位页
+ * @param nav Agent 页导航状态（列表 / Worker / 扫码 / Team，及「连接电脑」浮层）
  * @param deviceFilter 左抽屉选中的设备 id，null = 全部
+ * @param onSelectDevice 配对成功后按新设备过滤
  * @param onOpenDrawer 用户点左上角菜单时触发，开合设备抽屉
  * @param onOpenCompanion 用户点右上角「伙伴」图标时触发
  */
 @Composable
 fun AgentRoute(
     hub: AgentHubApi?,
+    nav: AgentNav,
     deviceFilter: String?,
+    onSelectDevice: (String?) -> Unit,
     onOpenDrawer: () -> Unit,
     onOpenCompanion: () -> Unit,
 ) {
@@ -91,28 +96,38 @@ fun AgentRoute(
         return
     }
 
-    // 当前打开的 Worker id；null = 列表
-    var openWorkerId by remember { mutableStateOf<String?>(null) }
     val workers by hub.workers.collectAsState()
     val devices by hub.devices.collectAsState()
 
-    val openWorker = openWorkerId?.let { id -> workers.firstOrNull { it.id == id } }
+    // 子页拦截系统返回，先回列表而不是直接退出页面
+    BackHandler(enabled = nav.page != AgentPage.List) { nav.page = AgentPage.List }
 
-    BackHandler(enabled = openWorker != null) { openWorkerId = null }
-
-    if (openWorker != null) {
-        WorkerDetailScreen(
-            hub = hub,
-            worker = openWorker,
-            deviceName = devices.firstOrNull { it.id == openWorker.deviceId }?.name
-                ?: openWorker.deviceId,
-            onBack = { openWorkerId = null },
+    when (val page = nav.page) {
+        is AgentPage.Worker -> {
+            val worker = workers.firstOrNull { it.id == page.id }
+            if (worker == null) {
+                // Worker 被删掉了（forget / 换服务器）：回列表
+                LaunchedEffect(page.id) { nav.page = AgentPage.List }
+            } else {
+                WorkerDetailScreen(
+                    hub = hub,
+                    worker = worker,
+                    deviceName = deviceLabel(devices.firstOrNull { it.id == worker.deviceId }),
+                    onBack = { nav.page = AgentPage.List },
+                )
+            }
+        }
+        AgentPage.Scan -> QrScanScreen(
+            onResult = { nav.startPair(it) },
+            onBack = { nav.page = AgentPage.List },
         )
-    } else {
-        AgentScreen(
+        AgentPage.Team -> TeamScreen(hub = hub, nav = nav, onBack = { nav.page = AgentPage.List })
+        AgentPage.List -> AgentScreen(
             hub = hub,
+            nav = nav,
             deviceFilter = deviceFilter,
-            onOpenWorker = { openWorkerId = it },
+            onSelectDevice = onSelectDevice,
+            onOpenWorker = { nav.page = AgentPage.Worker(it) },
             onOpenDrawer = onOpenDrawer,
             onOpenCompanion = onOpenCompanion,
         )
@@ -124,7 +139,9 @@ fun AgentRoute(
  * FAB 展开成居中的「新建 Worker」表单卡，背景列表同步模糊。
  *
  * @param hub AgentHub 实现（设备、Worker、权限的唯一数据源）
+ * @param nav Agent 页导航状态（「连接电脑」浮层）
  * @param deviceFilter 左抽屉选中的设备 id，null = 全部
+ * @param onSelectDevice 配对成功后按新设备过滤
  * @param onOpenWorker 点 Worker 卡时触发，传入 worker id
  * @param onOpenDrawer 点左上角菜单时触发
  * @param onOpenCompanion 打开伙伴侧边栏
@@ -133,7 +150,9 @@ fun AgentRoute(
 @Composable
 fun AgentScreen(
     hub: AgentHubApi,
+    nav: AgentNav,
     deviceFilter: String?,
+    onSelectDevice: (String?) -> Unit,
     onOpenWorker: (String) -> Unit,
     onOpenDrawer: () -> Unit,
     onOpenCompanion: () -> Unit,
@@ -143,27 +162,35 @@ fun AgentScreen(
     val devices by hub.devices.collectAsState()
     val workers by hub.workers.collectAsState()
     val permissions by hub.permissions.collectAsState()
+    val asks by hub.asks.collectAsState()
 
     // 新建 Worker 表单是否展开
     var showNewWorker by remember { mutableStateOf(false) }
     BackHandler(enabled = showNewWorker) { showNewWorker = false }
+    BackHandler(enabled = nav.showConnect) {
+        nav.showConnect = false
+        nav.pairUri = null
+    }
 
-    // 表单展开时模糊背景列表（与新建任务一致）
+    // 表单 / 连接电脑浮层展开时模糊背景列表（与新建任务一致）
     val blurPx by animateFloatAsState(
-        targetValue = if (showNewWorker) 25f else 0f,
+        targetValue = if (showNewWorker || nav.showConnect) 25f else 0f,
         animationSpec = tween(300),
         label = "agentBackdropBlur",
     )
 
-    val deviceNames = remember(devices) { devices.associate { it.id to it.name } }
+    val deviceNames = remember(devices) { devices.associate { it.id to deviceLabel(it) } }
 
-    // 左抽屉按设备过滤：权限请求也按同一设备过滤，保证中间栏口径一致
+    // 左抽屉按设备过滤：权限请求与提问也按同一设备过滤，保证中间栏口径一致
     val visibleWorkers = if (deviceFilter == null) workers
     else workers.filter { it.deviceId == deviceFilter }
     val visiblePermissions = if (deviceFilter == null) permissions
     else permissions.filter { permission ->
         workers.firstOrNull { it.id == permission.workerId }?.deviceId == deviceFilter
     }
+    val visibleAsks = if (deviceFilter == null) asks
+    else asks.filter { ask -> workers.firstOrNull { it.id == ask.workerId }?.deviceId == deviceFilter }
+    val pendingCount = visiblePermissions.size + visibleAsks.size
 
     val activeWorkers = visibleWorkers.filter {
         it.state == WorkerState.STARTING || it.state == WorkerState.RUNNING ||
@@ -200,8 +227,8 @@ fun AgentScreen(
                         AgentTopBar(
                             title = deviceFilter?.let { deviceNames[it] ?: "已删除的设备" } ?: "Agent",
                             subtitle = buildString {
-                                if (visiblePermissions.isNotEmpty()) {
-                                    append("${visiblePermissions.size}项待你拍板 · ")
+                                if (pendingCount > 0) {
+                                    append("${pendingCount}项待你拍板 · ")
                                 }
                                 append("${activeWorkers.size}个进行中 · ${idleWorkers.size}个空闲")
                             },
@@ -235,7 +262,13 @@ fun AgentScreen(
                         }
                     },
                 ) { innerPadding ->
-                    if (visibleWorkers.isEmpty() && visiblePermissions.isEmpty()) {
+                    if (devices.isEmpty()) {
+                        // 还没连过电脑：引导卡代替空状态
+                        ConnectGuide(
+                            onConnect = { nav.showConnect = true },
+                            modifier = Modifier.padding(innerPadding),
+                        )
+                    } else if (visibleWorkers.isEmpty() && pendingCount == 0) {
                         AgentEmptyView(
                             title = "暂无 Worker",
                             hint = "点击 + 让电脑上的 agent 开工",
@@ -249,10 +282,21 @@ fun AgentScreen(
                                 .padding(horizontal = 16.dp),
                             contentPadding = PaddingValues(top = 8.dp, bottom = 96.dp),
                         ) {
-                            // ── 待你拍板：永远置顶 ──
-                            if (visiblePermissions.isNotEmpty()) {
+                            // ── 待你拍板（权限请求 + 提问）：永远置顶 ──
+                            if (pendingCount > 0) {
                                 item(key = "perm_header") {
-                                    SectionHeader("待你拍板", visiblePermissions.size)
+                                    SectionHeader("待你拍板", pendingCount)
+                                }
+                                items(visibleAsks, key = { "ask_${it.workerId}_${it.requestId}" }) { ask ->
+                                    val worker = workers.firstOrNull { it.id == ask.workerId }
+                                    Box(Modifier.padding(vertical = 4.dp)) {
+                                        AskPromptCard(
+                                            ask = ask,
+                                            worker = worker,
+                                            deviceName = worker?.let { deviceNames[it.deviceId] } ?: "未知设备",
+                                            onClick = { onOpenWorker(ask.workerId) },
+                                        )
+                                    }
                                 }
                                 items(
                                     visiblePermissions,
@@ -327,6 +371,15 @@ fun AgentScreen(
                         },
                     ),
                 )
+            }
+
+            // 连接电脑浮层：抽屉「连接电脑」、空状态引导卡、扫码/深链配对都打开它
+            AnimatedVisibility(
+                visible = nav.showConnect,
+                enter = fadeIn(tween(300, easing = FastOutSlowInEasing)),
+                exit = fadeOut(tween(300, easing = FastOutSlowInEasing)),
+            ) {
+                ConnectComputerOverlay(hub = hub, nav = nav, onPaired = onSelectDevice)
             }
         }
     }

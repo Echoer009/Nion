@@ -26,6 +26,12 @@
     <!-- 音乐模块：Android 14+ 媒体播放类型前台 Service 必须声明此权限，否则启动前台服务崩溃 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!-- 扫码配对：Super Agent 用相机扫电脑上的二维码 -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <!-- 没有相机的设备也能装（扫码页降级为手输/深链） -->
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
     <!-- Phone Agent 需要查询所有已安装应用来启动目标 App（Android 11+ Package Visibility）
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" /> -->
 
@@ -37,9 +43,12 @@
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.Nion">
+        <!-- singleTask：深链（扫码配对网页、登录回跳、邀请链接）回到已有实例走 onNewIntent，
+             不再叠出第二个 MainActivity（否则新实例停在首页，深链却被旧实例消费掉） -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTask"
             android:theme="@style/Theme.Nion">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -52,6 +61,27 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="nion" android:host="musicauth" />
+            </intent-filter>
+            <!-- Super Agent 深链：扫码配对的网页兜底、登录回跳、Team 邀请。
+                 解析后交给 AgentLinks，由 UI 决定是配对、兑换断言还是加入 Team -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="nion" android:host="pair" />
+                <data android:scheme="nion" android:host="agentauth" />
+                <data android:scheme="nion" android:host="team" />
+            </intent-filter>
+            <!-- Team 邀请链接 App Links：https://echonion.org/t/<token> 直接打开 App，
+                 没装 App 时由网页兜底（assetlinks.json 见 echonion 站点） -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="https"
+                    android:host="echonion.org"
+                    android:pathPrefix="/t/" />
             </intent-filter>
         </activity>
 

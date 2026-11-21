@@ -43,7 +43,11 @@ import androidx.navigation.compose.rememberNavController
 import com.echonion.nion.MainActivity
 import com.echonion.nion.NionApp
 import com.echonion.nion.core
+import com.echonion.nion.agent.AgentLink
+import com.echonion.nion.agent.AgentLinks
 import com.echonion.nion.ui.agent.AgentDevicePanel
+import com.echonion.nion.ui.agent.AgentNav
+import com.echonion.nion.ui.agent.AgentPage
 import com.echonion.nion.ui.agent.AgentRoute
 import com.echonion.nion.ui.agent.agentHubOrNull
 import com.echonion.nion.ui.components.DualPanelLayout
@@ -137,6 +141,27 @@ fun NionApp() {
     }
     // Agent 页左抽屉的设备过滤：null = 全部，否则只看该设备的 Worker（与中间列表共享）
     var agentDeviceFilter by remember { mutableStateOf<String?>(null) }
+    // Agent 页本地导航（列表 / Worker / 扫码 / Team / 连接电脑浮层），抽屉与深链共用
+    val agentNav = remember { AgentNav() }
+
+    // 深链（nion://pair、nion://agentauth、nion://team、echonion.org/t/…）：切到 Agent 页并交给对应屏处理
+    LaunchedEffect(Unit) {
+        AgentLinks.links.collect { link ->
+            when (link) {
+                is AgentLink.Pair -> agentNav.startPair(link.uri)
+                is AgentLink.Auth -> {
+                    agentNav.assertion = link.assertion
+                    agentNav.page = AgentPage.Team
+                }
+                is AgentLink.Team -> {
+                    agentNav.inviteToken = link.token
+                    agentNav.page = AgentPage.Team
+                }
+            }
+            AgentLinks.consume()
+            navigateToRoute(navController, "agent")
+        }
+    }
 
     /** 从任务详情/通知跳转专注页面时，携带的预选任务信息 */
     var preselectedFocusTaskId by remember { mutableStateOf<String?>(null) }
@@ -331,6 +356,15 @@ fun NionApp() {
                                     agentDeviceFilter = it
                                     dualState.closeLeft()
                                 },
+                                onAgentConnect = {
+                                    agentNav.page = AgentPage.List
+                                    agentNav.showConnect = true
+                                    dualState.closeLeft()
+                                },
+                                onAgentTeam = {
+                                    agentNav.page = AgentPage.Team
+                                    dualState.closeLeft()
+                                },
                                 onDrag = onDrag,
                                 onDragStopped = onDragStopped,
                                 modifier = modifier,
@@ -395,11 +429,13 @@ fun NionApp() {
                                 onOpenCompanion = { dualState.openRight() },
                             )
                         }
-                        // Super Agent：左抽屉设备列表 + 中间 Worker 列表/详情（开关关闭时 tab 隐藏）
+                        // Super Agent：左抽屉设备列表 + 中间 Worker 列表/详情
                         composable("agent") {
                             AgentRoute(
                                 hub = agentHub,
+                                nav = agentNav,
                                 deviceFilter = agentDeviceFilter,
+                                onSelectDevice = { agentDeviceFilter = it },
                                 onOpenDrawer = {
                                     if (dualState.isRightOpen) dualState.closeRight()
                                     dualState.toggleLeft()
@@ -556,6 +592,8 @@ private fun NionBottomNavBar(
  * @param agentHub AgentHub 实现，AgentDevicePanel 用它读写设备/连接状态
  * @param agentDeviceFilter Agent 页当前按哪台设备过滤（null = 全部）
  * @param onSelectAgentDevice 用户点设备时触发，传入设备 id（null = 全部）
+ * @param onAgentConnect Agent 抽屉点「连接电脑」
+ * @param onAgentTeam Agent 抽屉点「Team」
  * @param onDrag 侧边栏拖拽回调，由 DualPanelLayout 传入，传递拖拽偏移量
  * @param onDragStopped 侧边栏拖拽结束回调，由 DualPanelLayout 传入
  * @param modifier 由 DualPanelLayout 传入的布局修饰符（含宽度约束）
@@ -568,6 +606,8 @@ private fun NionLeftPanel(
     agentHub: com.echonion.nion.agent.AgentHubApi?,
     agentDeviceFilter: String?,
     onSelectAgentDevice: (String?) -> Unit,
+    onAgentConnect: () -> Unit,
+    onAgentTeam: () -> Unit,
     onDrag: (Float) -> Unit,
     onDragStopped: () -> Unit,
     modifier: Modifier,
@@ -586,11 +626,13 @@ private fun NionLeftPanel(
             modifier = modifier,
         )
     } else if (currentRoute == "agent") {
-        // Agent 路由 → 左滑呼出设备列表（连接状态 / 设备 / 配对 / 删除）
+        // Agent 路由 → 左滑呼出设备列表（连接状态 / 设备 / 连接电脑 / Team）
         AgentDevicePanel(
             hub = agentHub,
             selectedDeviceId = agentDeviceFilter,
             onSelectDevice = onSelectAgentDevice,
+            onConnect = onAgentConnect,
+            onTeam = onAgentTeam,
             onSidebarDrag = onDrag,
             onSidebarDragStopped = onDragStopped,
             modifier = modifier,

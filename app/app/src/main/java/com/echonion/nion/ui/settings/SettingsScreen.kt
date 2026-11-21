@@ -66,6 +66,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.collectAsState
+import com.echonion.nion.agent.AgentHubApi
+import com.echonion.nion.agent.DEFAULT_SERVER_URL
+import com.echonion.nion.ui.agent.AgentFormField
+import com.echonion.nion.ui.agent.agentHubOrNull
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -115,8 +120,6 @@ import com.echonion.nion.ui.icons.LucideIcons
  * @param onCustomThemeSelect 自定义主题选中回调，用户点击自定义主题卡片时触发
  * @param onCustomThemeDelete 自定义主题删除回调，用户点击删除图标时触发
  * @param onCustomThemeRename 自定义主题重命名回调，用户编辑名称后触发
- * @param agentEnabled 「Super Agent（实验）」开关当前状态
- * @param onAgentEnabledChange Super Agent 开关切换回调，上层负责写 agent_enabled 设置
  * @param onOpenCompanion 打开伙伴面板回调
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -129,8 +132,6 @@ fun SettingsScreen(
     onCustomThemeSelect: (CustomThemeEntry) -> Unit,
     onCustomThemeDelete: (String) -> Unit,
     onCustomThemeRename: (String, String) -> Unit,
-    agentEnabled: Boolean,
-    onAgentEnabledChange: (Boolean) -> Unit,
     onOpenCompanion: () -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -385,19 +386,15 @@ fun SettingsScreen(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // ── 实验功能区域（区域标题使用 secondary） ──
+            // ── 高级（区域标题使用 secondary） ──
             Text(
-                "实验功能",
+                "高级",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.secondary,
             )
 
-            // Super Agent：打开后底部导航出现 Agent tab
-            SuperAgentSwitchCard(
-                enabled = agentEnabled,
-                onEnabledChange = onAgentEnabledChange,
-            )
+            agentHubOrNull()?.let { ServerAddressCard(hub = it) }
 
             Spacer(modifier = Modifier.height(16.dp))
         }
@@ -405,19 +402,17 @@ fun SettingsScreen(
 }
 
 /**
- * Super Agent 开关卡片 —— 「实验功能」区域唯一一项。
+ * Agent 服务器地址卡 —— 与「数据管理」行同款（secondary 24dp 图标 + bodyLarge 标题 + bodySmall 说明）。
+ * 点开对话框改地址；自部署时填自己的 nion-relay 地址。换服务器会清掉已连接的电脑（它们属于旧服务器）。
  *
- * 打开后底部导航出现 Agent tab；关闭后 tab 隐藏、若正停在 Agent 页会被退回设置页。
- * 文案里说明这是实验功能、需要自建中继和电脑上的 daemon，避免用户打开后不知道下一步。
- *
- * @param enabled 当前开关状态
- * @param onEnabledChange 用户拨动开关时触发，上层负责持久化 agent_enabled
+ * @param hub AgentHub
  */
 @Composable
-private fun SuperAgentSwitchCard(
-    enabled: Boolean,
-    onEnabledChange: (Boolean) -> Unit,
-) {
+private fun ServerAddressCard(hub: AgentHubApi) {
+    val scope = rememberCoroutineScope()
+    val serverUrl by hub.serverUrl.collectAsState()
+    var editing by remember { mutableStateOf<String?>(null) }
+
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.medium,
@@ -426,34 +421,53 @@ private fun SuperAgentSwitchCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .clickable { editing = serverUrl }
                 .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
-                LucideIcons.SquareTerminal,
+                LucideIcons.Server,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.secondary,
                 modifier = Modifier.size(24.dp),
             )
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
+                Text("Agent 服务器", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
                 Text(
-                    "Super Agent（实验）",
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Text(
-                    "手机当总管：在这台手机上开电脑/服务器上的 Worker，需要自建中继和 nion-daemon",
+                    if (serverUrl == DEFAULT_SERVER_URL) "默认（echonion.org）" else serverUrl,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            Spacer(modifier = Modifier.width(8.dp))
-            Switch(
-                checked = enabled,
-                onCheckedChange = onEnabledChange,
-            )
         }
+    }
+
+    editing?.let { value ->
+        AlertDialog(
+            onDismissRequest = { editing = null },
+            shape = RoundedCornerShape(24.dp),
+            title = { Text("Agent 服务器", fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("自己部署了 nion-relay 才需要改。换服务器后，已连接的电脑要重新扫码。")
+                    AgentFormField(value = value, onValueChange = { editing = it }, placeholder = DEFAULT_SERVER_URL)
+                    TextButton(onClick = { editing = DEFAULT_SERVER_URL }) { Text("恢复默认") }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val url = value.trim().trimEnd('/')
+                        editing = null
+                        if (url != serverUrl) scope.launch { hub.setServerUrl(url) }
+                    },
+                    enabled = value.trim().startsWith("http"),
+                    shape = RoundedCornerShape(10.dp),
+                ) { Text("保存", fontWeight = FontWeight.SemiBold) }
+            },
+            dismissButton = { TextButton(onClick = { editing = null }) { Text("取消") } },
+        )
     }
 }
 

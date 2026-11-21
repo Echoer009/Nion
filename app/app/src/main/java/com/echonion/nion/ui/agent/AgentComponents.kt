@@ -1,5 +1,8 @@
 package com.echonion.nion.ui.agent
 
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -40,9 +43,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.echonion.nion.agent.AgentWorker
+import com.echonion.nion.agent.AskAnswer
+import com.echonion.nion.agent.PendingAsk
+import com.echonion.nion.ui.companion.AskQuestionsSection
+import com.echonion.nion.ui.companion.AskState
 import com.echonion.nion.agent.PendingPermission
 import com.echonion.nion.agent.PermissionOption
 import com.echonion.nion.ui.icons.LucideIcons
@@ -296,6 +304,8 @@ fun UnderlineSelector(
  * @param onSend 点发送时触发
  * @param enabled 是否可输入（Worker 已结束时为 false）
  * @param placeholder 占位提示
+ * @param ask Worker 挂起中的提问；非空时题目嵌进输入框顶部（与伙伴输入框同一组件），打字即当前题的自定义回答
+ * @param onAskSubmit 交卷
  */
 @Composable
 fun AgentChatInput(
@@ -304,6 +314,8 @@ fun AgentChatInput(
     onSend: () -> Unit,
     enabled: Boolean,
     placeholder: String,
+    ask: AskState? = null,
+    onAskSubmit: (List<AskAnswer>) -> Unit = {},
 ) {
     val scheme = MaterialTheme.colorScheme
     var focused by remember { mutableStateOf(false) }
@@ -312,8 +324,15 @@ fun AgentChatInput(
         shape = RoundedCornerShape(24.dp),
         color = scheme.primaryContainer.copy(alpha = if (focused) NionAlpha.BG_HIGHLIGHT else 0f),
         border = BorderStroke(2.dp, if (focused) scheme.primary else scheme.outline),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            // 提问出现/提交时输入框整体向上长高/缩回
+            .animateContentSize(spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow)),
     ) {
+      Column {
+        if (ask != null) {
+            AskQuestionsSection(state = ask, onSubmit = onAskSubmit)
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -334,7 +353,7 @@ fun AgentChatInput(
                     Box(Modifier.fillMaxWidth()) {
                         if (value.isEmpty()) {
                             Text(
-                                placeholder,
+                                if (ask != null) "也可以直接打字回答" else placeholder,
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = scheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_SUBTITLE),
                             )
@@ -351,6 +370,95 @@ fun AgentChatInput(
                     modifier = Modifier.size(20.dp),
                 )
             }
+        }
+      } // Column 闭合（提问区 + 输入行）
+    }
+}
+
+/**
+ * 「待你回答」卡 —— Worker 发来的提问在列表里的入口。版式与权限卡一致（任务卡底色、左侧 24dp 状态位），
+ * 只显示第一道题和题数，点一下进对话页在输入框里作答。
+ *
+ * @param ask 提问
+ * @param worker 该 Worker 的当前快照；null 表示本地还没有它的数据
+ * @param deviceName 设备展示名
+ * @param onClick 进入对话页
+ */
+@Composable
+fun AskPromptCard(ask: PendingAsk, worker: AgentWorker?, deviceName: String, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(scheme.surfaceContainerLowest, MaterialTheme.shapes.medium)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            )
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Box(modifier = Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+            Icon(LucideIcons.MessageCircle, contentDescription = null, tint = scheme.primary, modifier = Modifier.size(20.dp))
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                ask.questions.firstOrNull()?.question.orEmpty(),
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.Medium,
+                color = scheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                buildString {
+                    if (ask.questions.size > 1) append("${ask.questions.size} 个问题 · ")
+                    append(worker?.title ?: ask.workerId)
+                    append(" · ")
+                    append(deviceName)
+                    val time = relativeTime(ask.at)
+                    if (time.isNotEmpty()) append(" · ").append(time)
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = scheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_SECONDARY),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/**
+ * 还没连过电脑时的引导 —— 与空状态同款（居中 titleLarge + bodyMedium），下面多一个主色「连接电脑」按钮。
+ *
+ * @param onConnect 打开「连接电脑」浮层
+ */
+@Composable
+fun ConnectGuide(onConnect: () -> Unit, modifier: Modifier = Modifier) {
+    Box(modifier = modifier.fillMaxSize().padding(horizontal = 32.dp), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                "连接你的电脑",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "在电脑上跑一行命令，再用手机扫一下二维码，就能在这里指挥电脑上的 omp、Claude Code 等 agent 干活。",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(24.dp))
+            Button(
+                onClick = onConnect,
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+            ) { Text("连接电脑", fontWeight = FontWeight.SemiBold) }
         }
     }
 }

@@ -171,7 +171,7 @@ fun NewWorkerOverlay(
 
                 if (onlineDevices.isEmpty()) {
                     Text(
-                        "没有在线设备。先在电脑上运行 nion-daemon，再从左侧菜单接入这台手机。",
+                        "没有在线的电脑。从左侧菜单「连接电脑」接入一台，或者把电脑打开。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -191,7 +191,7 @@ fun NewWorkerOverlay(
 
                     FormLabel("设备")
                     UnderlineSelector(
-                        options = onlineDevices.map { it.id to it.name },
+                        options = onlineDevices.map { it.id to deviceLabel(it) },
                         selectedId = deviceId,
                         onSelect = { deviceId = it },
                     )
@@ -199,7 +199,7 @@ fun NewWorkerOverlay(
                     FormLabel("Agent")
                     if (readyAgents.isEmpty()) {
                         Text(
-                            "这台设备没有可用的 agent",
+                            "这台电脑上没有识别到能用的 agent。推荐装一个：omp、Claude Code、Gemini CLI 或 dsh（DeepSeek Harness）。装好后在左侧菜单长按这台电脑，点「重新检测 agent」。",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

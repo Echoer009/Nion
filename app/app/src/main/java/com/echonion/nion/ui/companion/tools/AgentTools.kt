@@ -12,8 +12,7 @@ import uniffi.nion_core.NionCore
 /**
  * Super Agent 工具组 —— 让伙伴成为 Router，把电脑上的活派给 Worker。
  *
- * 这套工具只在设置里 `agent_enabled == "true"` 时才注入给 LLM（见 [ToolRegistry.toolsForRoute]），
- * 关闭时工具列表、系统提示词与引入本文件前完全一致（字节级相同，保证前缀缓存命中）。
+ * 1.0 起 Super Agent 是正式功能，Agent tab 常驻，这套工具一直注入给 LLM。
  *
  * 设计要点：
  * - Worker 列表 / 设备列表都通过工具实时获取，**不**放进系统提示词，
@@ -25,17 +24,6 @@ import uniffi.nion_core.NionCore
  */
 object AgentTools {
 
-    /** settings 表里 Super Agent 总开关的 key，值为 "true" 时开启 */
-    const val KEY_AGENT_ENABLED = "agent_enabled"
-
-    /**
-     * 读取 Super Agent 开关。
-     *
-     * @param core NionCore 单例
-     * @return true 表示用户已开启 Super Agent（伙伴可以当 Router）
-     */
-    fun isEnabled(core: NionCore): Boolean = core.getSetting(KEY_AGENT_ENABLED) == "true"
-
     /** 本工具组全部工具，按 Router 的决策顺序排列：看设备 → 看 Worker → 派活 → 传话 → 停掉 */
     val all: List<Tool> = listOf(
         AgentDevicesTool,
@@ -45,6 +33,13 @@ object AgentTools {
         AgentStopTool,
     )
 }
+
+/**
+ * 设备名 —— 唯一来源是密文里的 `device.info`；还没收到 `device.info` 时用设备 id。
+ *
+ * @return 给模型看/给用户看的设备名
+ */
+private fun AgentDevice.displayName(): String = info?.name ?: id
 
 /**
  * 把字符串列表转成 JSONArray（避免依赖 org.json 的 Collection 构造函数重载差异）。

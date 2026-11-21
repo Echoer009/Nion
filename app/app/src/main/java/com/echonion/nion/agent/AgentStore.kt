@@ -7,19 +7,24 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
 /**
- * 发件箱里的一行。
+ * 发件箱里的一行 —— 存的是**明文**业务消息，写帧时才加密。
  *
- * @property id 发送序号（relay 幂等用的 id）
+ * 这样 hello 里 `last_id` 触发重新编号时，AAD 变了也能重新加密（协议 §6.3 第 1 条）。
+ *
+ * @property id 发送序号（relay 幂等用的 id，也是 AAD 里的序号）
  * @property to 收件身份（device id）
- * @property msg 业务消息 JSON 原文
+ * @property msg 业务消息 JSON 明文
+ * @property withBox 是否在 send 帧里带发送方 box 公钥（只有 pair.confirm 带）
  */
-data class OutboxRow(val id: Long, val to: String, val msg: String)
+data class OutboxRow(val id: Long, val to: String, val msg: String, val withBox: Boolean)
 
 /**
  * Super Agent 的本地存储 —— 独立的 `nion_agent.db`，不碰 Rust core 的 `nion.db`。
  *
  * 为什么不复用 nion.db：Agent 数据由 Kotlin 侧独占，表结构随协议演进较快；独立库既不
  * 影响 Rust 端 schema，也不会让两边迁移互相阻塞。
+ *
+ * v1（owner 密钥/配对码）从未发布给用户，所以 v2 直接升版重建，不写迁移。
  *
  * 线程约定：所有方法都是阻塞的 SQLite 调用，调用方必须保证在 Dispatchers.IO 上执行
  * （[AgentHub] 内已统一包在 IO 上下文里）。
@@ -30,7 +35,7 @@ class AgentStore(context: Context) :
     SQLiteOpenHelper(context.applicationContext, DB_NAME, null, VERSION) {
 
     /**
-     * 建表 —— 首次打开库时执行一次。
+     * 建表 —— 首次打开库（或从 v1 重建）时执行一次。
      *
      * @param db 可写库
      */
@@ -38,7 +43,7 @@ class AgentStore(context: Context) :
         db.execSQL("CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         db.execSQL(
             "CREATE TABLE devices(" +
-                "id TEXT PRIMARY KEY, name TEXT NOT NULL, os TEXT NOT NULL, " +
+                "id TEXT PRIMARY KEY, sign_pub TEXT NOT NULL, box_pub TEXT NOT NULL, box_sig TEXT NOT NULL, " +
                 "online INTEGER NOT NULL DEFAULT 0, last_seen INTEGER, paired_at INTEGER NOT NULL, info TEXT)",
         )
         db.execSQL(
@@ -62,69 +67,86 @@ class AgentStore(context: Context) :
                 "worker_id TEXT NOT NULL, request_id TEXT NOT NULL, title TEXT NOT NULL, detail TEXT, " +
                 "options TEXT NOT NULL, at_ms INTEGER NOT NULL, PRIMARY KEY(worker_id, request_id))",
         )
-        db.execSQL("CREATE TABLE outbox(id INTEGER PRIMARY KEY, to_id TEXT NOT NULL, msg TEXT NOT NULL)")
+        db.execSQL(
+            "CREATE TABLE asks(" +
+                "worker_id TEXT NOT NULL, request_id TEXT NOT NULL, questions TEXT NOT NULL, " +
+                "at_ms INTEGER NOT NULL, PRIMARY KEY(worker_id, request_id))",
+        )
+        db.execSQL(
+            "CREATE TABLE outbox(" +
+                "id INTEGER PRIMARY KEY, to_id TEXT NOT NULL, msg TEXT NOT NULL, " +
+                "with_box INTEGER NOT NULL DEFAULT 0)",
+        )
         db.execSQL("CREATE TABLE inbox_state(k TEXT PRIMARY KEY, v INTEGER NOT NULL)")
     }
 
     /**
-     * 升级库 —— 当前只有 v1，没有历史版本需要迁移。
+     * 升级库 —— v1 的 owner 密钥/配对码库直接丢弃重建（v1 从未发布给用户）。
      *
      * @param db 可写库
      * @param oldVersion 旧版本号
      * @param newVersion 新版本号
      */
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        db.execSQL("DROP TABLE IF EXISTS config")
+        db.execSQL("DROP TABLE IF EXISTS devices")
+        db.execSQL("DROP TABLE IF EXISTS workers")
+        db.execSQL("DROP TABLE IF EXISTS blocks")
+        db.execSQL("DROP TABLE IF EXISTS permissions")
+        db.execSQL("DROP TABLE IF EXISTS asks")
+        db.execSQL("DROP TABLE IF EXISTS outbox")
+        db.execSQL("DROP TABLE IF EXISTS inbox_state")
+        onCreate(db)
+    }
 
     // ------------------------------------------------------------------ 配置
 
     /**
-     * 读取 relay 配置。
+     * 读取服务器地址。
      *
-     * @return 配置；还没填过（或只填了一半）时返回 null
+     * @return 用户填的 relay 基址；没改过时返回 [DEFAULT_SERVER_URL]
      */
-    fun readConfig(): HubConfig? {
-        val values = readableDatabase.rawQuery("SELECT key, value FROM config", null).use { c ->
-            buildMap { while (c.moveToNext()) put(c.getString(0), c.getString(1)) }
+    fun readServerUrl(): String =
+        readableDatabase.rawQuery("SELECT value FROM config WHERE key=?", arrayOf(KEY_SERVER_URL)).use { c ->
+            if (c.moveToFirst()) c.getString(0).takeIf { it.isNotBlank() } ?: DEFAULT_SERVER_URL else DEFAULT_SERVER_URL
         }
-        val url = values[KEY_RELAY_URL]?.takeIf { it.isNotBlank() } ?: return null
-        val secret = values[KEY_OWNER_SECRET]?.takeIf { it.isNotBlank() } ?: return null
-        return HubConfig(url, secret)
+
+    /**
+     * 保存服务器地址。
+     *
+     * @param url relay 基址（已去掉末尾斜杠）
+     */
+    fun writeServerUrl(url: String) {
+        writableDatabase.insertWithOnConflict(
+            "config", null,
+            ContentValues().apply {
+                put("key", KEY_SERVER_URL)
+                put("value", url)
+            },
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
     }
 
     /**
-     * 保存 relay 配置。
+     * 换服务器时清空全部从旧服务器来的数据：设备、Worker、块、权限、提问、发件箱与队列游标。
      *
-     * @param config 新配置
+     * 身份密钥不动（同一把钥匙在新服务器上就是新的匿名 principal）。
      */
-    fun writeConfig(config: HubConfig) {
+    fun clearServerData() {
         val db = writableDatabase
         db.beginTransaction()
         try {
-            db.insertWithOnConflict(
-                "config", null,
-                ContentValues().apply {
-                    put("key", KEY_RELAY_URL)
-                    put("value", config.relayUrl)
-                },
-                SQLiteDatabase.CONFLICT_REPLACE,
-            )
-            db.insertWithOnConflict(
-                "config", null,
-                ContentValues().apply {
-                    put("key", KEY_OWNER_SECRET)
-                    put("value", config.ownerSecret)
-                },
-                SQLiteDatabase.CONFLICT_REPLACE,
-            )
+            db.delete("devices", null, null)
+            db.delete("workers", null, null)
+            db.delete("blocks", null, null)
+            db.delete("permissions", null, null)
+            db.delete("asks", null, null)
+            db.delete("outbox", null, null)
+            db.delete("inbox_state", null, null)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
-    }
-
-    /** 删除本地凭据（设备被 relay 吊销时用）。 */
-    fun clearConfig() {
-        writableDatabase.delete("config", null, null)
     }
 
     // ------------------------------------------------------------- 序号计数器
@@ -160,13 +182,13 @@ class AgentStore(context: Context) :
     // ------------------------------------------------------------------ 设备
 
     /**
-     * 读出全部设备。
+     * 读出全部已配对设备。
      *
      * @return 按配对时间升序的设备列表
      */
     fun devices(): List<AgentDevice> =
         readableDatabase.rawQuery(
-            "SELECT id, name, os, online, last_seen, paired_at, info FROM devices ORDER BY paired_at ASC",
+            "SELECT id, sign_pub, box_pub, online, last_seen, paired_at, info FROM devices ORDER BY paired_at ASC",
             null,
         ).use { c -> buildList { while (c.moveToNext()) add(readDevice(c)) } }
 
@@ -178,20 +200,21 @@ class AgentStore(context: Context) :
      */
     fun device(deviceId: String): AgentDevice? =
         readableDatabase.rawQuery(
-            "SELECT id, name, os, online, last_seen, paired_at, info FROM devices WHERE id=?",
+            "SELECT id, sign_pub, box_pub, online, last_seen, paired_at, info FROM devices WHERE id=?",
             arrayOf(deviceId),
         ).use { c -> if (c.moveToFirst()) readDevice(c) else null }
 
     /**
-     * 写入/更新一台设备（保留已有的 info 列）。
+     * 写入/更新一台设备的信任公钥与在线状态（保留已有的 info 列）。
      *
      * @param summary relay 给的设备摘要
      */
     fun upsertDevice(summary: DeviceSummary) {
         val db = writableDatabase
         val values = ContentValues().apply {
-            put("name", summary.name)
-            put("os", summary.os)
+            put("sign_pub", summary.signPub)
+            put("box_pub", summary.boxPub)
+            put("box_sig", summary.boxSig)
             put("online", if (summary.online) 1 else 0)
             put("paired_at", summary.pairedAt)
             put("last_seen", summary.lastSeen)
@@ -203,60 +226,37 @@ class AgentStore(context: Context) :
     }
 
     /**
-     * 用 relay 给的权威列表替换本地设备表：列表里没有的设备连同其 Worker 一起删掉。
-     *
-     * @param list `hello.devices`
-     */
-    fun replaceDevices(list: List<DeviceSummary>) {
-        val db = writableDatabase
-        db.beginTransaction()
-        try {
-            val incoming = list.map { it.id }.toSet()
-            devices().filter { it.id !in incoming }.forEach { deleteDevice(it.id) }
-            list.forEach { upsertDevice(it) }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
-        }
-    }
-
-    /**
-     * 更新设备的在线状态（presence 帧）。
+     * 只更新在线状态与最后在线时间（hello / presence 里 relay 权威的那部分）。
      *
      * @param deviceId 设备 id
      * @param online 是否在线
-     * @param at 判定时间
+     * @param lastSeen 最后在线时间（Unix 毫秒），可为 null
      */
-    fun setDeviceOnline(deviceId: String, online: Boolean, at: Long) {
+    fun setDeviceOnline(deviceId: String, online: Boolean, lastSeen: Long?) {
         val values = ContentValues().apply {
             put("online", if (online) 1 else 0)
-            if (online) put("last_seen", at)
+            put("last_seen", lastSeen)
         }
         writableDatabase.update("devices", values, "id=?", arrayOf(deviceId))
     }
 
     /**
-     * 写入 daemon 申报的设备详情（device.info）。
+     * 写入 daemon 申报的设备详情（device.info，密文里来的）。
      *
      * @param deviceId 设备 id
      * @param message 解析后的 device.info
      */
     fun setDeviceInfo(deviceId: String, message: DeviceInfoMsg) {
-        val values = ContentValues().apply {
-            put("name", message.name)
-            put("os", message.os)
-            put("info", encodeDeviceInfo(message.info))
-        }
-        // 设备行可能还没建（手机重装后 daemon 先到）：没有就补一行，relay 的 hello 稍后会补齐其他字段
-        if (writableDatabase.update("devices", values, "id=?", arrayOf(deviceId)) == 0) {
-            values.put("id", deviceId)
-            values.put("paired_at", System.currentTimeMillis())
-            writableDatabase.insertWithOnConflict("devices", null, values, SQLiteDatabase.CONFLICT_IGNORE)
-        }
+        writableDatabase.update(
+            "devices",
+            ContentValues().apply { put("info", encodeDeviceInfo(message.info)) },
+            "id=?",
+            arrayOf(deviceId),
+        )
     }
 
     /**
-     * 删除一台设备及其全部 Worker / 块 / 权限。
+     * 删除一台设备及其全部 Worker / 块 / 权限 / 提问。
      *
      * @param deviceId 设备 id
      */
@@ -283,8 +283,8 @@ class AgentStore(context: Context) :
      */
     private fun readDevice(c: Cursor) = AgentDevice(
         id = c.getString(0),
-        name = c.getString(1),
-        os = c.getString(2),
+        signPub = c.getString(1),
+        boxPub = c.getString(2),
         online = c.getLong(3) != 0L,
         lastSeen = c.longOrNull(4),
         pairedAt = c.getLong(5),
@@ -422,27 +422,31 @@ class AgentStore(context: Context) :
     /**
      * 读出全部待补发的汇报（Worker 信息 + 设备名）。
      *
+     * 设备名来自密文里的 `device.info`，relay 不知道。
+     *
      * @return 按结算时间升序的汇报
      */
     fun pendingReports(): List<WorkerReport> =
         readableDatabase.rawQuery(
-            "SELECT w.id, w.title, COALESCE(d.name, w.device_id), w.agent, w.state, w.summary, w.detail " +
+            "SELECT w.id, w.title, d.info, w.device_id, w.agent, w.state, w.summary, w.detail " +
                 "FROM workers w LEFT JOIN devices d ON d.id = w.device_id " +
                 "WHERE w.report_pending=1 ORDER BY w.updated_at ASC",
             null,
         ).use { c ->
             buildList {
                 while (c.moveToNext()) {
-                    val state = AgentProtocol.parseWorkerState(c.getString(4)) ?: WorkerState.FAILED
+                    val state = AgentProtocol.parseWorkerState(c.getString(5)) ?: WorkerState.FAILED
+                    val deviceName = c.stringOrNull(2)?.let { decodeDeviceInfo(it)?.name }
+                        ?: c.getString(3)
                     add(
                         WorkerReport(
                             workerId = c.getString(0),
                             title = c.getString(1),
-                            deviceName = c.getString(2),
-                            agent = c.getString(3),
+                            deviceName = deviceName,
+                            agent = c.getString(4),
                             state = state,
-                            summary = c.stringOrNull(5),
-                            detail = c.stringOrNull(6),
+                            summary = c.stringOrNull(6),
+                            detail = c.stringOrNull(7),
                         ),
                     )
                 }
@@ -459,7 +463,7 @@ class AgentStore(context: Context) :
     }
 
     /**
-     * 删除一个 Worker 及其块与权限（forget / 设备删除时用）。
+     * 删除一个 Worker 及其块、权限、提问（forget / 设备删除时用）。
      *
      * @param workerId Worker id
      */
@@ -469,6 +473,7 @@ class AgentStore(context: Context) :
         try {
             db.delete("blocks", "worker_id=?", arrayOf(workerId))
             db.delete("permissions", "worker_id=?", arrayOf(workerId))
+            db.delete("asks", "worker_id=?", arrayOf(workerId))
             db.delete("workers", "id=?", arrayOf(workerId))
             db.setTransactionSuccessful()
         } finally {
@@ -580,7 +585,7 @@ class AgentStore(context: Context) :
     }
 
     /**
-     * 插入一条"本地乐观"的 user 块 —— 发出去的话先显示，daemon 回执到达后被替换。
+     * 插入一条「本地乐观」的 user 块 —— 发出去的话先显示，daemon 回执到达后被替换。
      *
      * @param workerId Worker id
      * @param block 块 id（用发送序号命名，保证唯一）
@@ -682,20 +687,82 @@ class AgentStore(context: Context) :
         writableDatabase.delete("permissions", "worker_id=?", arrayOf(workerId))
     }
 
+    // ------------------------------------------------------------------ 提问
+
+    /**
+     * 读出全部待回答的提问。
+     *
+     * @return 按到达时间升序
+     */
+    fun asks(): List<PendingAsk> =
+        readableDatabase.rawQuery(
+            "SELECT worker_id, request_id, questions, at_ms FROM asks ORDER BY at_ms ASC",
+            null,
+        ).use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    add(
+                        PendingAsk(
+                            workerId = c.getString(0),
+                            requestId = c.getString(1),
+                            questions = decodeQuestions(c.getString(2)),
+                            at = c.getLong(3),
+                        ),
+                    )
+                }
+            }
+        }
+
+    /**
+     * 写入/更新一条提问（重启后仍在，`worker.ask_resolved` 才删）。
+     *
+     * @param ask 待回答的提问
+     */
+    fun upsertAsk(ask: PendingAsk) {
+        val values = ContentValues().apply {
+            put("worker_id", ask.workerId)
+            put("request_id", ask.requestId)
+            put("questions", encodeQuestions(ask.questions))
+            put("at_ms", ask.at)
+        }
+        writableDatabase.insertWithOnConflict("asks", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    /**
+     * 删除一条提问（已答或已取消）。
+     *
+     * @param workerId Worker id
+     * @param requestId 提问 id
+     */
+    fun deleteAsk(workerId: String, requestId: String) {
+        writableDatabase.delete("asks", "worker_id=? AND request_id=?", arrayOf(workerId, requestId))
+    }
+
+    /**
+     * 删除某个 Worker 的全部提问。
+     *
+     * @param workerId Worker id
+     */
+    fun deleteAsksOfWorker(workerId: String) {
+        writableDatabase.delete("asks", "worker_id=?", arrayOf(workerId))
+    }
+
     // ---------------------------------------------------------------- 发件箱
 
     /**
-     * 把一条待发消息写进发件箱。
+     * 把一条待发明文消息写进发件箱（写帧时才加密）。
      *
      * @param id 发送序号
      * @param to 收件身份
-     * @param msgJson 业务消息 JSON
+     * @param msgJson 业务消息 JSON 明文
+     * @param withBox 是否在 send 帧里带发送方 box 公钥
      */
-    fun insertOutbox(id: Long, to: String, msgJson: String) {
+    fun insertOutbox(id: Long, to: String, msgJson: String, withBox: Boolean) {
         val values = ContentValues().apply {
             put("id", id)
             put("to_id", to)
             put("msg", msgJson)
+            put("with_box", if (withBox) 1 else 0)
         }
         writableDatabase.insertWithOnConflict("outbox", null, values, SQLiteDatabase.CONFLICT_IGNORE)
     }
@@ -706,8 +773,10 @@ class AgentStore(context: Context) :
      * @return 按 id 升序（relay 要求按 id 顺序重发）
      */
     fun pendingOutbox(): List<OutboxRow> =
-        readableDatabase.rawQuery("SELECT id, to_id, msg FROM outbox ORDER BY id ASC", null).use { c ->
-            buildList { while (c.moveToNext()) add(OutboxRow(c.getLong(0), c.getString(1), c.getString(2))) }
+        readableDatabase.rawQuery("SELECT id, to_id, msg, with_box FROM outbox ORDER BY id ASC", null).use { c ->
+            buildList {
+                while (c.moveToNext()) add(OutboxRow(c.getLong(0), c.getString(1), c.getString(2), c.getLong(3) != 0L))
+            }
         }
 
     /**
@@ -720,8 +789,10 @@ class AgentStore(context: Context) :
     }
 
     /**
-     * relay 记着的我方最大发送 id 超过本地计数（本地库被清过）时，把未确认发送按原顺序重新编号到 lastId 之后，
-     * 并持久化新的发送计数。见协议 §3.2。
+     * relay 记着的我方最大发送 id 超过本地计数（本地库被清过）时，把未确认发送按原顺序重新编号到
+     * lastId 之后，并持久化新的发送计数（协议 §6.3 第 1 条）。
+     *
+     * 只改明文与 id，加密在写帧时按新 id 重做（AAD 里带序号）。
      *
      * @param lastId hello 里的 last_id
      * @param allocated 本地分配过的最大发送 id
@@ -734,7 +805,7 @@ class AgentStore(context: Context) :
         try {
             val rows = pendingOutbox()
             db.delete("outbox", null, null)
-            rows.forEachIndexed { i, row -> insertOutbox(lastId + 1 + i, row.to, row.msg) }
+            rows.forEachIndexed { i, row -> insertOutbox(lastId + 1 + i, row.to, row.msg, row.withBox) }
             val next = lastId + rows.size
             writeCounter(COUNTER_SEND_ID, next)
             db.setTransactionSuccessful()
@@ -747,13 +818,15 @@ class AgentStore(context: Context) :
     // ------------------------------------------------------------ JSON 列编解码
 
     /**
-     * 把 DeviceInfo 编成 JSON（落 devices.info 列）。
+     * 把 DeviceInfo 编成 JSON（落 devices.info 列；名字与系统只存在于这里，relay 看不到）。
      *
      * @param info 设备详情
      * @return JSON 文本
      */
     private fun encodeDeviceInfo(info: DeviceInfo): String = AgentJson.stringify(
         mapOf(
+            "name" to info.name,
+            "os" to info.os,
             "arch" to info.arch,
             "hostname" to info.hostname,
             "daemon_version" to info.daemonVersion,
@@ -765,6 +838,7 @@ class AgentStore(context: Context) :
                     "id" to it.id,
                     "name" to it.name,
                     "version" to it.version,
+                    "icon" to it.icon,
                     "ready" to it.ready,
                     "note" to it.note,
                 )
@@ -781,6 +855,8 @@ class AgentStore(context: Context) :
     private fun decodeDeviceInfo(json: String): DeviceInfo? {
         val m = runCatching { AgentJson.parse(json) }.getOrNull() as? Map<String, Any?> ?: return null
         return DeviceInfo(
+            name = m.str("name") ?: "",
+            os = m.str("os") ?: "",
             arch = m.str("arch") ?: "",
             hostname = m.str("hostname") ?: "",
             daemonVersion = m.str("daemon_version") ?: "",
@@ -833,12 +909,40 @@ class AgentStore(context: Context) :
         (runCatching { AgentJson.parse(json) }.getOrNull() as? List<Any?>).orEmpty()
             .mapNotNull { AgentProtocol.parsePermissionOption(it) }
 
-    /** 配置表里 relay 基址的 key */
+    /**
+     * 把提问的题目编成 JSON 数组。
+     *
+     * @param questions 题目
+     * @return JSON 文本
+     */
+    private fun encodeQuestions(questions: List<AskQuestion>): String = AgentJson.stringify(
+        questions.map {
+            mapOf(
+                "id" to it.id,
+                "question" to it.question,
+                "options" to it.options.map { option ->
+                    mapOf("label" to option.label, "description" to option.description)
+                },
+                "multi" to it.multi,
+                "recommended" to it.recommended,
+            )
+        },
+    )
+
+    /**
+     * 把 questions 列解析回题目列表。
+     *
+     * @param json 列内容
+     * @return 题目列表；损坏时为空列表
+     */
+    private fun decodeQuestions(json: String): List<AskQuestion> =
+        (runCatching { AgentJson.parse(json) }.getOrNull() as? List<Any?>).orEmpty()
+            .mapNotNull { AgentProtocol.parseAskQuestion(it) }
+
     private companion object {
         const val DB_NAME = "nion_agent.db"
-        const val VERSION = 1
-        const val KEY_RELAY_URL = "relay_url"
-        const val KEY_OWNER_SECRET = "owner_secret"
+        const val VERSION = 2
+        const val KEY_SERVER_URL = "server_url"
     }
 }
 

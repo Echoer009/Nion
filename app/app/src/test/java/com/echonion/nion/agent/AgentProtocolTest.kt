@@ -7,10 +7,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Super Agent 协议编解码与块合并规则的单元测试。
+ * Super Agent v2 协议编解码与块合并规则的单元测试。
  *
- * 只覆盖"真出错就会让消息丢失/重复/串块"的部分：
- * deliver 去重与累计 ack 的序号逻辑、worker.event 的 set/append 规则、信封编解码。
+ * 只覆盖"真出错就会让消息丢失/重复/串块/多算一次"的部分：
+ * deliver 去重与累计 ack 的序号逻辑、worker.event 的 set/append 规则、v2 帧与业务消息的字段。
  */
 class AgentProtocolTest {
 
@@ -98,50 +98,79 @@ class AgentProtocolTest {
     }
 
     /**
-     * hello 帧：owner 连接时带设备列表，字段按 snake_case 解析。
+     * hello 帧：user 连接时带设备列表，设备摘要包含两组公钥与 box 背书。
      */
     @Test
     fun `解析 hello 帧的设备列表`() {
         val text = """
-            {"t":"hello","you":"owner","devices":[
-              {"id":"dev_ab12cd34ef56","name":"MacBook","os":"macos","online":true,
-               "last_seen":1763750000000,"paired_at":1763740000000}
+            {"t":"hello","you":"u_gr2q7gf5lh6pzfdnurnk","last_id":16,"devices":[
+              {"id":"d_wyxim75c6m5p4ywv22yw","sign_pub":"SIGN","box_pub":"BOX","box_sig":"SIG",
+               "online":true,"last_seen":1763750000000,"paired_at":1763740000000}
             ]}
         """.trimIndent()
         val frame = AgentProtocol.decodeServerFrame(text) as ServerFrame.Hello
-        assertEquals("owner", frame.you)
+        assertEquals("u_gr2q7gf5lh6pzfdnurnk", frame.you)
+        assertEquals(16L, frame.lastId)
         val device = frame.devices!!.single()
-        assertEquals("dev_ab12cd34ef56", device.id)
-        assertEquals("MacBook", device.name)
-        assertEquals("macos", device.os)
+        assertEquals("d_wyxim75c6m5p4ywv22yw", device.id)
+        assertEquals("SIGN", device.signPub)
+        assertEquals("BOX", device.boxPub)
+        assertEquals("SIG", device.boxSig)
         assertTrue(device.online)
         assertEquals(1763750000000L, device.lastSeen)
         assertEquals(1763740000000L, device.pairedAt)
     }
 
     /**
-     * deliver 帧：seq 是整数、msg 是原样的业务对象。
+     * device 连接的 hello 不带 devices。
      */
     @Test
-    fun `解析 deliver 帧并取出业务字段`() {
-        val text = """
-            {"t":"deliver","seq":41,"from":"dev_ab12cd34ef56","at":1763750000000,
-             "msg":{"type":"worker.state","worker":"w_1","state":"idle","agent":"omp",
-                    "cwd":"/tmp","title":"修 bug","summary":"做完了","at":1763750000000}}
-        """.trimIndent()
-        val frame = AgentProtocol.decodeServerFrame(text) as ServerFrame.Deliver
-        assertEquals(41L, frame.seq)
-        assertEquals("dev_ab12cd34ef56", frame.from)
-        assertEquals("worker.state", frame.msg.str("type"))
-        assertEquals(WorkerState.IDLE, AgentProtocol.parseWorkerState(frame.msg.str("state")))
+    fun `解析不带设备列表的 hello`() {
+        val frame = AgentProtocol.decodeServerFrame("""{"t":"hello","you":"d_x","last_id":0}""") as ServerFrame.Hello
+        assertNull(frame.devices)
+        assertEquals(0L, frame.lastId)
     }
 
     /**
-     * 未知帧类型/坏 JSON 必须被忽略而不是崩溃（向前兼容）。
+     * deliver 帧：seq 是接收方队列序号，id 是发送方序号（拼 AAD 用），box 只有 pair.confirm 带。
+     */
+    @Test
+    fun `解析 deliver 帧`() {
+        val frame = AgentProtocol.decodeServerFrame(
+            """
+            {"t":"deliver","seq":41,"from":"d_wyxim75c6m5p4ywv22yw","id":17,"at":1763750000000,
+             "ciphertext":"CT"}
+            """.trimIndent(),
+        ) as ServerFrame.Deliver
+        assertEquals(41L, frame.seq)
+        assertEquals("d_wyxim75c6m5p4ywv22yw", frame.from)
+        assertEquals(17L, frame.id)
+        assertEquals("CT", frame.ciphertext)
+        assertNull(frame.box)
+
+        val withBox = AgentProtocol.decodeServerFrame(
+            """{"t":"deliver","seq":42,"from":"u_x","id":1,"at":1,"box":"UB","ciphertext":"CT2"}""",
+        ) as ServerFrame.Deliver
+        assertEquals("UB", withBox.box)
+    }
+
+    /**
+     * gap 帧：队列溢出时 relay 插一条，占一个 seq，必须 ack。
+     */
+    @Test
+    fun `解析 gap 帧`() {
+        val frame = AgentProtocol.decodeServerFrame("""{"t":"gap","seq":43,"dropped":120}""") as ServerFrame.Gap
+        assertEquals(43L, frame.seq)
+        assertEquals(120L, frame.dropped)
+    }
+
+    /**
+     * 未知帧类型/坏 JSON/缺 ciphertext 必须被忽略而不是崩溃（向前兼容）。
      */
     @Test
     fun `未知帧与坏 JSON 返回 null`() {
         assertNull(AgentProtocol.decodeServerFrame("""{"t":"something_new","x":1}"""))
+        assertNull(AgentProtocol.decodeServerFrame("""{"t":"deliver","seq":1,"from":"d_x","id":1}"""))
         assertNull(AgentProtocol.decodeServerFrame("not json"))
         assertNull(AgentProtocol.decodeServerFrame(""))
     }
@@ -166,17 +195,22 @@ class AgentProtocolTest {
     }
 
     /**
-     * send 信封可被重新解析：id/to/msg 都要原样还原（relay 靠 id 幂等）。
+     * send 信封可被重新解析：id/to/ciphertext 原样还原，只有 pair.confirm 带 box。
      */
     @Test
     fun `send 信封往返解析`() {
-        val msg = mapOf("type" to "worker.send", "worker" to "w_1", "text" to "带\"引号\"和\n换行")
-        val frame = AgentProtocol.encodeSend(id = 17, to = "dev_ab12cd34ef56", msgJson = AgentJson.stringify(msg))
+        val frame = AgentProtocol.encodeSend(id = 17, to = "d_wyxim75c6m5p4ywv22yw", ciphertext = "CT", box = null)
         val root = AgentJson.parse(frame) as Map<String, Any?>
         assertEquals("send", root.str("t"))
         assertEquals(17L, root.long("id"))
-        assertEquals("dev_ab12cd34ef56", root.str("to"))
-        assertEquals(msg, root.obj("msg"))
+        assertEquals("d_wyxim75c6m5p4ywv22yw", root.str("to"))
+        assertEquals("CT", root.str("ciphertext"))
+        assertNull(root.str("box"))
+
+        val withBox = AgentJson.parse(
+            AgentProtocol.encodeSend(id = 1, to = "d_x", ciphertext = "CT", box = "UB"),
+        ) as Map<String, Any?>
+        assertEquals("UB", withBox.str("box"))
     }
 
     /**
@@ -198,7 +232,7 @@ class AgentProtocolTest {
     }
 
     /**
-     * device.info 的 agents 列表决定手机能不能 spawn：ready/note 必须正确解析。
+     * device.info 的 agents 列表决定手机能不能 spawn：icon/version/ready/note 必须正确解析。
      */
     @Test
     fun `解析 device info 的 agent 列表`() {
@@ -206,16 +240,55 @@ class AgentProtocolTest {
             """
             {"type":"device.info","name":"MacBook","os":"macos","arch":"aarch64","hostname":"mbp",
              "daemon_version":"0.1.0","home":"/Users/a","roots":["/Users/a/code"],"tags":["work"],
-             "agents":[{"id":"omp","name":"omp","version":"19.0.0","ready":true,"note":null},
-                       {"id":"claude","name":"claude","version":null,"ready":false,"note":"未安装"}]}
+             "agents":[{"id":"omp","name":"omp","version":"19.0.0","icon":"https://x/omp.png","ready":true,"note":null},
+                       {"id":"claude-acp","name":"Claude Code","version":null,"icon":null,"ready":false,"note":"未安装"}]}
             """.trimIndent(),
         ) as Map<String, Any?>
         val info = AgentProtocol.parseDeviceInfoMsg(msg)
         assertEquals("MacBook", info.name)
+        assertEquals("macos", info.info.os)
         assertEquals(listOf("/Users/a/code"), info.info.roots)
         assertEquals(2, info.info.agents.size)
+        assertEquals("https://x/omp.png", info.info.agents[0].icon)
         assertTrue(info.info.agents[0].ready)
         assertFalse(info.info.agents[1].ready)
         assertEquals("未安装", info.info.agents[1].note)
+    }
+
+    /**
+     * worker.ask 的题目：选项、多选、推荐下标都要解析出来（纯文本题 options 为空）。
+     */
+    @Test
+    fun `解析 worker ask 的题目`() {
+        val msg = AgentJson.parse(
+            """
+            {"type":"worker.ask","worker":"w_1","request_id":"r_1","at":1763750000000,
+             "questions":[{"id":"q1","question":"用哪个库？",
+                           "options":[{"label":"OkHttp","description":null},{"label":"Ktor","description":"协程友好"}],
+                           "multi":false,"recommended":0},
+                          {"id":"q2","question":"备注","options":[],"multi":true,"recommended":null}]}
+            """.trimIndent(),
+        ) as Map<String, Any?>
+        val questions = msg.arr("questions").orEmpty().mapNotNull { AgentProtocol.parseAskQuestion(it) }
+        assertEquals(2, questions.size)
+        assertEquals("用哪个库？", questions[0].question)
+        assertEquals(listOf("OkHttp", "Ktor"), questions[0].options.map { it.label })
+        assertEquals("协程友好", questions[0].options[1].description)
+        assertEquals(0, questions[0].recommended)
+        assertEquals(emptyList<AskOption>(), questions[1].options)
+        assertTrue(questions[1].multi)
+        assertNull(questions[1].recommended)
+    }
+
+    /**
+     * 回答编码：answers 为 null 时线上就是 JSON null（拒绝回答）。
+     */
+    @Test
+    fun `编码 worker answer`() {
+        assertNull(AgentProtocol.encodeAnswers(null))
+        assertEquals(
+            listOf(mapOf("id" to "q1", "selected" to listOf("OkHttp"), "custom" to null)),
+            AgentProtocol.encodeAnswers(listOf(AskAnswer(id = "q1", selected = listOf("OkHttp"), custom = null))),
+        )
     }
 }

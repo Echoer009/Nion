@@ -62,12 +62,14 @@ import kotlinx.coroutines.launch
  * 标题 + 条目列表（选中项 secondaryContainer 底 + 左侧主色竖条）+ 底部次要操作按钮。
  *
  * 条目：「全部」+ 每台设备（名称、在线/离线 · Worker 数 · 可用 agent）。
- * 点设备 = 主列表按设备过滤；长按 = 删除设备（确认后 relay 侧吊销 + 本地清理）。
- * 中继连接状态作为「全部」的副文本；未配置时底部按钮变成「配置中继」。
+ * 点设备 = 主列表按设备过滤；长按 = 设备操作（重新检测 agent / 删除）。
+ * 服务器连接状态作为「全部」的副文本；底部「连接电脑」，服务器开放登录时再给一个「Team」入口。
  *
  * @param hub AgentHub 实现；null 表示服务尚未注册
  * @param selectedDeviceId 当前过滤的设备 id，null 表示「全部」
  * @param onSelectDevice 用户点某个设备时触发，传入设备 id（null = 全部）
+ * @param onConnect 点「连接电脑」
+ * @param onTeam 点「Team」
  * @param onSidebarDrag 拖拽回调，转发给 DualPanelLayout
  * @param onSidebarDragStopped 拖拽结束回调，转发给 DualPanelLayout
  * @param modifier 由 DualPanelLayout 传入的宽度等约束
@@ -77,6 +79,8 @@ fun AgentDevicePanel(
     hub: AgentHubApi?,
     selectedDeviceId: String?,
     onSelectDevice: (String?) -> Unit,
+    onConnect: () -> Unit,
+    onTeam: () -> Unit,
     onSidebarDrag: (Float) -> Unit,
     onSidebarDragStopped: () -> Unit,
     modifier: Modifier = Modifier,
@@ -85,10 +89,8 @@ fun AgentDevicePanel(
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
 
-    // 中继配置对话框 / 配对码对话框 / 待删除设备（长按后弹出确认）
-    var showConfigDialog by remember { mutableStateOf(false) }
-    var showPairDialog by remember { mutableStateOf(false) }
-    var pendingDelete by remember { mutableStateOf<AgentDevice?>(null) }
+    // 长按后弹出操作的设备
+    var actionDevice by remember { mutableStateOf<AgentDevice?>(null) }
 
     Surface(
         modifier = modifier.draggable(
@@ -125,6 +127,7 @@ fun AgentDevicePanel(
             val connection by hub.connection.collectAsState()
             val devices by hub.devices.collectAsState()
             val workers by hub.workers.collectAsState()
+            val loginAvailable by hub.loginAvailable.collectAsState()
 
             // 每台设备当前的 Worker 数（含已结束的，便于判断这台机器在干什么）
             val workerCounts = remember(workers) {
@@ -140,8 +143,8 @@ fun AgentDevicePanel(
                         icon = LucideIcons.SquareTerminal,
                         name = "全部",
                         subtitle = when (connection) {
-                            ConnState.ONLINE -> if (workers.isEmpty()) "中继在线" else "中继在线 · ${workers.size}个Worker"
-                            else -> "中继${connectionLabel(connection)}"
+                            ConnState.ONLINE -> if (workers.isEmpty()) "服务器在线" else "服务器在线 · ${workers.size}个Worker"
+                            else -> "服务器${connectionLabel(connection)}"
                         },
                         subtitleIsError = connection == ConnState.UNAUTHORIZED,
                         isActive = selectedDeviceId == null,
@@ -153,7 +156,7 @@ fun AgentDevicePanel(
                     val agents = device.info?.agents.orEmpty().filter { it.ready }.joinToString("、") { it.name }
                     DrawerItem(
                         icon = LucideIcons.Monitor,
-                        name = device.name,
+                        name = deviceLabel(device),
                         subtitle = buildString {
                             append(if (device.online) "在线" else "离线")
                             if (count > 0) append(" · ${count}个Worker")
@@ -163,27 +166,22 @@ fun AgentDevicePanel(
                         isActive = device.id == selectedDeviceId,
                         onClick = { onSelectDevice(device.id) },
                         onLongClick = {
-                            // 长按要"有感觉"：先震一下再弹确认框
+                            // 长按要"有感觉"：先震一下再弹操作框
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            pendingDelete = device
+                            actionDevice = device
                         },
                     )
                 }
             }
 
-            // 底部次要操作：未配置中继时先配中继，否则接入新设备
-            val unconfigured = connection == ConnState.UNCONFIGURED || connection == ConnState.UNAUTHORIZED
-            DrawerActionButton(
-                text = if (unconfigured) "配置中继" else "接入新设备",
-                onClick = { if (unconfigured) showConfigDialog = true else showPairDialog = true },
-            )
-            if (!unconfigured) {
+            DrawerActionButton(text = "连接电脑", onClick = onConnect)
+            if (loginAvailable) {
                 TextButton(
-                    onClick = { showConfigDialog = true },
+                    onClick = onTeam,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        "中继设置",
+                        "Team",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_SECONDARY),
                     )
@@ -194,95 +192,17 @@ fun AgentDevicePanel(
 
     if (hub == null) return
 
-    // ── 中继配置对话框：地址 + owner 密钥，保存后立即重连 ──
-    if (showConfigDialog) {
-        // 初值取自已保存的配置；没有就用默认中继地址
-        var relayUrl by remember { mutableStateOf(hub.config.value?.relayUrl ?: DEFAULT_RELAY_URL) }
-        var ownerSecret by remember { mutableStateOf(hub.config.value?.ownerSecret.orEmpty()) }
-        var busy by remember { mutableStateOf(false) }
-        var error by remember { mutableStateOf<String?>(null) }
-
-        AgentDialog(
-            title = "中继设置",
-            confirmText = if (busy) "连接中…" else "保存",
-            confirmEnabled = !busy && relayUrl.isNotBlank() && ownerSecret.isNotBlank(),
-            onConfirm = {
-                busy = true
-                error = null
-                scope.launch {
-                    // relay 基址不带末尾斜杠（协议约定）
-                    val result = runCatching {
-                        hub.configure(relayUrl.trim().trimEnd('/'), ownerSecret.trim())
-                    }
-                    busy = false
-                    result.onSuccess { showConfigDialog = false }
-                        .onFailure { error = it.message ?: "配置失败" }
-                }
-            },
-            onDismiss = { if (!busy) showConfigDialog = false },
-        ) {
-            Text("手机和每台电脑上的 nion-daemon 连到同一个中继。")
-            AgentFormField(value = relayUrl, onValueChange = { relayUrl = it }, placeholder = "中继地址")
-            AgentFormField(value = ownerSecret, onValueChange = { ownerSecret = it }, placeholder = "Owner 密钥")
-            error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
-        }
-    }
-
-    // ── 配对对话框：电脑上跑 `nion-daemon pair` 拿 8 位码 ──
-    if (showPairDialog) {
-        var code by remember { mutableStateOf("") }
-        var busy by remember { mutableStateOf(false) }
-        var error by remember { mutableStateOf<String?>(null) }
-        // 提示里的 relay 地址优先用当前配置，没配置就展示默认值
-        val relayHint = hub.config.value?.relayUrl ?: DEFAULT_RELAY_URL
-
-        AgentDialog(
-            title = "接入新设备",
-            confirmText = if (busy) "配对中…" else "配对",
-            confirmEnabled = !busy && code.isNotBlank(),
-            onConfirm = {
-                busy = true
-                error = null
-                scope.launch {
-                    hub.claimPairCode(code.trim()).onSuccess {
-                        // 配对成功后自动选中新设备，省一次左抽屉操作
-                        onSelectDevice(it.id)
-                        showPairDialog = false
-                    }.onFailure {
-                        error = it.message ?: "配对失败"
-                    }
-                    busy = false
-                }
-            },
-            onDismiss = { if (!busy) showPairDialog = false },
-        ) {
-            Text("在电脑上运行下面的命令，输入它显示的配对码：")
-            Text(
-                "nion-daemon pair --relay $relayHint",
-                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                color = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-            )
-            AgentFormField(value = code, onValueChange = { code = it }, placeholder = "配对码，如 ABCD-2345")
-            error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
-        }
-    }
-
-    // ── 长按删除确认：与「删除清单」同款 ──
-    pendingDelete?.let { device ->
+    // ── 长按设备：重新检测 agent / 删除（删除按钮与「删除清单」同款）──
+    actionDevice?.let { device ->
         AlertDialog(
-            onDismissRequest = { pendingDelete = null },
+            onDismissRequest = { actionDevice = null },
             shape = RoundedCornerShape(24.dp),
-            title = { Text("删除设备", fontWeight = FontWeight.SemiBold) },
-            text = { Text("确定要删除「${device.name}」吗？它的凭据立即失效，这台设备上的 Worker 也会从列表里清掉。") },
+            title = { Text(deviceLabel(device), fontWeight = FontWeight.SemiBold) },
+            text = { Text("电脑上新装了 agent 可以让它重新检测；删除后这台电脑需要重新扫码才能再连，它的 Worker 也会从列表里清掉。") },
             confirmButton = {
                 Button(
                     onClick = {
-                        pendingDelete = null
+                        actionDevice = null
                         scope.launch {
                             hub.removeDevice(device.id).onSuccess {
                                 // 正在按这台设备过滤时，回到「全部」避免空列表
@@ -297,7 +217,14 @@ fun AgentDevicePanel(
                 ) { Text("删除", fontWeight = FontWeight.SemiBold) }
             },
             dismissButton = {
-                TextButton(onClick = { pendingDelete = null }) { Text("取消") }
+                TextButton(
+                    onClick = {
+                        actionDevice = null
+                        scope.launch { hub.detectAgents(device.id) }
+                        Toast.makeText(context, "已让电脑重新检测", Toast.LENGTH_SHORT).show()
+                    },
+                    enabled = device.online,
+                ) { Text("重新检测 agent") }
             },
         )
     }
@@ -433,41 +360,4 @@ private fun DrawerActionButton(text: String, onClick: () -> Unit) {
             )
         }
     }
-}
-
-/**
- * 表单对话框 —— 与现有对话框同款（24dp 圆角、SemiBold 标题、主色 10dp 圆角确认按钮、文字取消）。
- *
- * @param title 标题
- * @param confirmText 确认按钮文字
- * @param confirmEnabled 确认按钮是否可点
- * @param onConfirm 确认回调
- * @param onDismiss 取消 / 点外部回调
- * @param content 正文（说明 + 输入框）
- */
-@Composable
-private fun AgentDialog(
-    title: String,
-    confirmText: String,
-    confirmEnabled: Boolean,
-    onConfirm: () -> Unit,
-    onDismiss: () -> Unit,
-    content: @Composable () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(24.dp),
-        title = { Text(title, fontWeight = FontWeight.SemiBold) },
-        text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) { content() } },
-        confirmButton = {
-            Button(
-                onClick = onConfirm,
-                enabled = confirmEnabled,
-                shape = RoundedCornerShape(10.dp),
-            ) { Text(confirmText, fontWeight = FontWeight.SemiBold) }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
-        },
-    )
 }

@@ -37,7 +37,7 @@ object ToolRegistry {
 
     /**
      * 所有页面共享的基础工具列表。
-     * 任务/清单/分组的 CRUD、移动排序、记忆管理。
+     * 任务/清单/分组的 CRUD、移动排序、记忆管理、向用户提问。
      */
     val baseTools: List<Tool> = listOf(
         QueryTool,
@@ -48,6 +48,7 @@ object ToolRegistry {
         MemoryTool,
         MusicTool,
         WebSearchTool,
+        AskUserTool,
         // PhoneAgentTool,           // Phone Agent 功能暂未成熟，注释禁用
         // ScheduledPhoneTaskTool,   // 定时手机任务依赖 Phone Agent，一并禁用
     )
@@ -67,20 +68,10 @@ object ToolRegistry {
      * 所有已注册的工具列表（全部页面合集）。
      * 用于按名称查找和向后兼容。
      *
-     * 注意：这里始终包含 Super Agent 工具组（[AgentTools.all]），保证 ToolExecutor 按名字能查到；
-     * 是否把它们**发给 LLM** 由 [agentEnabled] 决定（见 [toolsForRoute]）。
+     * 包含基础工具、Super Agent 工具组（[AgentTools.all]）和页面专属工具；
+     * [toolsForRoute] 直接把 Agent 工具组发给模型。
      */
     val all: List<Tool> = baseTools + AgentTools.all + pageTools.values.flatten().distinctBy { it.name }
-
-    /**
-     * Super Agent 总开关（settings 表 agent_enabled == "true"）。
-     *
-     * 由 [com.echonion.nion.ui.companion.CompanionViewModel] 在读取设置 / 每次发起对话前同步。
-     * 默认 false：关闭状态下 [toolsForRoute] 返回的工具集与引入 Super Agent 之前完全一致，
-     * 因此 tools JSON 的字节也完全一致，不影响已有的 API 前缀缓存。
-     */
-    @Volatile
-    var agentEnabled: Boolean = false
 
     /** 按名称索引的查找表，O(1) 查询 */
     private val index: Map<String, Tool> = all.associateBy { it.name }
@@ -102,16 +93,14 @@ object ToolRegistry {
     /**
      * 根据当前导航路由返回对应的工具列表。
      *
-     * Super Agent 开启时在基础工具后面追加 [AgentTools.all]，
-     * 关闭时返回的列表与引入该功能前逐项相同（工具名、顺序都不变）。
+     * 基础工具 + Super Agent 工具组，再叠加页面专属工具。
      *
      * @param route 当前页面路由（如 "tasks"、"settings"），null 时返回基础工具
      * @return 该页面可用的工具列表
      */
     fun toolsForRoute(route: String?): List<Tool> {
         val extras = if (route != null) pageTools[route].orEmpty() else emptyList()
-        val base = if (agentEnabled) baseTools + AgentTools.all else baseTools
-        return base + extras
+        return baseTools + AgentTools.all + extras
     }
 
     /**

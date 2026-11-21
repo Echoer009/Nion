@@ -6,7 +6,7 @@ relay 只转发端到端密文，不存任务内容；自部署主要是为了�
 ## 你需要
 
 - 一台手机和电脑都能访问到的机器（VPS、家里的 NAS、局域网服务器都行），装好 Docker。
-- 一个 HTTPS 反向代理（Caddy、nginx 等）。手机端要求 `https://`；纯局域网测试可以用 `http://`。
+- 一个 HTTPS 反向代理（Caddy、nginx 等）。正式版 App 只连 `https://`，局域网自部署也要配证书。
 - 不需要数据库：relay 自带 SQLite。
 
 ## 1 跑 relay

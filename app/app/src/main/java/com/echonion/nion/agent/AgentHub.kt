@@ -1,11 +1,14 @@
 package com.echonion.nion.agent
 
+import android.os.Build
 import android.util.Log
 import com.echonion.nion.NionApp
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.random.Random
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -35,6 +38,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -48,7 +52,10 @@ import okhttp3.WebSocketListener
  * - WebSocket 回调线程只把文本帧丢进 [incoming] 队列，业务处理由单条协程按序消费，
  *   保证 deliver 的处理顺序与 seq 顺序一致。
  *
- * 连接时机（协议 §6）：配置存在 且（App 在前台 或 有活动 Worker 使前台服务在跑）。
+ * 身份：首次构造时在后台用 [AgentIdentityStore] 生成/解出身份（Keystore 包裹），
+ * 之后的 HTTP 认证头、WS 握手、端到端加密都用它。
+ *
+ * 连接时机（协议 §6）：App 在前台，或有 Worker 处于 starting/running/waiting（前台服务在跑）。
  *
  * @param app 用于取前后台状态、数据库路径与 Context
  */
@@ -57,20 +64,31 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     /** 本地库（独立 nion_agent.db） */
     private val store = AgentStore(app)
 
+    /** 身份种子（Keystore 包裹的本地存储） */
+    private val identityStore = AgentIdentityStore(app)
+
     /** HTTP + WebSocket 共用的客户端 */
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        // pair/wait 是 ≤50 秒的长轮询，读超时留足余量
-        .readTimeout(70, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
         .build()
 
     /** 中枢内部的所有后台工作 */
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private val _config = MutableStateFlow<HubConfig?>(null)
-    override val config: StateFlow<HubConfig?> = _config.asStateFlow()
+    /** 本机身份；解出后完成，所有签名与加密都等它 */
+    private val identityReady = CompletableDeferred<AgentCrypto.Identity>()
 
-    private val _connection = MutableStateFlow(ConnState.UNCONFIGURED)
+    /** 本地库与服务器地址都就绪后才开始建连接，避免用默认地址抢先连一次 */
+    private val initialized = CompletableDeferred<Unit>()
+
+    private val _identity = MutableStateFlow(AgentIdentity(""))
+    override val identity: StateFlow<AgentIdentity> = _identity.asStateFlow()
+
+    private val _serverUrl = MutableStateFlow(DEFAULT_SERVER_URL)
+    override val serverUrl: StateFlow<String> = _serverUrl.asStateFlow()
+
+    private val _connection = MutableStateFlow(ConnState.CONNECTING)
     override val connection: StateFlow<ConnState> = _connection.asStateFlow()
 
     private val _devices = MutableStateFlow<List<AgentDevice>>(emptyList())
@@ -82,14 +100,26 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     private val _permissions = MutableStateFlow<List<PendingPermission>>(emptyList())
     override val permissions: StateFlow<List<PendingPermission>> = _permissions.asStateFlow()
 
+    private val _asks = MutableStateFlow<List<PendingAsk>>(emptyList())
+    override val asks: StateFlow<List<PendingAsk>> = _asks.asStateFlow()
+
     /** 伙伴派出的 Worker 汇报；没有订阅者时汇报留在库里，订阅开始后补发 */
     private val _reports = MutableSharedFlow<WorkerReport>(extraBufferCapacity = 32)
     override val reports: SharedFlow<WorkerReport> = _reports.asSharedFlow()
 
+    private val _loginAvailable = MutableStateFlow(false)
+    override val loginAvailable: StateFlow<Boolean> = _loginAvailable.asStateFlow()
+
+    private val _account = MutableStateFlow<AgentAccount?>(null)
+    override val account: StateFlow<AgentAccount?> = _account.asStateFlow()
+
+    private val _teams = MutableStateFlow<List<AgentTeam>>(emptyList())
+    override val teams: StateFlow<List<AgentTeam>> = _teams.asStateFlow()
+
     /** 块表版本号：任何块变化都 +1，[blocks] 据此重读 */
     private val _blocksVersion = MutableStateFlow(0L)
 
-    /** 配置修订号：同样内容重新 configure 也要重连（比如修好密钥后重试） */
+    /** 连接修订号：换服务器等需要强制重连时 +1 */
     private val revision = MutableStateFlow(0L)
 
     /** 是否需要保持连接的另一半条件 —— 有活动 Worker（前台服务在跑） */
@@ -115,10 +145,6 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     @Volatile
     private var helloReceived = false
 
-    /** 凭据被拒/被顶掉后停止重连，直到用户重新配置 */
-    @Volatile
-    private var blocked = false
-
     /** 投递确认器（从库里恢复已处理的最大 seq） */
     private var inbox = InboxTracker()
 
@@ -126,43 +152,48 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     private var sendSeq = 0L
 
     init {
+        // 身份 → 本地库 → 才开始建连接；网络探测（health / me）不挡连接
+        scope.launch {
+            val key = identityStore.identity()
+            identityReady.complete(key)
+            _identity.value = AgentIdentity(key.id)
+            loadInitialState()
+            initialized.complete(Unit)
+            refreshHealth()
+            refreshAccount()
+        }
         // 业务处理串行化：OkHttp 读线程只负责把帧塞进队列
         scope.launch {
             for (text in incoming) handleFrame(text)
         }
         // 连接主管：门控条件变化就重建连接（collectLatest 会先关掉旧连接）
         scope.launch {
-            combine(_config, revision, app.foreground, serviceRunning) { cfg, rev, foreground, service ->
-                Gate(config = cfg, running = cfg != null && (foreground || service), revision = rev)
+            initialized.await()
+            combine(app.foreground, serviceRunning, revision) { foreground, service, rev ->
+                Gate(running = foreground || service, revision = rev)
             }
                 .distinctUntilChanged()
-                .collectLatest { gate ->
-                    val cfg = gate.config
-                    if (gate.running && cfg != null) connectLoop(cfg) else shutdownSocket()
-                }
+                .collectLatest { gate -> if (gate.running) connectLoop() else shutdownSocket() }
         }
         // 有订阅者了就把库里积压的汇报补发出去（"发出即清"的持久化语义）
         scope.launch {
             _reports.subscriptionCount.collect { count -> if (count > 0) flushReports() }
         }
-        scope.launch { loadInitialState() }
     }
 
     /**
-     * 从本地库恢复配置、设备、Worker、权限与序号，然后同步前台服务状态。
+     * 从本地库恢复服务器地址、设备、Worker、权限、提问与序号，然后同步前台服务状态。
      */
     private suspend fun loadInitialState() = withContext(Dispatchers.IO) {
         inbox = InboxTracker(store.readCounter(COUNTER_MAX_SEQ))
         sendSeq = store.readCounter(COUNTER_SEND_ID)
+        _serverUrl.value = store.readServerUrl()
         _devices.value = store.devices()
         _workers.value = store.workers()
         _permissions.value = store.permissions()
+        _asks.value = store.asks()
         _blocksVersion.update { it + 1 }
         syncService()
-        // 配置最后写入：一旦写入门控就可能立刻建连接，之前必须让所有本地状态就位
-        val cfg = store.readConfig()
-        _config.value = cfg
-        _connection.value = if (cfg == null) ConnState.UNCONFIGURED else ConnState.OFFLINE
     }
 
     // -------------------------------------------------------------- 连接管理
@@ -170,126 +201,134 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     /**
      * 连接门控条件。
      *
-     * @property config 当前配置，null 表示没配过
      * @property running 是否应保持连接
-     * @property revision 配置修订号，参与相等判断以触发重连
+     * @property revision 修订号，参与相等判断以触发重连
      */
-    private data class Gate(val config: HubConfig?, val running: Boolean, val revision: Long)
+    private data class Gate(val running: Boolean, val revision: Long)
 
     /**
      * 维持一条连接：断线按指数退避重连，遇到"不该重连"的关闭码就退出。
      * 只有被 collectLatest 取消（门控条件变化）时才会半途结束。
-     *
-     * @param cfg 本次使用的配置
      */
-    private suspend fun connectLoop(cfg: HubConfig) {
-        if (blocked) {
-            _connection.value = ConnState.UNAUTHORIZED
-            return
-        }
+    private suspend fun connectLoop() {
         var attempt = 0
         while (currentCoroutineContext().isActive) {
             _connection.value = ConnState.CONNECTING
             helloReceived = false
-            val closeCode = runSession(cfg)
+            // 地址填错/底层异常都不能让重连循环整个死掉
+            val closeCode = runCatching { runSession() }.getOrElse { e ->
+                Log.w(TAG, "本次连接异常：${e.javaClass.simpleName}: ${e.message}")
+                NETWORK_ERROR
+            }
             socket = null
             sendMutex.withLock { awaitingAck.clear() }
             // 连上过就说明不是"连不上"的问题，退避从头算
             if (helloReceived) attempt = 0
             when (closeCode) {
-                AgentProtocol.CLOSE_UNAUTHORIZED -> {
-                    blocked = true
-                    _connection.value = ConnState.UNAUTHORIZED
-                    Log.w(TAG, "relay 拒绝凭据（4401），停止重连")
-                    return
-                }
-                AgentProtocol.CLOSE_DEVICE_REMOVED -> {
-                    clearCredentials()
-                    return
-                }
                 AgentProtocol.CLOSE_REPLACED -> {
-                    blocked = true
                     _connection.value = ConnState.OFFLINE
                     Log.w(TAG, "同一身份有另一个连接（4409），不自动重连")
                     return
                 }
+                UNAUTHORIZED -> {
+                    _connection.value = ConnState.UNAUTHORIZED
+                    delay(backoffMillis(attempt))
+                }
                 else -> {
                     _connection.value = ConnState.OFFLINE
                     delay(backoffMillis(attempt))
-                    attempt++
                 }
             }
+            attempt++
         }
     }
 
     /**
-     * 打开一次 WebSocket 会话，挂起到连接断开。
+     * 打开一次会话：先登记 box 公钥（`PUT /v2/me`），再用签名握手升级 WebSocket，挂起到断开。
      *
-     * @param cfg relay 配置
-     * @return 关闭码；网络错误/连不上返回 [NETWORK_ERROR]
+     * @return 关闭码；网络错误返回 [NETWORK_ERROR]，认证被拒返回 [UNAUTHORIZED]
      */
-    private suspend fun runSession(cfg: HubConfig): Int = suspendCancellableCoroutine { cont ->
-        val request = Request.Builder()
-            .url(wsUrl(cfg.relayUrl))
-            .header("Authorization", "Bearer ${cfg.ownerSecret}")
-            .build()
-        val listener = object : WebSocketListener() {
-            /**
-             * 连接建立 —— 此时还没收到 hello，[ConnState] 仍是 CONNECTING。
-             *
-             * @param webSocket 新建的连接
-             * @param response 握手响应
-             */
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                socket = webSocket
+    private suspend fun runSession(): Int {
+        val key = identityReady.await()
+        val registered = try {
+            call("PUT", "/v2/me", AgentJson.stringify(mapOf("box_pub" to key.boxPub, "box_sig" to key.boxSig)))
+        } catch (e: IOException) {
+            Log.w(TAG, "登记 box 公钥失败：${e.javaClass.simpleName}")
+            return NETWORK_ERROR
+        }
+        when {
+            registered.code == 401 -> {
+                Log.w(TAG, "relay 拒绝签名（${errorCode(registered.body)}）")
+                return UNAUTHORIZED
             }
-
-            /**
-             * 收到文本帧：只入队，交给业务处理协程。
-             *
-             * @param webSocket 连接
-             * @param text 帧文本
-             */
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                incoming.trySend(text)
-            }
-
-            /**
-             * relay 发起关闭 —— 回应当前关闭码，随后 onClosed 会收到结果。
-             *
-             * @param webSocket 连接
-             * @param code 关闭码
-             * @param reason 关闭原因
-             */
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(1000, null)
-            }
-
-            /**
-             * 连接已关闭，唤醒 [runSession]。
-             *
-             * @param webSocket 连接
-             * @param code 关闭码
-             * @param reason 关闭原因
-             */
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (cont.isActive) cont.resume(code)
-            }
-
-            /**
-             * 网络层失败（含握手失败），按可重试处理。
-             *
-             * @param webSocket 连接
-             * @param t 异常
-             * @param response 握手阶段可能有响应（如 401）
-             */
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                Log.w(TAG, "连接 relay 失败：${response?.code} ${t.javaClass.simpleName}: ${t.message}")
-                if (cont.isActive) cont.resume(NETWORK_ERROR)
+            registered.code !in 200..299 -> {
+                Log.w(TAG, "登记 box 公钥失败：HTTP ${registered.code}")
+                return NETWORK_ERROR
             }
         }
-        val ws = http.newWebSocket(request, listener)
-        cont.invokeOnCancellation { ws.cancel() }
+        restoreAccount(registered.body)
+        return suspendCancellableCoroutine { cont ->
+            val ts = System.currentTimeMillis()
+            val builder = Request.Builder().url(wsUrl())
+            key.headers("GET", "/v2/ws", ts, ByteArray(0)).forEach { (name, value) -> builder.header(name, value) }
+            val listener = object : WebSocketListener() {
+                /**
+                 * 连接建立 —— 此时还没收到 hello，[ConnState] 仍是 CONNECTING。
+                 *
+                 * @param webSocket 新建的连接
+                 * @param response 握手响应
+                 */
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    socket = webSocket
+                }
+
+                /**
+                 * 收到文本帧：只入队，交给业务处理协程。
+                 *
+                 * @param webSocket 连接
+                 * @param text 帧文本
+                 */
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    incoming.trySend(text)
+                }
+
+                /**
+                 * relay 发起关闭 —— 回应 1000，随后 onClosed 会收到结果。
+                 *
+                 * @param webSocket 连接
+                 * @param code 关闭码
+                 * @param reason 关闭原因
+                 */
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                }
+
+                /**
+                 * 连接已关闭，唤醒 [runSession]。
+                 *
+                 * @param webSocket 连接
+                 * @param code 关闭码
+                 * @param reason 关闭原因
+                 */
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    if (cont.isActive) cont.resume(code)
+                }
+
+                /**
+                 * 网络层失败（含握手失败）；握手 401 视为签名被拒。
+                 *
+                 * @param webSocket 连接
+                 * @param t 异常
+                 * @param response 握手阶段可能有响应
+                 */
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    Log.w(TAG, "连接 relay 失败：${response?.code} ${t.javaClass.simpleName}: ${t.message}")
+                    if (cont.isActive) cont.resume(if (response?.code == 401) UNAUTHORIZED else NETWORK_ERROR)
+                }
+            }
+            val ws = http.newWebSocket(builder.build(), listener)
+            cont.invokeOnCancellation { ws.cancel() }
+        }
     }
 
     /**
@@ -301,7 +340,7 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
         helloReceived = false
         sendMutex.withLock { awaitingAck.clear() }
         ws?.close(1000, "client closed")
-        _connection.value = if (_config.value == null) ConnState.UNCONFIGURED else ConnState.OFFLINE
+        _connection.value = ConnState.OFFLINE
     }
 
     /**
@@ -317,29 +356,18 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     }
 
     /**
-     * 把 http(s) 基址转成 ws(s) 地址。
+     * 把服务器基址转成 `/v2/ws` 的 WebSocket 地址。
      *
-     * @param relayUrl 用户填的 relay 基址
-     * @return `/v1/ws` 的 WebSocket URL
+     * @return WebSocket URL
      */
-    private fun wsUrl(relayUrl: String): String {
-        val base = relayUrl.trimEnd('/')
+    private fun wsUrl(): String {
+        val base = _serverUrl.value.trimEnd('/')
         val wsBase = when {
             base.startsWith("https://") -> "wss://" + base.removePrefix("https://")
             base.startsWith("http://") -> "ws://" + base.removePrefix("http://")
             else -> base
         }
-        return "$wsBase/v1/ws"
-    }
-
-    /**
-     * 设备被 relay 吊销：清掉本地凭据并停止重连。
-     */
-    private suspend fun clearCredentials() {
-        store.clearConfig()
-        _config.value = null
-        _connection.value = ConnState.UNCONFIGURED
-        Log.w(TAG, "设备已被删除（4403），本地凭据已清除")
+        return "$wsBase/v2/ws"
     }
 
     // -------------------------------------------------------------- 帧处理
@@ -358,11 +386,8 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
                     sendSeq = store.rebaseOutbox(frame.lastId, sendSeq)
                 }
                 _connection.value = ConnState.ONLINE
-                // owner 的 hello 带设备列表，是 relay 侧的权威数据
-                frame.devices?.let {
-                    store.replaceDevices(it)
-                    reloadDevices()
-                }
+                // user 的 hello 带设备列表，是 relay 侧的权威绑定关系
+                frame.devices?.let { reconcileDevices(it) }
                 flushOutbox()
             }
             is ServerFrame.Accepted -> {
@@ -377,6 +402,10 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
                 Log.w(TAG, "发送被 relay 拒绝：id=${frame.id} ${frame.error}")
             }
             is ServerFrame.Deliver -> onDeliver(frame)
+            is ServerFrame.Gap -> {
+                Log.w(TAG, "relay 队列溢出，丢了 ${frame.dropped} 条（seq=${frame.seq}）")
+                advanceInbox(frame.seq)
+            }
             is ServerFrame.Presence -> {
                 store.setDeviceOnline(frame.device, frame.online, frame.at)
                 reloadDevices()
@@ -386,7 +415,38 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     }
 
     /**
-     * 处理一条投递：按 seq 去重，处理完再累计 ack。
+     * 用本地信任的公钥重新核对 relay 给的设备列表：
+     * - relay 里没有的设备已解绑，连同 Worker 一起删掉；
+     * - sign 公钥与配对时不同、或 box 换了且背书验不过 → 当作没有这台设备（relay 掉包）。
+     *
+     * @param list `hello.devices`
+     */
+    private suspend fun reconcileDevices(list: List<DeviceSummary>) {
+        val remote = list.associateBy { it.id }
+        for (local in store.devices()) {
+            val summary = remote[local.id]
+            if (summary == null) {
+                store.deleteDevice(local.id)
+                continue
+            }
+            if (summary.signPub != local.signPub) {
+                Log.w(TAG, "relay 给的 sign 公钥与配对时不符，忽略设备 ${local.id}")
+                continue
+            }
+            when {
+                summary.boxPub == local.boxPub -> store.setDeviceOnline(local.id, summary.online, summary.lastSeen)
+                AgentCrypto.verifyBoxSig(local.signPub, summary.boxPub, summary.boxSig) -> store.upsertDevice(summary)
+                else -> Log.w(TAG, "box 背书验不过，忽略设备 ${local.id}")
+            }
+        }
+        reloadDevices()
+        reloadWorkers()
+    }
+
+    /**
+     * 处理一条投递：按 seq 去重 → 解密 → 分发 → 累计 ack。
+     *
+     * 解密失败（改投、换钥、不认识发送方）直接 ack 丢弃，不重试。
      *
      * @param frame deliver 帧
      */
@@ -396,8 +456,34 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
             sendAck(inbox.maxProcessed)
             return
         }
-        handleMessage(frame.from, frame.msg)
-        inbox.markProcessed(frame.seq)
+        val device = store.device(frame.from)
+        val plain = device?.let {
+            identityReady.await().session(it.id, it.boxPub).open(frame.id, frame.ciphertext)
+        }
+        if (plain == null) {
+            Log.w(TAG, "投递解密失败，丢弃 seq=${frame.seq} from=${frame.from}")
+            advanceInbox(frame.seq)
+            return
+        }
+        val msg = runCatching {
+            AgentJson.parse(plain.decodeToString()) as? Map<String, Any?>
+        }.getOrNull()
+        if (msg == null) {
+            Log.w(TAG, "业务消息不是 JSON 对象，丢弃 seq=${frame.seq}")
+            advanceInbox(frame.seq)
+            return
+        }
+        handleMessage(frame.from, msg)
+        advanceInbox(frame.seq)
+    }
+
+    /**
+     * 登记已处理的 seq 并回一条累计 ack。
+     *
+     * @param seq 刚处理完的投递序号
+     */
+    private fun advanceInbox(seq: Long) {
+        inbox.markProcessed(seq)
         store.writeCounter(COUNTER_MAX_SEQ, inbox.maxProcessed)
         sendAck(inbox.maxProcessed)
     }
@@ -413,7 +499,7 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     }
 
     /**
-     * 按业务消息类型分发（协议 §4.2）；未知 type 直接忽略。
+     * 按业务消息类型分发（协议 §7）；未知 type 直接忽略。
      *
      * @param from 消息来源（device id）
      * @param msg 业务消息
@@ -428,6 +514,8 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
             "worker.event" -> handleWorkerEvent(from, msg)
             "worker.permission" -> handleWorkerPermission(from, msg)
             "worker.permission_resolved" -> handlePermissionResolved(msg)
+            "worker.ask" -> handleAsk(from, msg)
+            "worker.ask_resolved" -> handleAskResolved(msg)
             else -> Log.d(TAG, "忽略未知消息类型：${msg.str("type")}")
         }
     }
@@ -536,6 +624,40 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     }
 
     /**
+     * 处理 worker.ask：落库（重启后还在）+ 弹「等你回答」通知。
+     *
+     * @param from 消息来源设备
+     * @param msg 业务消息
+     */
+    private suspend fun handleAsk(from: String, msg: Map<String, Any?>) {
+        val workerId = msg.str("worker") ?: return
+        val requestId = msg.str("request_id") ?: return
+        if (ensureWorker(from, workerId)) reloadWorkers()
+        val ask = PendingAsk(
+            workerId = workerId,
+            requestId = requestId,
+            questions = msg.arr("questions").orEmpty().mapNotNull { AgentProtocol.parseAskQuestion(it) },
+            at = msg.long("at") ?: System.currentTimeMillis(),
+        )
+        store.upsertAsk(ask)
+        reloadAsks()
+        AgentNotifications.showAsk(app, ask)
+    }
+
+    /**
+     * 处理 worker.ask_resolved：收起提问并撤掉通知。
+     *
+     * @param msg 业务消息
+     */
+    private suspend fun handleAskResolved(msg: Map<String, Any?>) {
+        val workerId = msg.str("worker") ?: return
+        val requestId = msg.str("request_id") ?: return
+        store.deleteAsk(workerId, requestId)
+        reloadAsks()
+        AgentNotifications.cancelAsk(app, workerId, requestId)
+    }
+
+    /**
      * 保证本地有这张 Worker 卡（未知 Worker 的消息也要能落库）。
      *
      * @param deviceId 消息来源设备
@@ -544,7 +666,6 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
      */
     private fun ensureWorker(deviceId: String, workerId: String): Boolean {
         if (store.worker(workerId) != null) return false
-        val now = System.currentTimeMillis()
         store.insertWorker(
             workerId = workerId,
             deviceId = deviceId,
@@ -553,7 +674,7 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
             title = workerId,
             state = WorkerState.STARTING,
             origin = WorkerOrigin.USER,
-            at = now,
+            at = System.currentTimeMillis(),
         )
         return true
     }
@@ -561,19 +682,20 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     // ------------------------------------------------------------ 发件箱
 
     /**
-     * 把一条业务消息写进发件箱并立刻尝试发送。
+     * 把一条业务消息（明文）写进发件箱并立刻尝试发送。
      *
      * @param to 收件身份
      * @param msg 业务消息
+     * @param withBox 是否在 send 帧里带发送方 box 公钥（只有 pair.confirm 带）
      * @return 分配到的发送 id
      */
-    private suspend fun enqueue(to: String, msg: Map<String, Any?>): Long {
+    private suspend fun enqueue(to: String, msg: Map<String, Any?>, withBox: Boolean = false): Long {
         // 与 hello 时的重编号互斥，保证分配的 id 不会落在 relay 已接受的范围内
         val id = sendMutex.withLock {
             val next = sendSeq + 1
             sendSeq = next
             store.writeCounter(COUNTER_SEND_ID, next)
-            store.insertOutbox(next, to, AgentJson.stringify(msg))
+            store.insertOutbox(next, to, AgentJson.stringify(msg), withBox)
             next
         }
         flushOutbox()
@@ -581,14 +703,28 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     }
 
     /**
-     * 按 id 顺序把未确认的发送推给 relay（断线重连后同样走这里）。
+     * 按 id 顺序把未确认的发送推给 relay（写帧时才加密，重编号后 AAD 自动跟着变）。
      */
     private suspend fun flushOutbox() = sendMutex.withLock {
         val ws = socket ?: return@withLock
+        val key = identityReady.await()
         for (row in store.pendingOutbox()) {
             if (row.id in awaitingAck) continue
+            val device = store.device(row.to)
+            if (device == null) {
+                // 设备已被删除/解绑，这条永远送不到
+                store.deleteOutbox(row.id)
+                continue
+            }
+            val ciphertext = key.session(device.id, device.boxPub).seal(row.id, row.msg.toByteArray())
+            val frame = AgentProtocol.encodeSend(
+                id = row.id,
+                to = row.to,
+                ciphertext = ciphertext,
+                box = if (row.withBox) key.boxPub else null,
+            )
             // send 返回 false 说明 OkHttp 的发送队列满了：剩下的等 accepted 腾出空间再发
-            if (!ws.send(AgentProtocol.encodeSend(row.id, row.to, row.msg))) return@withLock
+            if (!ws.send(frame)) return@withLock
             awaitingAck.add(row.id)
         }
     }
@@ -641,6 +777,128 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
         _permissions.value = store.permissions()
     }
 
+    /** 重读提问表并广播。 */
+    private fun reloadAsks() {
+        _asks.value = store.asks()
+    }
+
+    // ------------------------------------------------------------- HTTP 封装
+
+    /** 一次 HTTP 调用的状态码与响应体 */
+    private data class HttpResponse(val code: Int, val body: String)
+
+    /**
+     * 发一次带签名的 relay 请求（协议 §2：path 从 `/v2` 起，body 的 sha256 进签名对象）。
+     *
+     * @param method HTTP 方法
+     * @param path 从 `/v2` 起的路径
+     * @param json JSON 请求体；null 表示无 body（GET/DELETE 或空 POST）
+     * @return 状态码与响应体
+     */
+    private suspend fun call(method: String, path: String, json: String? = null): HttpResponse {
+        val key = identityReady.await()
+        val body = (json ?: "").toByteArray()
+        val ts = System.currentTimeMillis()
+        val builder = Request.Builder().url(_serverUrl.value + path)
+        key.headers(method, path, ts, body).forEach { (name, value) -> builder.header(name, value) }
+        val payload: RequestBody? = if (method == "GET" || method == "DELETE") null else body.toRequestBody(JSON)
+        val request = builder.method(method, payload).build()
+        return withContext(Dispatchers.IO) {
+            http.newCall(request).execute().use { response ->
+                HttpResponse(response.code, response.body?.string().orEmpty())
+            }
+        }
+    }
+
+    /**
+     * 发一次请求并解析成 JSON 对象；非 2xx 直接抛出带用户可读原因的异常。
+     *
+     * @param method HTTP 方法
+     * @param path 从 `/v2` 起的路径
+     * @param json JSON 请求体
+     * @return 响应根对象（无 body 时为空对象）
+     */
+    private suspend fun apiCall(method: String, path: String, json: String? = null): Map<String, Any?> {
+        val response = call(method, path, json)
+        if (response.code !in 200..299) error(errorText(response))
+        return (runCatching { AgentJson.parse(response.body) }.getOrNull() as? Map<String, Any?>).orEmpty()
+    }
+
+    /**
+     * 取错误响应里的 `error` 码（协议 §3：`{"error":"<code>"}`）。
+     *
+     * @param body 响应体
+     * @return 错误码；不是该形状时返回 null
+     */
+    private fun errorCode(body: String): String? =
+        (runCatching { AgentJson.parse(body) }.getOrNull() as? Map<String, Any?>)?.str("error")
+
+    /**
+     * 把错误响应翻译成给用户看的中文提示。
+     *
+     * @param response 失败响应
+     * @return 提示文案
+     */
+    private fun errorText(response: HttpResponse): String = when (errorCode(response.body)) {
+        "login_disabled" -> "服务器没开放登录"
+        "bad_assertion" -> "登录凭证无效"
+        "assertion_expired" -> "登录已过期，请重新登录"
+        "principal_mismatch" -> "这份凭证不是发给这台手机的"
+        "assertion_used" -> "这份凭证已经用过了"
+        "login_required" -> "请先登录"
+        "forbidden" -> "没有权限"
+        "owner_cannot_leave" -> "Owner 不能退出，请直接解散 Team"
+        "already_member" -> "已经是这个 Team 的成员了"
+        "expired" -> "邀请链接已过期"
+        "not_found" -> "找不到对应的对象"
+        "bad_request" -> "服务器不接受这个请求"
+        "clock_skew" -> "手机时间和服务器的差太多了，请校准时间"
+        "bad_signature" -> "签名被服务器拒绝，请校准手机时间后重试"
+        null -> "服务器返回 HTTP ${response.code}"
+        else -> "服务器返回 HTTP ${response.code}"
+    }
+
+    /**
+     * 读 `/v2/health` 的 `login` 字段，决定是否显示 Team 入口。
+     */
+    private suspend fun refreshHealth() {
+        val response = try {
+            call("GET", "/v2/health")
+        } catch (e: IOException) {
+            Log.w(TAG, "读取 health 失败：${e.javaClass.simpleName}")
+            return
+        }
+        if (response.code !in 200..299) return
+        val root = runCatching { AgentJson.parse(response.body) }.getOrNull() as? Map<String, Any?> ?: return
+        _loginAvailable.value = root.bool("login") ?: false
+    }
+
+    /**
+     * 用 `GET /v2/me` 恢复登录账号（App 启动时同步已登录状态）；离线时静默跳过，连上后重试。
+     */
+    private suspend fun refreshAccount() {
+        val response = try {
+            call("GET", "/v2/me")
+        } catch (e: IOException) {
+            Log.w(TAG, "读取 me 失败：${e.javaClass.simpleName}")
+            return
+        }
+        if (response.code !in 200..299) return
+        restoreAccount(response.body)
+    }
+
+    /**
+     * 从 `Me` 响应恢复登录账号，并顺手同步 Team 列表。
+     *
+     * @param body `GET/PUT /v2/me` 的响应体
+     */
+    private suspend fun restoreAccount(body: String) {
+        val root = runCatching { AgentJson.parse(body) }.getOrNull() as? Map<String, Any?> ?: return
+        val account = AgentProtocol.parseAccount(root.obj("account"))
+        _account.value = account
+        if (account != null) refreshTeams() else _teams.value = emptyList()
+    }
+
     // ------------------------------------------------------------ 公开 API
 
     /**
@@ -653,66 +911,123 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
         _blocksVersion.map { store.blocks(workerId) }.flowOn(Dispatchers.IO)
 
     /**
-     * 保存配置并（重新）连接。
+     * 换服务器（高级设置）：旧服务器的设备/Worker/发件箱全部作废，然后重连新服务器。
      *
-     * @param relayUrl relay 基址，例如 https://echonion.org/agent
-     * @param ownerSecret owner 密钥
+     * @param url relay 基址
      */
-    override suspend fun configure(relayUrl: String, ownerSecret: String) = withContext(Dispatchers.IO) {
-        val cfg = HubConfig(relayUrl.trim().trimEnd('/'), ownerSecret.trim())
-        store.writeConfig(cfg)
-        blocked = false
-        _config.value = cfg
+    override suspend fun setServerUrl(url: String) = withContext(Dispatchers.IO) {
+        val normalized = url.trim().trimEnd('/').ifEmpty { DEFAULT_SERVER_URL }
+        if (normalized == _serverUrl.value) return@withContext
+        _asks.value.forEach { AgentNotifications.cancelAsk(app, it.workerId, it.requestId) }
+        _permissions.value.forEach { AgentNotifications.cancelPermission(app, it.workerId, it.requestId) }
+        store.writeServerUrl(normalized)
+        store.clearServerData()
+        _serverUrl.value = normalized
+        _devices.value = emptyList()
+        _workers.value = emptyList()
+        _permissions.value = emptyList()
+        _asks.value = emptyList()
+        _account.value = null
+        _teams.value = emptyList()
+        inbox.reset()
+        sendSeq = 0
+        _blocksVersion.update { it + 1 }
+        syncService()
         revision.update { it + 1 }
+        refreshHealth()
     }
 
     /**
-     * 用配对码批准一台新设备。
+     * 用二维码内容或 `nion://pair` 深链配对一台电脑（协议 §5）。
      *
-     * @param code relay 显示的 8 位配对码
+     * @param uri 二维码文本或深链
      * @return 成功时返回新设备，失败时带上给用户看的原因
      */
-    override suspend fun claimPairCode(code: String): Result<AgentDevice> = withContext(Dispatchers.IO) {
-        val cfg = _config.value ?: return@withContext Result.failure(IllegalStateException("还没配置 relay"))
-        runCatching {
-            val body = AgentJson.stringify(mapOf("code" to code))
-            http.newCall(
-                relayRequest(cfg, "/v1/pair/claim")
-                    .post(body.toRequestBody(JSON))
-                    .build(),
-            ).execute().use { response ->
-                if (!response.isSuccessful) error(pairErrorMessage(response.code))
-                val root = runCatching {
-                    AgentJson.parse(response.body?.string().orEmpty())
-                }.getOrNull() as? Map<String, Any?> ?: error("relay 响应无法解析")
-                val summary = AgentProtocol.parseDeviceSummary(root["device"]) ?: error("relay 响应缺少设备信息")
-                store.upsertDevice(summary)
-                reloadDevices()
-                store.device(summary.id)
-                    ?: AgentDevice(summary.id, summary.name, summary.os, summary.online, summary.lastSeen, summary.pairedAt, null)
-            }
+    override suspend fun pair(uri: String): Result<AgentDevice> = withContext(Dispatchers.IO) {
+        val link = AgentPairing.parse(uri)
+            ?: return@withContext Result.failure(PairException(PairError.INVALID_LINK))
+        if (AgentPairing.otherServer(link, _serverUrl.value)) {
+            return@withContext Result.failure(PairException(PairError.OTHER_SERVER))
+        }
+        val response = try {
+            call("POST", "/v2/pair/claim", AgentJson.stringify(mapOf("pair_id" to link.pairId)))
+        } catch (e: IOException) {
+            Log.w(TAG, "配对请求失败：${e.javaClass.simpleName}")
+            return@withContext Result.failure(PairException(PairError.NETWORK))
+        }
+        if (response.code !in 200..299) {
+            return@withContext Result.failure(PairException(pairError(response)))
+        }
+        val root = runCatching { AgentJson.parse(response.body) }.getOrNull() as? Map<String, Any?>
+        val summary = AgentProtocol.parseDeviceSummary(root?.obj("device"))
+            ?: return@withContext Result.failure(PairException(PairError.NETWORK))
+        AgentPairing.claimMismatch(link, summary)?.let { mismatch ->
+            return@withContext Result.failure(PairException(mismatch))
+        }
+        store.upsertDevice(summary)
+        reloadDevices()
+        // 带 box 的 pair.confirm：设备用它自己的 box 私钥试解，只认 pair_secret 对得上的那条
+        enqueue(summary.id, AgentPairing.confirmMessage(link, Build.MODEL), withBox = true)
+        Result.success(
+            store.device(summary.id)
+                ?: AgentDevice(
+                    id = summary.id,
+                    signPub = summary.signPub,
+                    boxPub = summary.boxPub,
+                    online = summary.online,
+                    lastSeen = summary.lastSeen,
+                    pairedAt = summary.pairedAt,
+                    info = null,
+                ),
+        )
+    }
+
+    /**
+     * 配对失败原因：先看业务错误码，再看 HTTP 状态码。
+     *
+     * @param response 失败响应
+     * @return 对应的 [PairError]
+     */
+    private fun pairError(response: HttpResponse): PairError = when (errorCode(response.body)) {
+        "not_found" -> PairError.NOT_FOUND
+        "expired" -> PairError.EXPIRED
+        "claimed" -> PairError.CLAIMED
+        "device_limit" -> PairError.DEVICE_LIMIT
+        else -> when (response.code) {
+            404 -> PairError.NOT_FOUND
+            410 -> PairError.EXPIRED
+            409 -> PairError.CLAIMED
+            else -> PairError.NETWORK
         }
     }
 
     /**
-     * 删除设备（relay 侧吊销），本地连同其 Worker 一起删。
+     * 删除设备（relay 侧解绑），本地连同其 Worker 一起删。
      *
      * @param deviceId 设备 id
      * @return 成功或失败原因
      */
     override suspend fun removeDevice(deviceId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        val cfg = _config.value ?: return@withContext Result.failure(IllegalStateException("还没配置 relay"))
         runCatching {
-            http.newCall(relayRequest(cfg, "/v1/devices/$deviceId").delete().build()).execute().use { response ->
-                // 404 说明 relay 上已经没有了，本地照样删
-                if (!response.isSuccessful && response.code != 404) error("删除设备失败（HTTP ${response.code}）")
-            }
+            val response = call("DELETE", "/v2/devices/$deviceId")
+            // 404 说明 relay 上已经没有了，本地照样删
+            if (response.code !in 200..299 && response.code != 404) error(errorText(response))
             store.deleteDevice(deviceId)
             reloadDevices()
             reloadWorkers()
             reloadPermissions()
+            reloadAsks()
             _blocksVersion.update { it + 1 }
         }
+    }
+
+    /**
+     * 让设备重新识别本机 agent（device.detect）。
+     *
+     * @param deviceId 设备 id
+     */
+    override suspend fun detectAgents(deviceId: String): Unit = withContext(Dispatchers.IO) {
+        enqueue(deviceId, mapOf("type" to "device.detect"))
     }
 
     /**
@@ -790,6 +1105,30 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     }
 
     /**
+     * 回答一次提问；answers 为 null 表示拒绝回答。
+     *
+     * @param workerId Worker id
+     * @param requestId 提问 id
+     * @param answers 每道题的回答
+     */
+    override suspend fun answer(workerId: String, requestId: String, answers: List<AskAnswer>?) =
+        withContext(Dispatchers.IO) {
+            val worker = store.worker(workerId) ?: return@withContext
+            enqueue(
+                worker.deviceId,
+                mapOf(
+                    "type" to "worker.answer",
+                    "worker" to workerId,
+                    "request_id" to requestId,
+                    "answers" to AgentProtocol.encodeAnswers(answers),
+                ),
+            )
+            store.deleteAsk(workerId, requestId)
+            reloadAsks()
+            AgentNotifications.cancelAsk(app, workerId, requestId)
+        }
+
+    /**
      * 取消当前这一轮（Worker 保留）。
      *
      * @param workerId Worker id
@@ -802,7 +1141,7 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     }
 
     /**
-     * 结束 Worker：本地先标 STOPPED 并清掉它的权限卡，消息进发件箱。
+     * 结束 Worker：本地先标 STOPPED 并清掉它的权限卡与提问，消息进发件箱。
      *
      * @param workerId Worker id
      */
@@ -820,8 +1159,13 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
             at = System.currentTimeMillis(),
         )
         store.deletePermissionsOfWorker(workerId)
+        store.asks().filter { it.workerId == workerId }.forEach {
+            AgentNotifications.cancelAsk(app, it.workerId, it.requestId)
+        }
+        store.deleteAsksOfWorker(workerId)
         reloadWorkers()
         reloadPermissions()
+        reloadAsks()
     }
 
     /**
@@ -830,33 +1174,141 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
      * @param workerId Worker id
      */
     override suspend fun forget(workerId: String) = withContext(Dispatchers.IO) {
+        store.asks().filter { it.workerId == workerId }.forEach {
+            AgentNotifications.cancelAsk(app, it.workerId, it.requestId)
+        }
         store.deleteWorker(workerId)
         reloadWorkers()
         reloadPermissions()
+        reloadAsks()
         _blocksVersion.update { it + 1 }
     }
 
     /**
-     * 构造带 owner 凭据的 relay HTTP 请求。
+     * 登录页地址：nion-auth 只部署在 echonion，自部署只是 relay，所以这里恒指向 echonion。
      *
-     * @param cfg 当前配置
-     * @param path 以 `/v1` 开头的路径
-     * @return 请求构造器
+     * @param provider 邮箱或 Discord
+     * @return 浏览器打开的地址
      */
-    private fun relayRequest(cfg: HubConfig, path: String): Request.Builder =
-        Request.Builder().url(cfg.relayUrl + path).header("Authorization", "Bearer ${cfg.ownerSecret}")
+    override fun loginUrl(provider: LoginProvider): String =
+        "https://echonion.org/auth/start?purpose=agent&provider=${provider.wire()}&principal=${_identity.value.userId}"
 
     /**
-     * 配对失败时给用户看的原因。
+     * 兑换 `nion://agentauth` 带回来的断言（协议 §3.3）。
      *
-     * @param status HTTP 状态码
-     * @return 中文提示
+     * @param assertion nion-auth 签发的断言
+     * @return 登录后的账号，或给用户看的原因
      */
-    private fun pairErrorMessage(status: Int): String = when (status) {
-        401 -> "owner 密钥不对"
-        404 -> "配对码不存在"
-        410 -> "配对码已过期"
-        else -> "配对失败（HTTP $status）"
+    override suspend fun redeemLogin(assertion: String): Result<AgentAccount> = withContext(Dispatchers.IO) {
+        runCatching {
+            val root = apiCall("POST", "/v2/login/redeem", AgentJson.stringify(mapOf("assertion" to assertion)))
+            val account = AgentProtocol.parseAccount(root.obj("account")) ?: error("服务器响应缺少账号")
+            _account.value = account
+            refreshTeams()
+            account
+        }
+    }
+
+    /**
+     * 退出登录：principal 与账号脱钩，Team 立即不可见。
+     */
+    override suspend fun logout() = withContext(Dispatchers.IO) {
+        runCatching { apiCall("POST", "/v2/logout") }
+        _account.value = null
+        _teams.value = emptyList()
+    }
+
+    /**
+     * 重新拉取我所在的 Team。
+     *
+     * @return 成功或失败原因
+     */
+    override suspend fun refreshTeams(): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val root = apiCall("GET", "/v2/teams")
+            _teams.value = root.arr("teams").orEmpty().mapNotNull { AgentProtocol.parseTeam(it) }
+        }
+    }
+
+    /**
+     * 建 Team，我是 owner。
+     *
+     * @param name Team 名字
+     * @return 新建的 Team
+     */
+    override suspend fun createTeam(name: String): Result<AgentTeam> = withContext(Dispatchers.IO) {
+        runCatching {
+            val root = apiCall("POST", "/v2/teams", AgentJson.stringify(mapOf("name" to name)))
+            val team = AgentProtocol.parseTeam(root) ?: error("服务器响应缺少 Team")
+            refreshTeams()
+            team
+        }
+    }
+
+    /**
+     * 生成邀请链接（仅 owner，7 天内可多次使用）。
+     *
+     * @param teamId Team id
+     * @return 邀请 token 与链接
+     */
+    override suspend fun createInvite(teamId: String): Result<TeamInvite> = withContext(Dispatchers.IO) {
+        runCatching {
+            val root = apiCall("POST", "/v2/teams/$teamId/invites", "{}")
+            AgentProtocol.parseTeamInvite(root) ?: error("服务器响应缺少邀请信息")
+        }
+    }
+
+    /**
+     * 用邀请 token 加入 Team。
+     *
+     * @param token 邀请 token（来自 https://echonion.org/t/<token> 或 nion://team?token=）
+     * @return 加入的 Team
+     */
+    override suspend fun joinTeam(token: String): Result<AgentTeam> = withContext(Dispatchers.IO) {
+        runCatching {
+            val root = apiCall("POST", "/v2/teams/join", AgentJson.stringify(mapOf("token" to token)))
+            val team = AgentProtocol.parseTeam(root) ?: error("服务器响应缺少 Team")
+            refreshTeams()
+            team
+        }
+    }
+
+    /**
+     * Team 成员列表。
+     *
+     * @param teamId Team id
+     * @return 成员列表
+     */
+    override suspend fun members(teamId: String): Result<List<TeamMember>> = withContext(Dispatchers.IO) {
+        runCatching {
+            apiCall("GET", "/v2/teams/$teamId/members").arr("members").orEmpty()
+                .mapNotNull { AgentProtocol.parseTeamMember(it) }
+        }
+    }
+
+    /**
+     * 移除成员；移除自己即退出。
+     *
+     * @param teamId Team id
+     * @param accountId 目标账号 id
+     * @return 成功或失败原因
+     */
+    override suspend fun removeMember(teamId: String, accountId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val result = runCatching { apiCall("DELETE", "/v2/teams/$teamId/members/$accountId") }
+        if (result.isSuccess) refreshTeams()
+        result.map { }
+    }
+
+    /**
+     * 解散 Team（仅 owner）。
+     *
+     * @param teamId Team id
+     * @return 成功或失败原因
+     */
+    override suspend fun deleteTeam(teamId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val result = runCatching { apiCall("DELETE", "/v2/teams/$teamId") }
+        if (result.isSuccess) refreshTeams()
+        result.map { }
     }
 
     private companion object {
@@ -865,9 +1317,22 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
         /** runSession 的返回值：网络错误/连不上（非 WebSocket 关闭码） */
         const val NETWORK_ERROR = -1
 
+        /** runSession 的返回值：签名被 relay 拒绝（握手 401 或 PUT /v2/me 401） */
+        const val UNAUTHORIZED = -2
+
         /** JSON 请求体的 Content-Type */
         val JSON = "application/json; charset=utf-8".toMediaType()
     }
+}
+
+/**
+ * 登录方式对应的 `provider` 查询参数（协议 §10）。
+ *
+ * @return `email` / `discord`
+ */
+private fun LoginProvider.wire(): String = when (this) {
+    LoginProvider.EMAIL -> "email"
+    LoginProvider.DISCORD -> "discord"
 }
 
 /**

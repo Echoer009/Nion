@@ -1,10 +1,34 @@
 package com.echonion.nion.ui.agent
 
+import com.echonion.nion.agent.AgentDevice
 import com.echonion.nion.agent.ConnState
+import com.echonion.nion.agent.PairError
 import com.echonion.nion.agent.WorkerState
 
-/** 配置中继时的默认地址（部署在用户 VPS 上的 nion-relay）。 */
-const val DEFAULT_RELAY_URL = "https://echonion.org/agent"
+/**
+ * 设备展示名：名字在密文的 device.info 里，刚配对还没收到时显示占位。
+ *
+ * @param device 设备
+ * @return 电脑名或「新电脑」
+ */
+fun deviceLabel(device: AgentDevice?): String = device?.info?.name ?: "新电脑"
+
+/**
+ * 扫码配对失败的中文说明。
+ *
+ * @param error 失败原因
+ * @return 给用户看的一句话
+ */
+fun pairErrorText(error: PairError): String = when (error) {
+    PairError.INVALID_LINK -> "这不是 Nion 电脑端的二维码"
+    PairError.OTHER_SERVER -> "这台电脑连的是另一台服务器，先在设置里改成同一个服务器地址"
+    PairError.KEY_MISMATCH -> "电脑身份校验没通过，请在电脑上重新显示二维码再扫"
+    PairError.NOT_FOUND -> "二维码无效，请在电脑上重新显示二维码"
+    PairError.EXPIRED -> "二维码过期了，请在电脑上重新显示二维码"
+    PairError.CLAIMED -> "这个二维码已经被用过了，请在电脑上重新显示二维码"
+    PairError.DEVICE_LIMIT -> "最多连接 5 台电脑，先删掉一台再连"
+    PairError.NETWORK -> "连不上服务器，检查一下网络"
+}
 
 /**
  * 把 Unix 毫秒时间戳格式化成「刚刚 / 3 分钟前 / 2 小时前 / 5 天前」。
@@ -44,12 +68,11 @@ fun workerStateLabel(state: WorkerState): String = when (state) {
  * relay 连接状态的中文标签。
  *
  * @param state 当前连接状态
- * @return 展示文案（未配置 / 连接中 / 在线 / 离线 / 密钥无效）
+ * @return 展示文案（连接中 / 在线 / 离线 / 时间不准）
  */
 fun connectionLabel(state: ConnState): String = when (state) {
-    ConnState.UNCONFIGURED -> "未配置"
     ConnState.CONNECTING -> "连接中…"
     ConnState.ONLINE -> "在线"
     ConnState.OFFLINE -> "离线"
-    ConnState.UNAUTHORIZED -> "密钥无效"
+    ConnState.UNAUTHORIZED -> "被拒绝，检查手机时间"
 }

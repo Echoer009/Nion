@@ -83,7 +83,41 @@ object AgentNotifications {
      * @param requestId 权限请求 id
      */
     fun cancelPermission(context: Context, workerId: String, requestId: String) {
-        manager(context).cancel(notificationId(workerId, requestId))
+        manager(context).cancel(permissionId(workerId, requestId))
+    }
+
+    /**
+     * 弹出一条「等你回答」通知 —— 电脑上的 Worker 通过 `worker.ask` 向用户提问时用。
+     *
+     * 和权限请求同一渠道、同一风格；标题是第一道题，正文固定「等你回答」。
+     *
+     * @param context 任意 Context
+     * @param ask 待回答的提问
+     */
+    fun showAsk(context: Context, ask: PendingAsk) {
+        val title = ask.questions.firstOrNull()?.question?.takeIf { it.isNotBlank() } ?: "Agent 有问题"
+        val body = if (ask.questions.size > 1) "等你回答（共 ${ask.questions.size} 题）" else "等你回答"
+        val notification = NotificationCompat.Builder(context, CHANNEL_PERMISSION)
+            .setSmallIcon(R.drawable.ic_launcher)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(openAppIntent(context, askId(ask.workerId, ask.requestId)))
+            .build()
+        manager(context).notify(askId(ask.workerId, ask.requestId), notification)
+    }
+
+    /**
+     * 撤掉一条「等你回答」通知（已答、被取消或 Worker 结束）。
+     *
+     * @param context 任意 Context
+     * @param workerId Worker id
+     * @param requestId 提问 id
+     */
+    fun cancelAsk(context: Context, workerId: String, requestId: String) {
+        manager(context).cancel(askId(workerId, requestId))
     }
 
     /**
@@ -114,8 +148,18 @@ object AgentNotifications {
      * @param requestId 权限请求 id
      * @return 通知 id
      */
-    private fun notificationId(workerId: String, requestId: String): Int =
+    private fun permissionId(workerId: String, requestId: String): Int =
         ("agent_permission/$workerId/$requestId").hashCode() and 0x7FFFFFFF
+
+    /**
+     * 提问通知的稳定 id —— 同一个 (worker, request) 始终一条通知。
+     *
+     * @param workerId Worker id
+     * @param requestId 提问 id
+     * @return 通知 id
+     */
+    private fun askId(workerId: String, requestId: String): Int =
+        ("agent_ask/$workerId/$requestId").hashCode() and 0x7FFFFFFF
 
     /**
      * 取通知管理器。
