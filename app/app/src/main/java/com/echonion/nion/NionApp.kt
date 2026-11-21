@@ -5,6 +5,9 @@ import android.app.Application
 import android.os.Bundle
 import android.util.Log
 import java.io.File
+import com.echonion.nion.agent.AgentHub
+import com.echonion.nion.agent.AgentHubRegistry
+import com.echonion.nion.agent.AgentNotifications
 import com.echonion.nion.reminder.GreetingScheduler
 import com.echonion.nion.reminder.NotificationHelper
 import com.echonion.nion.reminder.GreetingEvent
@@ -17,8 +20,11 @@ import com.echonion.nion.ui.companion.tools.DataType
 import com.echonion.nion.ui.focus.CompletionEvent
 import com.echonion.nion.ui.settings.STAGING_DB_NAME
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import uniffi.nion_core.NionCore
 
 /**
@@ -44,6 +50,19 @@ class NionApp : Application() {
      * - 后台时不发事件 → 走悬浮窗 Service 或系统通知
      */
     var isInForeground: Boolean = false
+        private set
+
+    /**
+     * 前后台状态流 —— 与 [isInForeground] 同源，供需要"变化即反应"的组件（AgentHub 的连接门控）订阅。
+     */
+    private val _foreground = MutableStateFlow(false)
+    val foreground: StateFlow<Boolean> = _foreground.asStateFlow()
+
+    /**
+     * Super Agent 中枢 —— 连接 relay、收 Worker 消息、落本地库。
+     * UI 与伙伴工具统一通过 [AgentHubRegistry.api] 访问，这里保留具体类型供前台服务读取 Worker 数。
+     */
+    lateinit var agentHub: AgentHub
         private set
 
     /**
@@ -158,6 +177,12 @@ class NionApp : Application() {
         // 创建通知渠道（重复调用安全，系统会忽略已存在的渠道）
         NotificationHelper.createChannel(this)
 
+        // Super Agent 中枢 —— 独立库 nion_agent.db，负责 relay 连接与 Worker 消息落库。
+        // 必须在 UI 起来之前赋值给 AgentHubRegistry：页面与伙伴工具都从这里取唯一实例。
+        AgentNotifications.createChannels(this)
+        agentHub = AgentHub(this)
+        AgentHubRegistry.api = agentHub
+
         // 重调度所有提醒闹钟（App 启动时确保闹钟状态一致）
         try {
             ReminderScheduler.rescheduleAll(this, core)
@@ -193,9 +218,12 @@ class NionApp : Application() {
         registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
             override fun onActivityResumed(activity: Activity) {
                 isInForeground = true
+                // 同步给状态流：AgentHub 据此决定是否保持 relay 长连接
+                _foreground.value = true
             }
             override fun onActivityPaused(activity: Activity) {
                 isInForeground = false
+                _foreground.value = false
             }
             override fun onActivityStarted(activity: Activity) {}
             override fun onActivityStopped(activity: Activity) {}

@@ -43,6 +43,9 @@ import androidx.navigation.compose.rememberNavController
 import com.echonion.nion.MainActivity
 import com.echonion.nion.NionApp
 import com.echonion.nion.core
+import com.echonion.nion.ui.agent.AgentDevicePanel
+import com.echonion.nion.ui.agent.AgentRoute
+import com.echonion.nion.ui.agent.agentHubOrNull
 import com.echonion.nion.ui.components.DualPanelLayout
 import com.echonion.nion.ui.components.DualPanelState
 import com.echonion.nion.ui.companion.CompanionSidebar
@@ -79,6 +82,8 @@ val bottomNavItems = listOf(
     BottomNavItem("schedule", "日程", LucideIcons.Calendar),
     BottomNavItem("pomodoro", "专注", LucideIcons.Timer),
     BottomNavItem("music", "音乐", LucideIcons.Music),
+    // Super Agent：只在设置里打开「Super Agent（实验）」后显示（见 NionBottomNavBar 过滤）
+    BottomNavItem("agent", "Agent", LucideIcons.SquareTerminal),
     BottomNavItem("settings", "设置", LucideIcons.Settings),
 )
 
@@ -124,6 +129,15 @@ fun NionApp() {
     val coroutineScope = rememberCoroutineScope()
     val navController = rememberNavController()
 
+    // Super Agent 中枢：实现可能尚未注册（并行开发中），null 时 Agent 页显示引导文案
+    val agentHub = agentHubOrNull()
+    // 「Super Agent（实验）」开关：设置页写入 agent_enabled，决定底部导航是否出现 Agent tab
+    var agentEnabled by remember {
+        mutableStateOf(core.getSetting("agent_enabled") == "true")
+    }
+    // Agent 页左抽屉的设备过滤：null = 全部，否则只看该设备的 Worker（与中间列表共享）
+    var agentDeviceFilter by remember { mutableStateOf<String?>(null) }
+
     /** 从任务详情/通知跳转专注页面时，携带的预选任务信息 */
     var preselectedFocusTaskId by remember { mutableStateOf<String?>(null) }
     var preselectedFocusTaskTitle by remember { mutableStateOf<String?>(null) }
@@ -132,12 +146,14 @@ fun NionApp() {
     /** 从任务详情跳转时是否自动启动计时器 */
     var autoStartFocus by remember { mutableStateOf(false) }
 
-    // 监听 SETTINGS 数据变更事件（AI 伴伴工具修改主题时触发），实时刷新色板
+    // 监听 SETTINGS 数据变更事件（AI 伴伴工具修改主题/开关时触发），实时刷新
     LaunchedEffect(Unit) {
         (app as NionApp).dataEvents.collect { event ->
             if (DataType.SETTINGS in event.types) {
                 themePalette = loadThemePalette(core)
                 currentPresetName = loadPresetName(core)
+                // 伙伴工具也可能改 agent_enabled，跟着刷新，避免 tab 显隐不同步
+                agentEnabled = core.getSetting("agent_enabled") == "true"
             }
         }
     }
@@ -217,6 +233,13 @@ fun NionApp() {
             val musicImmersive = currentRoute == "music" && musicVm.playerBackdrop != null
             val appScheme = MaterialTheme.colorScheme
 
+            // 关掉「Super Agent（实验）」时如果正停在 Agent 页，退回设置页（tab 已从导航栏消失）
+            LaunchedEffect(agentEnabled) {
+                if (!agentEnabled && currentRoute == "agent") {
+                    navigateToRoute(navController, "settings")
+                }
+            }
+
             Scaffold(
                 containerColor = MaterialTheme.colorScheme.background,
                 // 不吃状态栏 top inset：内容区上延至屏幕顶（含状态栏区域），让音乐播放页的
@@ -255,6 +278,7 @@ fun NionApp() {
                     ) {
                         NionBottomNavBar(
                             currentDestination = currentDestination,
+                            agentEnabled = agentEnabled,
                             onItemClick = { item ->
                                 coroutineScope.launch {
                                     dualState.closePanel()
@@ -282,9 +306,10 @@ fun NionApp() {
                     leftPanelWidth = if (currentRoute == "pomodoro") 300.dp else 260.dp,
                     rightPanelWidth = 320.dp,
                     state = dualState,
-                    // music 路由左滑呼出音源选择面板（与 tasks 清单/pomodoro 统计同一手势）
+                    // music 路由左滑呼出音源选择面板（与 tasks 清单/pomodoro 统计同一手势）；
+                    // agent 路由同样左滑呼出设备列表
                     enableLeftSwipe = currentRoute == "tasks" || currentRoute == "pomodoro" ||
-                        currentRoute == "music",
+                        currentRoute == "music" || currentRoute == "agent",
                     // 内容区背景：沉浸态用「上浅→下深」的歌曲渐变（与状态栏条 top、导航栏 bottom
                     // 两端同色）——补上"呼出侧边栏时主内容卡缩放 (0.95) 四周露出的窗口底"，
                     // 且顶端接住状态栏条不再出现"状态栏浅绿 vs 内容区深绿"的台阶。加在
@@ -299,6 +324,13 @@ fun NionApp() {
                                 currentRoute = currentRoute,
                                 viewModel = viewModel,
                                 dualState = dualState,
+                                agentHub = agentHub,
+                                agentDeviceFilter = agentDeviceFilter,
+                                onSelectAgentDevice = {
+                                    // 与清单抽屉一致：选中后收起抽屉回到列表
+                                    agentDeviceFilter = it
+                                    dualState.closeLeft()
+                                },
                                 onDrag = onDrag,
                                 onDragStopped = onDragStopped,
                                 modifier = modifier,
@@ -363,12 +395,31 @@ fun NionApp() {
                                 onOpenCompanion = { dualState.openRight() },
                             )
                         }
+                        // Super Agent：左抽屉设备列表 + 中间 Worker 列表/详情（开关关闭时 tab 隐藏）
+                        composable("agent") {
+                            AgentRoute(
+                                hub = agentHub,
+                                deviceFilter = agentDeviceFilter,
+                                onOpenDrawer = {
+                                    if (dualState.isRightOpen) dualState.closeRight()
+                                    dualState.toggleLeft()
+                                },
+                                onOpenCompanion = { dualState.openRight() },
+                            )
+                        }
                         composable("settings") {
                             SettingsRoute(
                                 core = core,
                                 app = app,
                                 currentPresetName = currentPresetName,
                                 themePalette = themePalette,
+                                agentEnabled = agentEnabled,
+                                onAgentEnabledChange = { enabled ->
+                                    agentEnabled = enabled
+                                    try {
+                                        core.setSetting("agent_enabled", if (enabled) "true" else "false")
+                                    } catch (_: Exception) {}
+                                },
                                 onThemePaletteChange = { palette, presetName ->
                                     themePalette = palette
                                     currentPresetName = presetName
@@ -448,39 +499,45 @@ private fun PlayerImmersiveWrap(
 /**
  * 底部导航栏。
  *
- * 显示任务、日程、专注、设置四个导航项，根据当前路由高亮选中项。
+ * 显示任务、日程、专注、音乐、Agent、设置导航项，根据当前路由高亮选中项。
+ * Agent 项受实验开关控制：关闭时整项不渲染（导航项数量回到 5 个）。
  *
  * @param currentDestination 当前导航目标，用于判断哪个 tab 被选中
+ * @param agentEnabled 是否显示「Agent」tab（设置项 agent_enabled）
  * @param onItemClick 用户点击导航项时触发，回调传入被点击的 BottomNavItem；
  *   调用方负责关闭侧边面板并执行路由跳转
  */
 @Composable
 private fun NionBottomNavBar(
     currentDestination: NavDestination?,
+    agentEnabled: Boolean,
     onItemClick: (BottomNavItem) -> Unit,
 ) {
     NavigationBar(
         tonalElevation = 3.dp,
         containerColor = MaterialTheme.colorScheme.surfaceContainer,
     ) {
-        bottomNavItems.forEach { item ->
-            val isSelected = currentDestination?.hierarchy?.any { it.route == item.route } == true
-            NavigationBarItem(
-                icon = {
-                    Icon(
-                        item.icon,
-                        contentDescription = item.label,
-                    )
-                },
-                selected = isSelected,
-                onClick = { onItemClick(item) },
-                colors = NavigationBarItemDefaults.colors(
-                    selectedIconColor = MaterialTheme.colorScheme.primary,
-                    indicatorColor = Color.Transparent,
-                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                ),
-            )
-        }
+        // Agent tab 只在实验开关打开时出现
+        bottomNavItems
+            .filter { it.route != "agent" || agentEnabled }
+            .forEach { item ->
+                val isSelected = currentDestination?.hierarchy?.any { it.route == item.route } == true
+                NavigationBarItem(
+                    icon = {
+                        Icon(
+                            item.icon,
+                            contentDescription = item.label,
+                        )
+                    },
+                    selected = isSelected,
+                    onClick = { onItemClick(item) },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = MaterialTheme.colorScheme.primary,
+                        indicatorColor = Color.Transparent,
+                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    ),
+                )
+            }
     }
 }
 
@@ -490,11 +547,15 @@ private fun NionBottomNavBar(
  * 根据当前路由显示不同内容：
  * - pomodoro 路由 → 显示专注统计面板 FocusStatsPanel
  * - music 路由 → 显示音源选择面板 MusicSourcePanel
+ * - agent 路由 → 显示设备列表面板 AgentDevicePanel
  * - 其他路由 → 显示清单侧边栏 SidebarContent
  *
  * @param currentRoute 当前导航路由名称
  * @param viewModel 任务 ViewModel，提供清单数据和操作方法
  * @param dualState 双面板状态，用于选中清单后关闭左侧面板
+ * @param agentHub AgentHub 实现，AgentDevicePanel 用它读写设备/连接状态
+ * @param agentDeviceFilter Agent 页当前按哪台设备过滤（null = 全部）
+ * @param onSelectAgentDevice 用户点设备时触发，传入设备 id（null = 全部）
  * @param onDrag 侧边栏拖拽回调，由 DualPanelLayout 传入，传递拖拽偏移量
  * @param onDragStopped 侧边栏拖拽结束回调，由 DualPanelLayout 传入
  * @param modifier 由 DualPanelLayout 传入的布局修饰符（含宽度约束）
@@ -504,6 +565,9 @@ private fun NionLeftPanel(
     currentRoute: String?,
     viewModel: TaskViewModel,
     dualState: DualPanelState,
+    agentHub: com.echonion.nion.agent.AgentHubApi?,
+    agentDeviceFilter: String?,
+    onSelectAgentDevice: (String?) -> Unit,
     onDrag: (Float) -> Unit,
     onDragStopped: () -> Unit,
     modifier: Modifier,
@@ -517,6 +581,16 @@ private fun NionLeftPanel(
     } else if (currentRoute == "music") {
         // 音乐路由 → 左滑呼出音源选择面板（本地曲目/类脑娘服务器/自己的服务器）
         MusicSourcePanel(
+            onSidebarDrag = onDrag,
+            onSidebarDragStopped = onDragStopped,
+            modifier = modifier,
+        )
+    } else if (currentRoute == "agent") {
+        // Agent 路由 → 左滑呼出设备列表（连接状态 / 设备 / 配对 / 删除）
+        AgentDevicePanel(
+            hub = agentHub,
+            selectedDeviceId = agentDeviceFilter,
+            onSelectDevice = onSelectAgentDevice,
             onSidebarDrag = onDrag,
             onSidebarDragStopped = onDragStopped,
             modifier = modifier,
@@ -644,6 +718,8 @@ private fun FocusRoute(
  * @param app Application 实例（实际为 NionApp），用于收集 SETTINGS 数据变更事件
  * @param currentPresetName 当前激活的预设主题名称（null 表示自定义主题）
  * @param themePalette 当前主题色板
+ * @param agentEnabled 「Super Agent（实验）」是否开启
+ * @param onAgentEnabledChange 用户切换 Super Agent 开关时触发；调用方负责写 agent_enabled 设置
  * @param onThemePaletteChange 主题色板变更时触发，回调传入 (新色板, 新预设名称或 null)；
  *   调用方负责更新 themePalette 和 currentPresetName 状态
  * @param onOpenCompanion 用户请求打开伙伴侧边栏时触发
@@ -654,6 +730,8 @@ private fun SettingsRoute(
     app: Application,
     currentPresetName: String?,
     themePalette: ThemePalette,
+    agentEnabled: Boolean,
+    onAgentEnabledChange: (Boolean) -> Unit,
     onThemePaletteChange: (ThemePalette, String?) -> Unit,
     onOpenCompanion: () -> Unit,
 ) {
@@ -676,6 +754,8 @@ private fun SettingsRoute(
         currentPresetName = currentPresetName,
         themePalette = themePalette,
         customThemes = customThemes,
+        agentEnabled = agentEnabled,
+        onAgentEnabledChange = onAgentEnabledChange,
         onThemeChange = { theme ->
             onThemePaletteChange(theme.palette(), theme.name)
             try {

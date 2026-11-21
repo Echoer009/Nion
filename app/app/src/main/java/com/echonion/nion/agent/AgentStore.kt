@@ -1,0 +1,869 @@
+package com.echonion.nion.agent
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.Cursor
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+
+/**
+ * 发件箱里的一行。
+ *
+ * @property id 发送序号（relay 幂等用的 id）
+ * @property to 收件身份（device id）
+ * @property msg 业务消息 JSON 原文
+ */
+data class OutboxRow(val id: Long, val to: String, val msg: String)
+
+/**
+ * Super Agent 的本地存储 —— 独立的 `nion_agent.db`，不碰 Rust core 的 `nion.db`。
+ *
+ * 为什么不复用 nion.db：Agent 数据由 Kotlin 侧独占，表结构随协议演进较快；独立库既不
+ * 影响 Rust 端 schema，也不会让两边迁移互相阻塞。
+ *
+ * 线程约定：所有方法都是阻塞的 SQLite 调用，调用方必须保证在 Dispatchers.IO 上执行
+ * （[AgentHub] 内已统一包在 IO 上下文里）。
+ *
+ * @param context 任意 Context（内部取 applicationContext）
+ */
+class AgentStore(context: Context) :
+    SQLiteOpenHelper(context.applicationContext, DB_NAME, null, VERSION) {
+
+    /**
+     * 建表 —— 首次打开库时执行一次。
+     *
+     * @param db 可写库
+     */
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        db.execSQL(
+            "CREATE TABLE devices(" +
+                "id TEXT PRIMARY KEY, name TEXT NOT NULL, os TEXT NOT NULL, " +
+                "online INTEGER NOT NULL DEFAULT 0, last_seen INTEGER, paired_at INTEGER NOT NULL, info TEXT)",
+        )
+        db.execSQL(
+            "CREATE TABLE workers(" +
+                "id TEXT PRIMARY KEY, device_id TEXT NOT NULL, agent TEXT NOT NULL, cwd TEXT NOT NULL, " +
+                "title TEXT NOT NULL, state TEXT NOT NULL, summary TEXT, detail TEXT, origin TEXT NOT NULL, " +
+                "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, " +
+                // last_n：该 Worker 已应用的最大事件序号，按 (worker, n) 去重
+                "last_n INTEGER NOT NULL DEFAULT 0, " +
+                // report_pending：Router 派的 Worker 结算了但伙伴还没读到汇报
+                "report_pending INTEGER NOT NULL DEFAULT 0)",
+        )
+        db.execSQL(
+            "CREATE TABLE blocks(" +
+                "worker_id TEXT NOT NULL, block TEXT NOT NULL, kind TEXT NOT NULL, text TEXT, " +
+                "title TEXT, status TEXT, entries TEXT, at_ms INTEGER NOT NULL, ord INTEGER NOT NULL, " +
+                "PRIMARY KEY(worker_id, block))",
+        )
+        db.execSQL(
+            "CREATE TABLE permissions(" +
+                "worker_id TEXT NOT NULL, request_id TEXT NOT NULL, title TEXT NOT NULL, detail TEXT, " +
+                "options TEXT NOT NULL, at_ms INTEGER NOT NULL, PRIMARY KEY(worker_id, request_id))",
+        )
+        db.execSQL("CREATE TABLE outbox(id INTEGER PRIMARY KEY, to_id TEXT NOT NULL, msg TEXT NOT NULL)")
+        db.execSQL("CREATE TABLE inbox_state(k TEXT PRIMARY KEY, v INTEGER NOT NULL)")
+    }
+
+    /**
+     * 升级库 —— 当前只有 v1，没有历史版本需要迁移。
+     *
+     * @param db 可写库
+     * @param oldVersion 旧版本号
+     * @param newVersion 新版本号
+     */
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+
+    // ------------------------------------------------------------------ 配置
+
+    /**
+     * 读取 relay 配置。
+     *
+     * @return 配置；还没填过（或只填了一半）时返回 null
+     */
+    fun readConfig(): HubConfig? {
+        val values = readableDatabase.rawQuery("SELECT key, value FROM config", null).use { c ->
+            buildMap { while (c.moveToNext()) put(c.getString(0), c.getString(1)) }
+        }
+        val url = values[KEY_RELAY_URL]?.takeIf { it.isNotBlank() } ?: return null
+        val secret = values[KEY_OWNER_SECRET]?.takeIf { it.isNotBlank() } ?: return null
+        return HubConfig(url, secret)
+    }
+
+    /**
+     * 保存 relay 配置。
+     *
+     * @param config 新配置
+     */
+    fun writeConfig(config: HubConfig) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.insertWithOnConflict(
+                "config", null,
+                ContentValues().apply {
+                    put("key", KEY_RELAY_URL)
+                    put("value", config.relayUrl)
+                },
+                SQLiteDatabase.CONFLICT_REPLACE,
+            )
+            db.insertWithOnConflict(
+                "config", null,
+                ContentValues().apply {
+                    put("key", KEY_OWNER_SECRET)
+                    put("value", config.ownerSecret)
+                },
+                SQLiteDatabase.CONFLICT_REPLACE,
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** 删除本地凭据（设备被 relay 吊销时用）。 */
+    fun clearConfig() {
+        writableDatabase.delete("config", null, null)
+    }
+
+    // ------------------------------------------------------------- 序号计数器
+
+    /**
+     * 读取持久化的计数器（已处理的最大 seq / 用的最大发送 id）。
+     *
+     * @param key 计数器名
+     * @return 计数值；从未写过时返回 0
+     */
+    fun readCounter(key: String): Long =
+        readableDatabase.rawQuery("SELECT v FROM inbox_state WHERE k=?", arrayOf(key)).use { c ->
+            if (c.moveToFirst()) c.getLong(0) else 0L
+        }
+
+    /**
+     * 写入计数器。
+     *
+     * @param key 计数器名
+     * @param value 计数值
+     */
+    fun writeCounter(key: String, value: Long) {
+        writableDatabase.insertWithOnConflict(
+            "inbox_state", null,
+            ContentValues().apply {
+                put("k", key)
+                put("v", value)
+            },
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    // ------------------------------------------------------------------ 设备
+
+    /**
+     * 读出全部设备。
+     *
+     * @return 按配对时间升序的设备列表
+     */
+    fun devices(): List<AgentDevice> =
+        readableDatabase.rawQuery(
+            "SELECT id, name, os, online, last_seen, paired_at, info FROM devices ORDER BY paired_at ASC",
+            null,
+        ).use { c -> buildList { while (c.moveToNext()) add(readDevice(c)) } }
+
+    /**
+     * 按 id 读一台设备。
+     *
+     * @param deviceId 设备 id
+     * @return 设备；不存在时返回 null
+     */
+    fun device(deviceId: String): AgentDevice? =
+        readableDatabase.rawQuery(
+            "SELECT id, name, os, online, last_seen, paired_at, info FROM devices WHERE id=?",
+            arrayOf(deviceId),
+        ).use { c -> if (c.moveToFirst()) readDevice(c) else null }
+
+    /**
+     * 写入/更新一台设备（保留已有的 info 列）。
+     *
+     * @param summary relay 给的设备摘要
+     */
+    fun upsertDevice(summary: DeviceSummary) {
+        val db = writableDatabase
+        val values = ContentValues().apply {
+            put("name", summary.name)
+            put("os", summary.os)
+            put("online", if (summary.online) 1 else 0)
+            put("paired_at", summary.pairedAt)
+            put("last_seen", summary.lastSeen)
+        }
+        if (db.update("devices", values, "id=?", arrayOf(summary.id)) == 0) {
+            values.put("id", summary.id)
+            db.insertWithOnConflict("devices", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+        }
+    }
+
+    /**
+     * 用 relay 给的权威列表替换本地设备表：列表里没有的设备连同其 Worker 一起删掉。
+     *
+     * @param list `hello.devices`
+     */
+    fun replaceDevices(list: List<DeviceSummary>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val incoming = list.map { it.id }.toSet()
+            devices().filter { it.id !in incoming }.forEach { deleteDevice(it.id) }
+            list.forEach { upsertDevice(it) }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /**
+     * 更新设备的在线状态（presence 帧）。
+     *
+     * @param deviceId 设备 id
+     * @param online 是否在线
+     * @param at 判定时间
+     */
+    fun setDeviceOnline(deviceId: String, online: Boolean, at: Long) {
+        val values = ContentValues().apply {
+            put("online", if (online) 1 else 0)
+            if (online) put("last_seen", at)
+        }
+        writableDatabase.update("devices", values, "id=?", arrayOf(deviceId))
+    }
+
+    /**
+     * 写入 daemon 申报的设备详情（device.info）。
+     *
+     * @param deviceId 设备 id
+     * @param message 解析后的 device.info
+     */
+    fun setDeviceInfo(deviceId: String, message: DeviceInfoMsg) {
+        val values = ContentValues().apply {
+            put("name", message.name)
+            put("os", message.os)
+            put("info", encodeDeviceInfo(message.info))
+        }
+        // 设备行可能还没建（手机重装后 daemon 先到）：没有就补一行，relay 的 hello 稍后会补齐其他字段
+        if (writableDatabase.update("devices", values, "id=?", arrayOf(deviceId)) == 0) {
+            values.put("id", deviceId)
+            values.put("paired_at", System.currentTimeMillis())
+            writableDatabase.insertWithOnConflict("devices", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+        }
+    }
+
+    /**
+     * 删除一台设备及其全部 Worker / 块 / 权限。
+     *
+     * @param deviceId 设备 id
+     */
+    fun deleteDevice(deviceId: String) {
+        val db = writableDatabase
+        val workerIds = db.rawQuery("SELECT id FROM workers WHERE device_id=?", arrayOf(deviceId)).use { c ->
+            buildList { while (c.moveToNext()) add(c.getString(0)) }
+        }
+        db.beginTransaction()
+        try {
+            workerIds.forEach { deleteWorker(it) }
+            db.delete("devices", "id=?", arrayOf(deviceId))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /**
+     * 把游标当前行读成 [AgentDevice]。
+     *
+     * @param c 指向 devices 查询结果的行
+     * @return 设备
+     */
+    private fun readDevice(c: Cursor) = AgentDevice(
+        id = c.getString(0),
+        name = c.getString(1),
+        os = c.getString(2),
+        online = c.getLong(3) != 0L,
+        lastSeen = c.longOrNull(4),
+        pairedAt = c.getLong(5),
+        info = c.stringOrNull(6)?.let { decodeDeviceInfo(it) },
+    )
+
+    // ----------------------------------------------------------------- Worker
+
+    /**
+     * 读出全部 Worker。
+     *
+     * @return 按 updatedAt 降序（最近动的在前）
+     */
+    fun workers(): List<AgentWorker> =
+        readableDatabase.rawQuery(
+            "SELECT id, device_id, agent, cwd, title, state, summary, detail, origin, created_at, updated_at " +
+                "FROM workers ORDER BY updated_at DESC",
+            null,
+        ).use { c -> buildList { while (c.moveToNext()) add(readWorker(c)) } }
+
+    /**
+     * 按 id 读一个 Worker。
+     *
+     * @param workerId Worker id
+     * @return Worker；不存在时返回 null
+     */
+    fun worker(workerId: String): AgentWorker? =
+        readableDatabase.rawQuery(
+            "SELECT id, device_id, agent, cwd, title, state, summary, detail, origin, created_at, updated_at " +
+                "FROM workers WHERE id=?",
+            arrayOf(workerId),
+        ).use { c -> if (c.moveToFirst()) readWorker(c) else null }
+
+    /**
+     * 插入一张新的 Worker 卡（spawn 时本地先行）。
+     *
+     * @param workerId 本地生成的 `w_...`
+     * @param deviceId 所属设备
+     * @param agent agent id
+     * @param cwd 工作目录
+     * @param title 卡片标题
+     * @param state 初始状态
+     * @param origin 用户手开还是伙伴派
+     * @param at 创建时间
+     */
+    fun insertWorker(
+        workerId: String,
+        deviceId: String,
+        agent: String,
+        cwd: String,
+        title: String,
+        state: WorkerState,
+        origin: WorkerOrigin,
+        at: Long,
+    ) {
+        val values = ContentValues().apply {
+            put("id", workerId)
+            put("device_id", deviceId)
+            put("agent", agent)
+            put("cwd", cwd)
+            put("title", title)
+            put("state", AgentProtocol.workerStateName(state))
+            put("origin", origin.name)
+            put("created_at", at)
+            put("updated_at", at)
+        }
+        // 已存在时保留原行（尤其是 last_n / report_pending）
+        writableDatabase.insertWithOnConflict("workers", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+    }
+
+    /**
+     * 用 daemon 汇报的 worker.state 更新一张 Worker 卡。
+     *
+     * @param workerId Worker id
+     * @param agent agent id
+     * @param cwd 工作目录
+     * @param title 卡片标题
+     * @param state 新状态
+     * @param summary 本轮结束时的摘要（仅 idle 有）
+     * @param detail 失败原因等
+     * @param at 状态变更时间
+     */
+    fun updateWorkerState(
+        workerId: String,
+        agent: String,
+        cwd: String,
+        title: String,
+        state: WorkerState,
+        summary: String?,
+        detail: String?,
+        at: Long,
+    ) {
+        val values = ContentValues().apply {
+            put("agent", agent)
+            put("cwd", cwd)
+            put("title", title)
+            put("state", AgentProtocol.workerStateName(state))
+            put("summary", summary)
+            put("detail", detail)
+            put("updated_at", at)
+        }
+        writableDatabase.update("workers", values, "id=?", arrayOf(workerId))
+    }
+
+    /**
+     * 读取该 Worker 已应用的最大事件序号。
+     *
+     * @param workerId Worker id
+     * @return 最大 n；Worker 不存在时返回 0
+     */
+    fun workerLastN(workerId: String): Long =
+        readableDatabase.rawQuery("SELECT last_n FROM workers WHERE id=?", arrayOf(workerId)).use { c ->
+            if (c.moveToFirst()) c.getLong(0) else 0L
+        }
+
+    /**
+     * 记录该 Worker 已应用的最大事件序号。
+     *
+     * @param workerId Worker id
+     * @param n 刚应用的事件序号
+     */
+    fun setWorkerLastN(workerId: String, n: Long) {
+        writableDatabase.execSQL("UPDATE workers SET last_n=? WHERE id=? AND last_n<?", arrayOf<Any>(n, workerId, n))
+    }
+
+    /**
+     * 标记该 Worker 有一条待补发的汇报。
+     *
+     * @param workerId Worker id
+     */
+    fun markReportPending(workerId: String) {
+        writableDatabase.execSQL("UPDATE workers SET report_pending=1 WHERE id=?", arrayOf(workerId))
+    }
+
+    /**
+     * 读出全部待补发的汇报（Worker 信息 + 设备名）。
+     *
+     * @return 按结算时间升序的汇报
+     */
+    fun pendingReports(): List<WorkerReport> =
+        readableDatabase.rawQuery(
+            "SELECT w.id, w.title, COALESCE(d.name, w.device_id), w.agent, w.state, w.summary, w.detail " +
+                "FROM workers w LEFT JOIN devices d ON d.id = w.device_id " +
+                "WHERE w.report_pending=1 ORDER BY w.updated_at ASC",
+            null,
+        ).use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    val state = AgentProtocol.parseWorkerState(c.getString(4)) ?: WorkerState.FAILED
+                    add(
+                        WorkerReport(
+                            workerId = c.getString(0),
+                            title = c.getString(1),
+                            deviceName = c.getString(2),
+                            agent = c.getString(3),
+                            state = state,
+                            summary = c.stringOrNull(5),
+                            detail = c.stringOrNull(6),
+                        ),
+                    )
+                }
+            }
+        }
+
+    /**
+     * 汇报已被伙伴消费，清掉标记。
+     *
+     * @param workerId Worker id
+     */
+    fun clearReportPending(workerId: String) {
+        writableDatabase.execSQL("UPDATE workers SET report_pending=0 WHERE id=?", arrayOf(workerId))
+    }
+
+    /**
+     * 删除一个 Worker 及其块与权限（forget / 设备删除时用）。
+     *
+     * @param workerId Worker id
+     */
+    fun deleteWorker(workerId: String) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("blocks", "worker_id=?", arrayOf(workerId))
+            db.delete("permissions", "worker_id=?", arrayOf(workerId))
+            db.delete("workers", "id=?", arrayOf(workerId))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /**
+     * 把游标当前行读成 [AgentWorker]。
+     *
+     * @param c 指向 workers 查询结果的行
+     * @return Worker
+     */
+    private fun readWorker(c: Cursor) = AgentWorker(
+        id = c.getString(0),
+        deviceId = c.getString(1),
+        agent = c.getString(2),
+        cwd = c.getString(3),
+        title = c.getString(4),
+        state = AgentProtocol.parseWorkerState(c.getString(5)) ?: WorkerState.FAILED,
+        summary = c.stringOrNull(6),
+        detail = c.stringOrNull(7),
+        origin = if (c.getString(8) == WorkerOrigin.ROUTER.name) WorkerOrigin.ROUTER else WorkerOrigin.USER,
+        createdAt = c.getLong(9),
+        updatedAt = c.getLong(10),
+    )
+
+    // ------------------------------------------------------------------- 块
+
+    /**
+     * 读出一个 Worker 的全部块。
+     *
+     * @param workerId Worker id
+     * @return 按 order 升序的块
+     */
+    fun blocks(workerId: String): List<WorkerBlock> =
+        readableDatabase.rawQuery(
+            "SELECT block, kind, text, title, status, entries, at_ms, ord FROM blocks " +
+                "WHERE worker_id=? ORDER BY ord ASC",
+            arrayOf(workerId),
+        ).use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    add(
+                        WorkerBlock(
+                            workerId = workerId,
+                            block = c.getString(0),
+                            kind = c.getString(1),
+                            text = c.stringOrNull(2),
+                            title = c.stringOrNull(3),
+                            status = c.stringOrNull(4),
+                            entries = decodeEntries(c.stringOrNull(5)),
+                            at = c.getLong(6),
+                            order = c.getLong(7),
+                        ),
+                    )
+                }
+            }
+        }
+
+    /**
+     * 读出一个块的当前内容。
+     *
+     * @param workerId Worker id
+     * @param block 块 id
+     * @return 块内容；不存在时返回 null
+     */
+    fun block(workerId: String, block: String): BlockData? =
+        readableDatabase.rawQuery(
+            "SELECT kind, text, title, status, entries FROM blocks WHERE worker_id=? AND block=?",
+            arrayOf(workerId, block),
+        ).use { c ->
+            if (!c.moveToFirst()) {
+                null
+            } else {
+                BlockData(
+                    block = block,
+                    kind = c.getString(0),
+                    text = c.stringOrNull(1),
+                    title = c.stringOrNull(2),
+                    status = c.stringOrNull(3),
+                    entries = decodeEntries(c.stringOrNull(4)),
+                )
+            }
+        }
+
+    /**
+     * 写入/更新一个块：新块分配 order，老块保留原 order。
+     *
+     * @param workerId Worker id
+     * @param data 合并后的块内容
+     * @param at 最后更新时间
+     */
+    fun upsertBlock(workerId: String, data: BlockData, at: Long) {
+        val db = writableDatabase
+        val values = ContentValues().apply {
+            put("kind", data.kind)
+            put("text", data.text)
+            put("title", data.title)
+            put("status", data.status)
+            put("entries", encodeEntries(data.entries))
+            put("at_ms", at)
+        }
+        if (db.update("blocks", values, "worker_id=? AND block=?", arrayOf(workerId, data.block)) > 0) return
+        values.put("worker_id", workerId)
+        values.put("block", data.block)
+        values.put("ord", nextBlockOrder(db, workerId))
+        db.insertWithOnConflict("blocks", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+    }
+
+    /**
+     * 插入一条"本地乐观"的 user 块 —— 发出去的话先显示，daemon 回执到达后被替换。
+     *
+     * @param workerId Worker id
+     * @param block 块 id（用发送序号命名，保证唯一）
+     * @param text 发出的文本
+     * @param at 发送时间
+     */
+    fun insertPendingUserBlock(workerId: String, block: String, text: String, at: Long) {
+        upsertBlock(workerId, BlockData(block = block, kind = "user", text = text), at)
+    }
+
+    /**
+     * 删掉内容相同的本地乐观 user 块 —— daemon 用它自己的 `u<k>` 块回执时调用，避免气泡重复。
+     *
+     * @param workerId Worker id
+     * @param text daemon 回执里的文本
+     */
+    fun deletePendingUserBlocks(workerId: String, text: String?) {
+        if (text == null) return
+        writableDatabase.delete(
+            "blocks",
+            "worker_id=? AND block LIKE 'u_pending\\_%' ESCAPE '\\' AND text=?",
+            arrayOf(workerId, text),
+        )
+    }
+
+    /**
+     * 计算下一个块顺序号。
+     *
+     * @param db 可写库
+     * @param workerId Worker id
+     * @return 该 Worker 内自增的顺序号
+     */
+    private fun nextBlockOrder(db: SQLiteDatabase, workerId: String): Long =
+        db.rawQuery("SELECT IFNULL(MAX(ord), 0) + 1 FROM blocks WHERE worker_id=?", arrayOf(workerId)).use { c ->
+            if (c.moveToFirst()) c.getLong(0) else 1L
+        }
+
+    // ------------------------------------------------------------------ 权限
+
+    /**
+     * 读出全部待拍板的权限请求。
+     *
+     * @return 按到达时间升序
+     */
+    fun permissions(): List<PendingPermission> =
+        readableDatabase.rawQuery(
+            "SELECT worker_id, request_id, title, detail, options, at_ms FROM permissions ORDER BY at_ms ASC",
+            null,
+        ).use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    add(
+                        PendingPermission(
+                            workerId = c.getString(0),
+                            requestId = c.getString(1),
+                            title = c.getString(2),
+                            detail = c.stringOrNull(3),
+                            options = decodeOptions(c.getString(4)),
+                            at = c.getLong(5),
+                        ),
+                    )
+                }
+            }
+        }
+
+    /**
+     * 写入/更新一条权限请求。
+     *
+     * @param permission 权限请求
+     */
+    fun upsertPermission(permission: PendingPermission) {
+        val values = ContentValues().apply {
+            put("worker_id", permission.workerId)
+            put("request_id", permission.requestId)
+            put("title", permission.title)
+            put("detail", permission.detail)
+            put("options", encodeOptions(permission.options))
+            put("at_ms", permission.at)
+        }
+        writableDatabase.insertWithOnConflict("permissions", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    /**
+     * 删除一条权限请求。
+     *
+     * @param workerId Worker id
+     * @param requestId 权限请求 id
+     */
+    fun deletePermission(workerId: String, requestId: String) {
+        writableDatabase.delete("permissions", "worker_id=? AND request_id=?", arrayOf(workerId, requestId))
+    }
+
+    /**
+     * 删除某个 Worker 的全部权限请求（stop 时本地先行清空）。
+     *
+     * @param workerId Worker id
+     */
+    fun deletePermissionsOfWorker(workerId: String) {
+        writableDatabase.delete("permissions", "worker_id=?", arrayOf(workerId))
+    }
+
+    // ---------------------------------------------------------------- 发件箱
+
+    /**
+     * 把一条待发消息写进发件箱。
+     *
+     * @param id 发送序号
+     * @param to 收件身份
+     * @param msgJson 业务消息 JSON
+     */
+    fun insertOutbox(id: Long, to: String, msgJson: String) {
+        val values = ContentValues().apply {
+            put("id", id)
+            put("to_id", to)
+            put("msg", msgJson)
+        }
+        writableDatabase.insertWithOnConflict("outbox", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+    }
+
+    /**
+     * 读出全部未确认的发送。
+     *
+     * @return 按 id 升序（relay 要求按 id 顺序重发）
+     */
+    fun pendingOutbox(): List<OutboxRow> =
+        readableDatabase.rawQuery("SELECT id, to_id, msg FROM outbox ORDER BY id ASC", null).use { c ->
+            buildList { while (c.moveToNext()) add(OutboxRow(c.getLong(0), c.getString(1), c.getString(2))) }
+        }
+
+    /**
+     * 删除一条已确认（accepted / rejected）的发送。
+     *
+     * @param id 发送序号
+     */
+    fun deleteOutbox(id: Long) {
+        writableDatabase.delete("outbox", "id=?", arrayOf(id.toString()))
+    }
+
+    /**
+     * relay 记着的我方最大发送 id 超过本地计数（本地库被清过）时，把未确认发送按原顺序重新编号到 lastId 之后，
+     * 并持久化新的发送计数。见协议 §3.2。
+     *
+     * @param lastId hello 里的 last_id
+     * @param allocated 本地分配过的最大发送 id
+     * @return 新的发送计数；无需重编号时返回 allocated
+     */
+    fun rebaseOutbox(lastId: Long, allocated: Long): Long {
+        if (lastId <= allocated) return allocated
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val rows = pendingOutbox()
+            db.delete("outbox", null, null)
+            rows.forEachIndexed { i, row -> insertOutbox(lastId + 1 + i, row.to, row.msg) }
+            val next = lastId + rows.size
+            writeCounter(COUNTER_SEND_ID, next)
+            db.setTransactionSuccessful()
+            return next
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    // ------------------------------------------------------------ JSON 列编解码
+
+    /**
+     * 把 DeviceInfo 编成 JSON（落 devices.info 列）。
+     *
+     * @param info 设备详情
+     * @return JSON 文本
+     */
+    private fun encodeDeviceInfo(info: DeviceInfo): String = AgentJson.stringify(
+        mapOf(
+            "arch" to info.arch,
+            "hostname" to info.hostname,
+            "daemon_version" to info.daemonVersion,
+            "home" to info.home,
+            "roots" to info.roots,
+            "tags" to info.tags,
+            "agents" to info.agents.map {
+                mapOf(
+                    "id" to it.id,
+                    "name" to it.name,
+                    "version" to it.version,
+                    "ready" to it.ready,
+                    "note" to it.note,
+                )
+            },
+        ),
+    )
+
+    /**
+     * 把 devices.info 列解析回 DeviceInfo。
+     *
+     * @param json 列内容
+     * @return 设备详情；内容损坏时返回 null
+     */
+    private fun decodeDeviceInfo(json: String): DeviceInfo? {
+        val m = runCatching { AgentJson.parse(json) }.getOrNull() as? Map<String, Any?> ?: return null
+        return DeviceInfo(
+            arch = m.str("arch") ?: "",
+            hostname = m.str("hostname") ?: "",
+            daemonVersion = m.str("daemon_version") ?: "",
+            home = m.str("home") ?: "",
+            roots = m.arr("roots").orEmpty().mapNotNull { it as? String },
+            tags = m.arr("tags").orEmpty().mapNotNull { it as? String },
+            agents = m.arr("agents").orEmpty().mapNotNull { AgentProtocol.parseAgentInfo(it) },
+        )
+    }
+
+    /**
+     * 把 plan 分条编成 JSON 数组。
+     *
+     * @param entries 分条内容
+     * @return JSON 文本；null 原样返回 null
+     */
+    private fun encodeEntries(entries: List<Pair<String, String>>?): String? {
+        if (entries == null) return null
+        return AgentJson.stringify(entries.map { mapOf("content" to it.first, "status" to it.second) })
+    }
+
+    /**
+     * 把 plan 分条的 JSON 解析回列表。
+     *
+     * @param json 列内容
+     * @return 分条内容；空/损坏时返回 null
+     */
+    private fun decodeEntries(json: String?): List<Pair<String, String>>? {
+        if (json == null) return null
+        return AgentProtocol.parsePlanEntries(runCatching { AgentJson.parse(json) }.getOrNull() as? List<Any?>)
+    }
+
+    /**
+     * 把权限选项编成 JSON 数组。
+     *
+     * @param options 选项
+     * @return JSON 文本
+     */
+    private fun encodeOptions(options: List<PermissionOption>): String = AgentJson.stringify(
+        options.map { mapOf("option_id" to it.optionId, "name" to it.name, "kind" to it.kind) },
+    )
+
+    /**
+     * 把权限选项 JSON 解析回列表。
+     *
+     * @param json 列内容
+     * @return 选项列表；损坏时为空列表
+     */
+    private fun decodeOptions(json: String): List<PermissionOption> =
+        (runCatching { AgentJson.parse(json) }.getOrNull() as? List<Any?>).orEmpty()
+            .mapNotNull { AgentProtocol.parsePermissionOption(it) }
+
+    /** 配置表里 relay 基址的 key */
+    private companion object {
+        const val DB_NAME = "nion_agent.db"
+        const val VERSION = 1
+        const val KEY_RELAY_URL = "relay_url"
+        const val KEY_OWNER_SECRET = "owner_secret"
+    }
+}
+
+/**
+ * 读游标里的可空字符串列。
+ *
+ * @param index 列下标
+ * @return 列值；SQL NULL 时返回 null
+ */
+private fun Cursor.stringOrNull(index: Int): String? = if (isNull(index)) null else getString(index)
+
+/**
+ * 读游标里的可空整型列。
+ *
+ * @param index 列下标
+ * @return 列值；SQL NULL 时返回 null
+ */
+private fun Cursor.longOrNull(index: Int): Long? = if (isNull(index)) null else getLong(index)
+
+/**
+ * 已处理的最大 seq 在 inbox_state 里的 key —— 重连后用它跳过重复投递。
+ */
+internal const val COUNTER_MAX_SEQ = "max_seq"
+
+/**
+ * 已用过的最大发送 id 在 inbox_state 里的 key —— 保证发送序号只增不减。
+ */
+internal const val COUNTER_SEND_ID = "send_id"

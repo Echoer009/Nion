@@ -110,8 +110,16 @@ val Server: ImageVector by lazy { buildLucide("Server", listOf("M4,2H20A2,2 0 0,
 val Cloud: ImageVector by lazy { buildLucide("Cloud", listOf("M17.5,19H9a7,7 0 1,1 6.71,-9h1.79a4.5,4.5 0 1,1 0,9Z")) }
 
 
-/** lucide:bot */
-val Bot: ImageVector by lazy { buildLucide("Bot", listOf("M12,8V4H8", "M6,8H18A2,2 0 0,1 20,10V18A2,2 0 0,1 18,20H6A2,2 0 0,1 4,18V10A2,2 0 0,1 6,8Z", "M2,14h2", "M20,14h2", "M15,13v2", "M9,13v2")) }
+/** lucide:square-terminal */
+val SquareTerminal: ImageVector by lazy { buildLucide("SquareTerminal", listOf("m7,11l2,-2l-2,-2", "M11,13h4", "M5,3H19A2,2 0 0,1 21,5V19A2,2 0 0,1 19,21H5A2,2 0 0,1 3,19V5A2,2 0 0,1 5,3Z")) }
+
+
+/** lucide:monitor */
+val Monitor: ImageVector by lazy { buildLucide("Monitor", listOf("M4,3H20A2,2 0 0,1 22,5V15A2,2 0 0,1 20,17H4A2,2 0 0,1 2,15V5A2,2 0 0,1 4,3Z", "M8,21h8", "M12,17v4")) }
+
+
+/** lucide:ellipsis */
+val Ellipsis: ImageVector by lazy { buildLucide("Ellipsis", listOf("M13,12A1,1 0 0,1 12,13A1,1 0 0,1 11,12A1,1 0 0,1 13,12Z", "M20,12A1,1 0 0,1 19,13A1,1 0 0,1 18,12A1,1 0 0,1 20,12Z", "M6,12A1,1 0 0,1 5,13A1,1 0 0,1 4,12A1,1 0 0,1 6,12Z")) }
 
 
 /** lucide:brain */

@@ -57,6 +57,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -114,6 +115,8 @@ import com.echonion.nion.ui.icons.LucideIcons
  * @param onCustomThemeSelect 自定义主题选中回调，用户点击自定义主题卡片时触发
  * @param onCustomThemeDelete 自定义主题删除回调，用户点击删除图标时触发
  * @param onCustomThemeRename 自定义主题重命名回调，用户编辑名称后触发
+ * @param agentEnabled 「Super Agent（实验）」开关当前状态
+ * @param onAgentEnabledChange Super Agent 开关切换回调，上层负责写 agent_enabled 设置
  * @param onOpenCompanion 打开伙伴面板回调
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -126,6 +129,8 @@ fun SettingsScreen(
     onCustomThemeSelect: (CustomThemeEntry) -> Unit,
     onCustomThemeDelete: (String) -> Unit,
     onCustomThemeRename: (String, String) -> Unit,
+    agentEnabled: Boolean,
+    onAgentEnabledChange: (Boolean) -> Unit,
     onOpenCompanion: () -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -378,7 +383,76 @@ fun SettingsScreen(
 
             DataManagementCard(context = context)
 
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // ── 实验功能区域（区域标题使用 secondary） ──
+            Text(
+                "实验功能",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.secondary,
+            )
+
+            // Super Agent：打开后底部导航出现 Agent tab
+            SuperAgentSwitchCard(
+                enabled = agentEnabled,
+                onEnabledChange = onAgentEnabledChange,
+            )
+
             Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+}
+
+/**
+ * Super Agent 开关卡片 —— 「实验功能」区域唯一一项。
+ *
+ * 打开后底部导航出现 Agent tab；关闭后 tab 隐藏、若正停在 Agent 页会被退回设置页。
+ * 文案里说明这是实验功能、需要自建中继和电脑上的 daemon，避免用户打开后不知道下一步。
+ *
+ * @param enabled 当前开关状态
+ * @param onEnabledChange 用户拨动开关时触发，上层负责持久化 agent_enabled
+ */
+@Composable
+private fun SuperAgentSwitchCard(
+    enabled: Boolean,
+    onEnabledChange: (Boolean) -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                LucideIcons.SquareTerminal,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.secondary,
+                modifier = Modifier.size(24.dp),
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "Super Agent（实验）",
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    "手机当总管：在这台手机上开电脑/服务器上的 Worker，需要自建中继和 nion-daemon",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Switch(
+                checked = enabled,
+                onCheckedChange = onEnabledChange,
+            )
         }
     }
 }

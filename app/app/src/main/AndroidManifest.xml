@@ -88,6 +88,13 @@
             android:exported="false"
             android:foregroundServiceType="specialUse" />
 
+        <!-- Super Agent 连接前台服务：有 Worker 处于 starting/running/waiting 时常驻，
+             保持与 relay 的 WebSocket，全部空闲后自行停止 -->
+        <service
+            android:name=".agent.AgentConnectionService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse" />
+
         <!-- 音乐播放前台 Service（Media3 MediaSessionService）：
              通知栏播放控制 + 后台播放，mediaPlayback 类型对应音频焦点管理 -->
         <service
