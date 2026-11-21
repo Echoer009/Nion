@@ -1,0 +1,106 @@
+/* Nion 网页公共样式：取自 App 默认主题「珊瑚」（app/.../ui/theme/Color.kt），浅色/深色跟随系统。 */
+:root {
+  --primary: #e07a4f;
+  --primary-container: #ffdbc7;
+  --on-primary-container: #8b4a25;
+  --bg: #f5f0e8;
+  --surface: #ffffff;
+  --surface-variant: #ebe3d5;
+  --on-bg: #1c1b18;
+  --muted: #49453f;
+  --outline: #cbc5bd;
+  --error: #ba1a1a;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --primary: #f0956e;
+    --primary-container: #6b3518;
+    --on-primary-container: #ffdbc7;
+    --bg: #1c1b18;
+    --surface: #2a2724;
+    --surface-variant: #36322e;
+    --on-bg: #f5f0eb;
+    --muted: #cdc5bb;
+    --outline: #4d4741;
+    --error: #ffb4ab;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+  background: var(--bg);
+  color: var(--on-bg);
+  font: 16px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+}
+.card {
+  width: 100%;
+  max-width: 560px;
+  background: var(--surface);
+  border-radius: 24px;
+  padding: 32px 28px;
+  box-shadow: 0 2px 16px rgba(0, 0, 0, 0.06);
+}
+h1 { margin: 0 0 4px; font-size: 24px; font-weight: 600; }
+h2 { margin: 24px 0 8px; font-size: 15px; font-weight: 600; color: var(--muted); }
+p { margin: 8px 0; color: var(--muted); }
+a { color: var(--primary); }
+.brand { display: flex; align-items: center; gap: 10px; margin-bottom: 20px; color: var(--primary); font-weight: 700; letter-spacing: 0.5px; }
+.brand-dot { width: 12px; height: 12px; border-radius: 50%; background: var(--primary); }
+.tabs { display: flex; gap: 8px; margin: 20px 0 12px; }
+.tab {
+  flex: 1;
+  padding: 8px 0;
+  border: 1px solid var(--outline);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+.tab[aria-selected="true"] { background: var(--primary-container); color: var(--on-primary-container); border-color: transparent; font-weight: 600; }
+.cmd {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--surface-variant);
+  border-radius: 14px;
+  padding: 12px 12px 12px 16px;
+}
+.cmd code { flex: 1; overflow-x: auto; white-space: nowrap; font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.btn {
+  display: inline-block;
+  border: 0;
+  border-radius: 999px;
+  padding: 10px 20px;
+  background: var(--primary);
+  color: #fff;
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+}
+.btn.small { padding: 6px 14px; font-size: 13px; }
+.btn.tonal { background: var(--primary-container); color: var(--on-primary-container); }
+.field {
+  width: 100%;
+  padding: 12px 16px;
+  border: 1px solid var(--outline);
+  border-radius: 14px;
+  background: transparent;
+  color: var(--on-bg);
+  font: inherit;
+}
+.field:focus { outline: 2px solid var(--primary); border-color: transparent; }
+.stack > * + * { margin-top: 12px; }
+.links { display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: 14px; }
+.hint { font-size: 13px; }
+.error { color: var(--error); }
+ol { margin: 8px 0; padding-left: 20px; color: var(--muted); }

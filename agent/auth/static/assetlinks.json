@@ -1,0 +1,24 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.echonion.nion",
+      "sha256_cert_fingerprints": [
+        "99:B7:B5:41:DC:0E:A1:80:F2:7D:52:D0:84:C9:B5:9E:74:B4:A2:03:BC:AE:42:5C:CE:4A:D2:3D:DE:B4:B3:7B",
+        "70:4E:94:1E:1C:BD:8B:08:C0:69:58:C1:14:18:E7:38:11:AE:3B:C2:C4:FE:C9:A1:B6:ED:55:71:4A:04:99:81"
+      ]
+    }
+  },
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.echonion.nion.character",
+      "sha256_cert_fingerprints": [
+        "99:B7:B5:41:DC:0E:A1:80:F2:7D:52:D0:84:C9:B5:9E:74:B4:A2:03:BC:AE:42:5C:CE:4A:D2:3D:DE:B4:B3:7B",
+        "70:4E:94:1E:1C:BD:8B:08:C0:69:58:C1:14:18:E7:38:11:AE:3B:C2:C4:FE:C9:A1:B6:ED:55:71:4A:04:99:81"
+      ]
+    }
+  }
+]

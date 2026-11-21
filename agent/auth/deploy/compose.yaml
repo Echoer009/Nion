@@ -1,0 +1,19 @@
+# nion-auth 生产 compose：加入 caddy 所在网络，不映射宿主端口。
+# 网络别名保留 music-register，Caddy 里老的 /music/reg/* 反代不用改。
+services:
+  nion-auth:
+    build: ./build
+    image: nion-auth:local
+    container_name: nion-auth
+    restart: unless-stopped
+    env_file:
+      - .env
+    networks:
+      bot:
+        aliases:
+          - music-register
+
+networks:
+  bot:
+    external: true
+    name: odysseia-guidance_bot_network

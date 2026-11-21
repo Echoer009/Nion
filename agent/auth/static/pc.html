@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nion 电脑端</title>
+<link rel="stylesheet" href="/auth/static/nion.css">
+</head>
+<body>
+<main class="card">
+  <div class="brand"><span class="brand-dot"></span>Nion</div>
+  <h1>连接你的电脑</h1>
+  <p>在电脑上装好 Nion 电脑端，用手机扫一下屏幕上的二维码，就能在手机上指挥电脑里的 omp、Claude Code、Gemini CLI 等编程 agent。</p>
+
+  <div class="tabs" role="tablist">
+    <button class="tab" role="tab" data-os="unix" aria-selected="true">macOS / Linux</button>
+    <button class="tab" role="tab" data-os="windows" aria-selected="false">Windows</button>
+  </div>
+
+  <div class="cmd">
+    <code id="cmd"></code>
+    <button class="btn small tonal" id="copy">复制</button>
+  </div>
+  <p class="hint" id="where"></p>
+
+  <h2>接下来</h2>
+  <ol>
+    <li>命令跑完会在浏览器里打开一个二维码页面（终端里也有一份）。</li>
+    <li>打开手机上的 Nion → Agent → 连接电脑 → 扫码。</li>
+    <li>电脑上装了哪些 agent，手机上会自动列出来。</li>
+  </ol>
+
+  <h2>直接下载</h2>
+  <div class="links">
+    <a href="https://github.com/Echoer009/Nion/releases">GitHub Releases</a>
+    <span class="hint">（找 nion-daemon 开头的版本；macOS 版本未签名，用上面的命令安装可以省掉手动放行）</span>
+  </div>
+</main>
+<script>
+// 两种系统的一行安装命令。
+const COMMANDS = {
+  unix: { cmd: "curl -fsSL https://echonion.org/pc/install.sh | sh", where: "在「终端」里运行。" },
+  windows: { cmd: "irm https://echonion.org/pc/install.ps1 | iex", where: "在 PowerShell 里运行（开始菜单搜索 PowerShell）。" },
+};
+
+// 切换显示某个系统的命令。
+function show(os) {
+  document.getElementById("cmd").textContent = COMMANDS[os].cmd;
+  document.getElementById("where").textContent = COMMANDS[os].where;
+  document.querySelectorAll(".tab").forEach((t) => t.setAttribute("aria-selected", String(t.dataset.os === os)));
+}
+
+document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => show(t.dataset.os)));
+document.getElementById("copy").addEventListener("click", async (e) => {
+  await navigator.clipboard.writeText(document.getElementById("cmd").textContent);
+  e.target.textContent = "已复制";
+  setTimeout(() => (e.target.textContent = "复制"), 1500);
+});
+show(/Windows/i.test(navigator.userAgent) ? "windows" : "unix");
+</script>
+</body>
+</html>

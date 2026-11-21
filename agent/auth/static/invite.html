@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>加入 Nion Team</title>
+<link rel="stylesheet" href="/auth/static/nion.css">
+</head>
+<body>
+<main class="card stack">
+  <div class="brand"><span class="brand-dot"></span>Nion</div>
+  <h1>你被邀请加入一个 Team</h1>
+  <p>在装了 Nion 的手机上打开这个链接，App 会直接接受邀请。</p>
+  <a class="btn" id="open" href="#">在 Nion 中打开</a>
+  <p class="hint">还没装 Nion？先到 <a href="https://github.com/Echoer009/Nion/releases">GitHub Releases</a> 下载安装，再回到这个页面点上面的按钮。</p>
+  <p class="hint">邀请 7 天内有效；需要先在 App 里登录（邮箱或 Discord）。</p>
+</main>
+<script>
+// 从 /t/<token> 取出邀请 token，拼成 App 深链。
+const token = decodeURIComponent(location.pathname.split("/").filter(Boolean).pop() || "");
+document.getElementById("open").href = "nion://team?token=" + encodeURIComponent(token);
+</script>
+</body>
+</html>
