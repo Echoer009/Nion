@@ -1,0 +1,694 @@
+//! Hub：把 relay 收到的业务消息分派给 Worker，并把 Worker / 设备信息写进发件箱。
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use anyhow::Result;
+use nion_agent_protocol::{now_ms, AgentInfo, EventKind, Msg, WorkerState};
+use tokio::sync::mpsc;
+
+use crate::agents::{builtin_specs, probe_all, AgentProbe, AgentSpec};
+use crate::config::{home_dir, host_name, os_name, Config};
+use crate::process;
+use crate::store::{Store, WorkerRow};
+use crate::worker::{Worker, WorkerCmd};
+
+/// 共享上下文：配置、持久化、外发唤醒。
+pub struct Ctx {
+    pub cfg: Config,
+    pub store: Arc<Store>,
+    /// 只是“有新消息待发”的唤醒信号；真正的内容在 SQLite 发件箱里。
+    wake: mpsc::UnboundedSender<()>,
+}
+
+impl Ctx {
+    /// 新建上下文。
+    pub fn new(cfg: Config, store: Arc<Store>, wake: mpsc::UnboundedSender<()>) -> Self {
+        Self { cfg, store, wake }
+    }
+
+    /// 把一个业务消息落进发件箱，并叫醒 relay 任务。
+    pub fn emit(&self, msg: &Msg) {
+        let value = serde_json::to_value(msg).expect("业务消息必须可序列化");
+        if let Err(e) = self.store.enqueue_out(&value) {
+            eprintln!("[daemon] 写发件箱失败：{e:#}");
+            return;
+        }
+        let _ = self.wake.send(());
+    }
+}
+
+/// daemon 的运行时中枢。
+pub struct Hub {
+    pub ctx: Arc<Ctx>,
+    /// 活着的 Worker：id → 指令通道。
+    workers: Mutex<HashMap<String, mpsc::UnboundedSender<WorkerCmd>>>,
+    /// 内置 agent 表（含配置覆盖）。
+    specs: Vec<AgentSpec>,
+    /// 最近一次探测结果。
+    probes: Mutex<HashMap<String, AgentProbe>>,
+    /// 串行化探测，避免 hello 与 device.refresh 同时起一堆进程。
+    probe_gate: tokio::sync::Mutex<()>,
+}
+
+impl Hub {
+    /// 建 Hub（不探测，探测在 `restore` / `report_device` 里做）。
+    pub fn new(ctx: Arc<Ctx>) -> Self {
+        let specs = builtin_specs(&ctx.cfg);
+        Self {
+            ctx,
+            workers: Mutex::new(HashMap::new()),
+            specs,
+            probes: Mutex::new(HashMap::new()),
+            probe_gate: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// daemon 启动时整理上次留下的 Worker：能恢复的变 idle（下次发言时 loadSession），
+    /// 不能恢复的标 failed。
+    pub async fn restore(&self) -> Result<()> {
+        let rows = self.ctx.store.load_workers()?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.probe_all_agents().await;
+        for mut row in rows {
+            let interrupted = matches!(
+                row.state,
+                WorkerState::Starting | WorkerState::Running | WorkerState::Waiting
+            );
+            if interrupted {
+                if self.load_session(&row.agent) {
+                    row.state = WorkerState::Idle;
+                    row.needs_reload = true;
+                    row.detail = None;
+                    self.ctx.store.save_worker(&row)?;
+                    self.system_event(&row.id, "daemon 重启，下次发言时恢复上次的会话");
+                } else {
+                    row.state = WorkerState::Failed;
+                    row.needs_reload = false;
+                    row.detail = Some("daemon 重启，agent 不支持恢复会话".to_string());
+                    self.ctx.store.save_worker(&row)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 上报 `device.info`，并给每个已知 Worker 补一条 `worker.state`。
+    pub async fn report_device(self: &Arc<Self>) {
+        let agents = self.probe_all_agents().await;
+        let info = self.device_info(agents);
+        self.ctx.emit(&info);
+        self.emit_worker_states();
+    }
+
+    /// 组装 `device.info` 的内容（本机信息全部来自配置与运行时）。
+    fn device_info(&self, agents: Vec<AgentInfo>) -> Msg {
+        let cfg = &self.ctx.cfg;
+        Msg::DeviceInfo {
+            name: cfg.name.clone(),
+            os: os_name().to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            hostname: host_name(),
+            daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+            home: home_dir().to_string_lossy().into_owned(),
+            roots: cfg.roots.clone(),
+            tags: cfg.tags.clone(),
+            agents,
+        }
+    }
+
+    /// 处理一条 owner 发来的业务消息。
+    pub async fn handle(self: &Arc<Self>, msg: Msg) {
+        match msg {
+            Msg::DeviceRefresh => {
+                let hub = self.clone();
+                tokio::spawn(async move { hub.report_device().await });
+            }
+            Msg::WorkerSpawn { worker, agent, cwd, title, prompt } => {
+                self.spawn(worker, agent, cwd, title, prompt).await;
+            }
+            Msg::WorkerSend { worker, text } => {
+                self.dispatch(&worker, WorkerCmd::Send(text));
+            }
+            Msg::WorkerDecide { worker, request_id, option_id } => {
+                self.dispatch(&worker, WorkerCmd::Decide { request_id, option_id });
+            }
+            Msg::WorkerCancel { worker } => {
+                self.dispatch(&worker, WorkerCmd::Cancel);
+            }
+            Msg::WorkerStop { worker } => {
+                self.dispatch(&worker, WorkerCmd::Stop);
+            }
+            // device → owner 的类型不该从 owner 来；未知类型前面已经被忽略。
+            _ => {}
+        }
+    }
+
+    /// 启动一个 Worker：先做不依赖探测的校验（agent 在不在表里、cwd 边界）并落盘，
+    /// 再交给后台任务等探测结果、拉起进程。这样 relay 读取任务不会被 30 秒探测卡住。
+    async fn spawn(self: &Arc<Self>, worker: String, agent: String, cwd: String, title: String, prompt: String) {
+        // 幂等：relay 可能重投同一帧。
+        let known = self.workers.lock().unwrap().contains_key(&worker)
+            || self.ctx.store.load_worker(&worker).ok().flatten().is_some();
+        if known {
+            return;
+        }
+        let Some(spec) = self.specs.iter().find(|s| s.id == agent).cloned() else {
+            self.failed_row(worker, agent.clone(), cwd, title, format!("未知 agent：{agent}"));
+            return;
+        };
+        let cwd_path = match process::validate_cwd(&cwd, &self.ctx.cfg.roots) {
+            Ok(path) => path,
+            Err(e) => {
+                self.failed_row(worker, agent, cwd, title, format!("{e:#}"));
+                return;
+            }
+        };
+
+        let row = WorkerRow {
+            id: worker,
+            agent,
+            cwd: cwd_path.to_string_lossy().into_owned(),
+            title,
+            state: WorkerState::Starting,
+            session_id: None,
+            queue: Vec::new(),
+            needs_reload: false,
+            detail: None,
+        };
+        if let Err(e) = self.ctx.store.save_worker(&row) {
+            eprintln!("[daemon] 保存 Worker 失败：{e:#}");
+            return;
+        }
+        let hub = self.clone();
+        tokio::spawn(async move { hub.start_worker(row, spec, prompt).await });
+    }
+
+    /// 探测完 agent、确认可用后真正拉起 Worker，并把首条 prompt 交给它。
+    async fn start_worker(self: Arc<Self>, mut row: WorkerRow, spec: AgentSpec, prompt: String) {
+        if self.probes.lock().unwrap().is_empty() {
+            self.probe_all_agents().await;
+        }
+        let probe = self.probes.lock().unwrap().get(&row.agent).cloned();
+        let not_ready = match probe {
+            Some(p) if p.info.ready => None,
+            Some(p) => Some(p.info.note.unwrap_or_else(|| "不可用".to_string())),
+            None => Some("不可用".to_string()),
+        };
+        if let Some(note) = not_ready {
+            self.fail_row(&mut row, format!("agent 不可用：{note}"));
+            return;
+        }
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.workers.lock().unwrap().insert(row.id.clone(), tx.clone());
+        let cap = self.load_session(&row.agent);
+        tokio::spawn(Worker::new(self.ctx.clone(), row, spec, cap).run(rx));
+        // 首条 prompt 走和 worker.send 一样的路径：本轮结束后若还有排队则继续。
+        let _ = tx.send(WorkerCmd::Send(prompt));
+    }
+
+    /// 把指令交给对应 Worker；没有活着的运行时（daemon 重启过）就按磁盘状态重建。
+    fn dispatch(self: &Arc<Self>, worker: &str, cmd: WorkerCmd) {
+        if let Some(tx) = self.workers.lock().unwrap().get(worker).cloned() {
+            if tx.send(cmd.clone()).is_ok() {
+                return;
+            }
+        }
+        if matches!(cmd, WorkerCmd::Stop) {
+            self.stop_row(worker);
+            return;
+        }
+        if self.revive(worker, &cmd) {
+            return;
+        }
+        self.failed_unknown(worker);
+    }
+
+    /// 按磁盘上的 Worker 行重建运行时（daemon 重启后第一次收到消息时）。
+    fn revive(self: &Arc<Self>, worker: &str, cmd: &WorkerCmd) -> bool {
+        let Ok(Some(row)) = self.ctx.store.load_worker(worker) else { return false };
+        if !matches!(
+            row.state,
+            WorkerState::Idle | WorkerState::Starting | WorkerState::Running | WorkerState::Waiting
+        ) {
+            return false;
+        }
+        let Some(spec) = self.specs.iter().find(|s| s.id == row.agent).cloned() else {
+            return false;
+        };
+        if row.session_id.is_some() && !self.load_session(&row.agent) {
+            let mut row = row;
+            self.fail_row(&mut row, "daemon 重启，agent 不支持恢复会话".to_string());
+            return true;
+        }
+        let cap = self.load_session(&row.agent);
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.workers.lock().unwrap().insert(worker.to_string(), tx.clone());
+        tokio::spawn(Worker::new(self.ctx.clone(), row, spec, cap).run(rx));
+        let _ = tx.send(cmd.clone());
+        true
+    }
+
+    /// 没有运行时也要能响应 `worker.stop`：直接把状态落成 stopped。
+    fn stop_row(&self, worker: &str) {
+        let Ok(Some(mut row)) = self.ctx.store.load_worker(worker) else {
+            self.failed_unknown(worker);
+            return;
+        };
+        row.state = WorkerState::Stopped;
+        row.queue.clear();
+        row.detail = None;
+        if let Err(e) = self.ctx.store.save_worker(&row) {
+            eprintln!("[daemon] 保存 Worker 失败：{e:#}");
+        }
+        self.ctx.emit(&Msg::WorkerStateMsg {
+            worker: row.id,
+            state: WorkerState::Stopped,
+            agent: row.agent,
+            cwd: row.cwd,
+            title: row.title,
+            session_id: row.session_id,
+            detail: None,
+            summary: None,
+            at: now_ms(),
+        });
+    }
+
+    /// 给一个不存在的 / 已结束的 Worker 回 failed。
+    fn failed_unknown(&self, worker: &str) {
+        let row = self.ctx.store.load_worker(worker).ok().flatten();
+        let (detail, agent, cwd, title) = match row {
+            Some(r) => {
+                let detail = match r.state {
+                    WorkerState::Stopped => "Worker 已停止".to_string(),
+                    WorkerState::Failed => r
+                        .detail
+                        .clone()
+                        .unwrap_or_else(|| "Worker 已失败，请重新 spawn".to_string()),
+                    _ => "未知 worker".to_string(),
+                };
+                (detail, r.agent, r.cwd, r.title)
+            }
+            None => (
+                "未知 worker".to_string(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ),
+        };
+        self.ctx.emit(&Msg::WorkerStateMsg {
+            worker: worker.to_string(),
+            state: WorkerState::Failed,
+            agent,
+            cwd,
+            title,
+            session_id: None,
+            detail: Some(detail),
+            summary: None,
+            at: now_ms(),
+        });
+    }
+
+    /// 把一个已有 Worker 行标成 failed 并通知手机。
+    fn fail_row(&self, row: &mut WorkerRow, detail: String) {
+        row.state = WorkerState::Failed;
+        row.queue.clear();
+        row.detail = Some(detail.clone());
+        if let Err(e) = self.ctx.store.save_worker(row) {
+            eprintln!("[daemon] 保存 Worker 失败：{e:#}");
+        }
+        self.ctx.emit(&Msg::WorkerStateMsg {
+            worker: row.id.clone(),
+            state: WorkerState::Failed,
+            agent: row.agent.clone(),
+            cwd: row.cwd.clone(),
+            title: row.title.clone(),
+            session_id: row.session_id.clone(),
+            detail: Some(detail),
+            summary: None,
+            at: now_ms(),
+        });
+    }
+
+    /// 为每个已知 Worker 发一次 `worker.state`（连上 relay / device.refresh 时）。
+    fn emit_worker_states(&self) {
+        let Ok(rows) = self.ctx.store.load_workers() else { return };
+        for row in rows {
+            self.ctx.emit(&Msg::WorkerStateMsg {
+                worker: row.id,
+                state: row.state,
+                agent: row.agent,
+                cwd: row.cwd,
+                title: row.title,
+                session_id: row.session_id,
+                detail: row.detail,
+                summary: None,
+                at: now_ms(),
+            });
+        }
+    }
+
+    /// 记一条 system 事件（daemon 自己的提示）。
+    fn system_event(&self, worker: &str, text: &str) {
+        let Ok(n) = self.ctx.store.next_event_n(worker) else { return };
+        let Ok(k) = self.ctx.store.next_block_k(worker) else { return };
+        self.ctx.emit(&Msg::WorkerEvent {
+            worker: worker.to_string(),
+            n,
+            block: format!("s{k}"),
+            kind: EventKind::System,
+            op: nion_agent_protocol::BlockOp::Set,
+            text: Some(text.to_string()),
+            title: None,
+            status: None,
+            entries: None,
+            at: now_ms(),
+        });
+    }
+
+    /// 建一条 failed 状态的 Worker 记录并通知手机（启动前的校验失败都走这里）。
+    fn failed_row(&self, worker: String, agent: String, cwd: String, title: String, detail: String) {
+        let mut row = WorkerRow {
+            id: worker,
+            agent,
+            cwd,
+            title,
+            state: WorkerState::Failed,
+            session_id: None,
+            queue: Vec::new(),
+            needs_reload: false,
+            detail: None,
+        };
+        self.fail_row(&mut row, detail);
+    }
+
+    /// 探测全部 agent 并刷新缓存，返回给手机看的顺序化列表。
+    async fn probe_all_agents(&self) -> Vec<AgentInfo> {
+        let _gate = self.probe_gate.lock().await;
+        let probes = probe_all(&self.specs).await;
+        let mut cache = self.probes.lock().unwrap();
+        cache.clear();
+        for probe in probes {
+            cache.insert(probe.info.id.clone(), probe);
+        }
+        self.specs.iter().filter_map(|s| cache.get(&s.id).map(|p| p.info.clone())).collect()
+    }
+
+    #[cfg(test)]
+    /// 测试用：直接塞一条探测结果，避免真的拉起本机 agent。
+    fn set_probe_for_test(&self, probe: AgentProbe) {
+        self.probes.lock().unwrap().insert(probe.info.id.clone(), probe);
+    }
+
+    /// 某 agent 是否支持 `session/load`（未探测到就算不支持）。
+    fn load_session(&self, agent: &str) -> bool {
+        self.probes.lock().unwrap().get(agent).map(|p| p.load_session).unwrap_or(false)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use crate::config::{os_name, AgentOverride};
+
+    /// 假 agent 脚本的绝对路径。
+    fn fake_script() -> String {
+        format!("{}/tests/fake_agent.py", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    /// 建一个 Hub，`fake` agent 用假脚本实现（探测结果由测试直接塞进去）。
+    fn hub_with_fake(dir: &std::path::Path, root: &std::path::Path) -> Arc<Hub> {
+        hub_with_fake_mode(dir, root, "ok")
+    }
+
+    /// 同上，指定假 agent 的模式（`ok` / `load` …）。
+    fn hub_with_fake_mode(dir: &std::path::Path, root: &std::path::Path, mode: &str) -> Arc<Hub> {
+        let cfg = Config {
+            relay: "http://127.0.0.1:9".into(),
+            device_id: "dev_test".into(),
+            device_token: "devtok_test".into(),
+            name: "测试".into(),
+            roots: vec![root.to_string_lossy().into_owned()],
+            tags: Vec::new(),
+            agents: vec![AgentOverride {
+                id: "fake".into(),
+                name: Some("fake".into()),
+                command: vec!["python3".into(), fake_script(), mode.into()],
+                env: Default::default(),
+            }],
+        };
+        let store = Arc::new(Store::open(&dir.join("daemon.db")).unwrap());
+        let (wake, _rx) = mpsc::unbounded_channel();
+        let hub = Arc::new(Hub::new(Arc::new(Ctx::new(cfg, store, wake))));
+        hub.set_probe_for_test(AgentProbe {
+            info: AgentInfo {
+                id: "fake".into(),
+                name: "fake".into(),
+                version: Some("0.0.1".into()),
+                ready: true,
+                note: None,
+            },
+            load_session: false,
+        });
+        hub
+    }
+
+    /// 发件箱里的业务消息。
+    fn messages(hub: &Hub) -> Vec<serde_json::Value> {
+        hub.ctx
+            .store
+            .pending_out(0, 10_000)
+            .unwrap()
+            .into_iter()
+            .map(|(_, payload)| serde_json::from_str(&payload).unwrap())
+            .collect()
+    }
+
+    /// cwd 越界 → 状态 failed，detail 说明不在 roots 之下，且不会起进程。
+    #[tokio::test]
+    async fn spawn_outside_roots_fails_before_starting_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let hub = hub_with_fake(dir.path(), &root);
+
+        hub.handle(Msg::WorkerSpawn {
+            worker: "w_bad".into(),
+            agent: "fake".into(),
+            cwd: outside.to_string_lossy().into_owned(),
+            title: "越界".into(),
+            prompt: "hi".into(),
+        })
+        .await;
+
+        let msgs = messages(&hub);
+        let failed = msgs
+            .iter()
+            .find(|m| m["type"] == "worker.state" && m["state"] == "failed")
+            .expect("cwd 越界必须回 failed");
+        assert!(failed["detail"].as_str().unwrap().contains("roots"), "{failed}");
+        // 没有起进程：不该有任何 starting / running。
+        assert!(!msgs.iter().any(|m| m["state"] == "starting"));
+        assert!(hub.ctx.store.load_worker("w_bad").unwrap().is_some());
+    }
+
+    /// 未知 agent → failed，并写清原因。
+    #[tokio::test]
+    async fn spawn_unknown_agent_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let hub = hub_with_fake(dir.path(), &root);
+
+        hub.handle(Msg::WorkerSpawn {
+            worker: "w_x".into(),
+            agent: "nope".into(),
+            cwd: root.to_string_lossy().into_owned(),
+            title: "未知".into(),
+            prompt: "hi".into(),
+        })
+        .await;
+
+        let msgs = messages(&hub);
+        let failed = msgs
+            .iter()
+            .find(|m| m["type"] == "worker.state" && m["state"] == "failed")
+            .expect("未知 agent 必须回 failed");
+        assert!(failed["detail"].as_str().unwrap().contains("未知 agent"), "{failed}");
+    }
+
+    /// 给已停止的 Worker 发消息 → failed；`device.info` 的字段齐全。
+    #[tokio::test]
+    async fn messages_to_stopped_worker_report_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let hub = hub_with_fake(dir.path(), &root);
+        hub.ctx
+            .store
+            .save_worker(&WorkerRow {
+                id: "w_old".into(),
+                agent: "fake".into(),
+                cwd: root.to_string_lossy().into_owned(),
+                title: "旧的".into(),
+                state: WorkerState::Stopped,
+                session_id: None,
+                queue: Vec::new(),
+                needs_reload: false,
+                detail: None,
+            })
+            .unwrap();
+
+        hub.handle(Msg::WorkerSend { worker: "w_old".into(), text: "还在吗".into() }).await;
+        let msgs = messages(&hub);
+        let failed = msgs
+            .iter()
+            .find(|m| m["type"] == "worker.state" && m["state"] == "failed")
+            .expect("停止的 Worker 必须回 failed");
+        assert_eq!(failed["detail"], "Worker 已停止");
+    }
+
+    /// 轮询到条件成立（最多 10 秒）。
+    async fn wait_until(hub: &Hub, what: &str, pred: impl Fn(&[serde_json::Value]) -> bool) -> Vec<serde_json::Value> {
+        for _ in 0..500 {
+            let msgs = messages(hub);
+            if pred(&msgs) {
+                return msgs;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("等待「{what}」超时，已收到：{:#?}", messages(hub));
+    }
+
+    /// 塞一条 ready 的探测结果（`load` 模式决定 loadSession 能力）。
+    fn stub_probe(hub: &Hub, load_session: bool) {
+        hub.set_probe_for_test(AgentProbe {
+            info: AgentInfo {
+                id: "fake".into(),
+                name: "fake".into(),
+                version: Some("0.0.1".into()),
+                ready: true,
+                note: None,
+            },
+            load_session,
+        });
+    }
+
+    /// 模拟 daemon 重启后留下的 Worker 行。
+    fn save_old_worker(hub: &Hub, root: &std::path::Path) {
+        hub.ctx
+            .store
+            .save_worker(&WorkerRow {
+                id: "w_old".into(),
+                agent: "fake".into(),
+                cwd: root.to_string_lossy().into_owned(),
+                title: "旧的".into(),
+                state: WorkerState::Idle,
+                session_id: Some("s1".into()),
+                queue: Vec::new(),
+                needs_reload: true,
+                detail: None,
+            })
+            .unwrap();
+    }
+
+    /// daemon 重启后 `worker.send` 会重新拉起进程并 `session/load`，这一轮照常跑完。
+    #[tokio::test]
+    async fn restart_resumes_session_when_agent_supports_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let hub = hub_with_fake_mode(dir.path(), &root, "load");
+        stub_probe(&hub, true);
+        save_old_worker(&hub, &root);
+
+        hub.handle(Msg::WorkerSend { worker: "w_old".into(), text: "继续".into() }).await;
+        let msgs = wait_until(&hub, "idle", |m| {
+            m.iter().any(|x| x["type"] == "worker.state" && x["state"] == "idle")
+        })
+        .await;
+
+        // 恢复会话前先有一条 system 事件，然后是 user 块和 agent 文本。
+        assert!(msgs.iter().any(|m| m["kind"] == "system" && m["text"] == "已恢复上次的会话"));
+        assert!(msgs
+            .iter()
+            .any(|m| m["kind"] == "agent" && m["text"] == "你好，我是假 agent"));
+    }
+
+    /// agent 不支持 `session/load` 时，重启后的 Worker 直接 failed。
+    #[tokio::test]
+    async fn restart_fails_when_agent_cannot_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let hub = hub_with_fake_mode(dir.path(), &root, "ok");
+        stub_probe(&hub, false);
+        save_old_worker(&hub, &root);
+
+        hub.handle(Msg::WorkerSend { worker: "w_old".into(), text: "继续".into() }).await;
+        let msgs = messages(&hub);
+        let failed = msgs
+            .iter()
+            .find(|m| m["type"] == "worker.state" && m["state"] == "failed")
+            .expect("不支持恢复会话必须 failed");
+        assert_eq!(failed["detail"], "daemon 重启，agent 不支持恢复会话");
+        assert_eq!(
+            hub.ctx.store.load_worker("w_old").unwrap().unwrap().state,
+            WorkerState::Failed
+        );
+    }
+
+    /// 对没有活着的运行时的 Worker 发 `worker.stop`：直接落成 stopped。
+    #[tokio::test]
+    async fn stop_without_runtime_marks_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let hub = hub_with_fake(dir.path(), &root);
+        save_old_worker(&hub, &root);
+
+        hub.handle(Msg::WorkerStop { worker: "w_old".into() }).await;
+        let msgs = messages(&hub);
+        assert!(msgs
+            .iter()
+            .any(|m| m["type"] == "worker.state" && m["state"] == "stopped"));
+        assert_eq!(
+            hub.ctx.store.load_worker("w_old").unwrap().unwrap().state,
+            WorkerState::Stopped
+        );
+    }
+
+    /// `device.info` 的设备字段来自配置，agent 列表原样带上探测结果。
+    #[tokio::test]
+    async fn device_info_reports_config_and_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let hub = hub_with_fake(dir.path(), &root);
+        let info = hub.device_info(vec![AgentInfo {
+            id: "fake".into(),
+            name: "fake".into(),
+            version: Some("0.0.1".into()),
+            ready: true,
+            note: None,
+        }]);
+        hub.ctx.emit(&info);
+
+        let msgs = messages(&hub);
+        let info = msgs
+            .iter()
+            .find(|m| m["type"] == "device.info")
+            .expect("应发 device.info");
+        assert_eq!(info["os"], os_name());
+        assert_eq!(info["roots"][0], root.to_string_lossy().as_ref());
+        assert_eq!(info["tags"].as_array().unwrap().len(), 0);
+        assert_eq!(info["name"], "测试");
+        assert!(info["home"].as_str().unwrap().len() > 0);
+        assert!(info["daemon_version"].as_str().unwrap().len() > 0);
+        let fake = &info["agents"][0];
+        assert_eq!(fake["id"], "fake");
+        assert_eq!(fake["ready"], true);
+        assert_eq!(fake["version"], "0.0.1");
+    }
+}

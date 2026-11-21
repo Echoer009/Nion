@@ -1,0 +1,23 @@
+# 生产 compose：容器加入 caddy 所在的 odysseia-guidance_bot_network，
+# 不映射宿主端口，只由 Caddy 通过 /agent/* 反代访问。
+services:
+  nion-relay:
+    build: ./build
+    image: nion-relay:local
+    container_name: nion-relay
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      NION_RELAY_BIND: 0.0.0.0:8790
+      NION_RELAY_DB: /data/nion-relay.db
+    volumes:
+      # sqlite 持久化：重建容器不丢设备与队列。
+      - ./data:/data
+    networks:
+      - bot
+
+networks:
+  bot:
+    external: true
+    name: odysseia-guidance_bot_network

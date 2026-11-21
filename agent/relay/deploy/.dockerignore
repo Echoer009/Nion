@@ -1,0 +1,3 @@
+# 构建上下文里不需要部署脚本本身和任何 target 目录。
+relay/deploy
+**/target

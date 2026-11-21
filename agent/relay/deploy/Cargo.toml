@@ -1,0 +1,5 @@
+# VPS 上临时 workspace 的清单：只包含 relay 用到的两个 crate。
+# relay/Cargo.toml 里的 `path = "../protocol"` 在 build/ 目录下正好指向 build/protocol。
+[workspace]
+members = ["protocol", "relay"]
+resolver = "2"

@@ -1,0 +1,201 @@
+//! 配置：`~/.nion-daemon/config.toml` 的读写与平台相关的路径 / 名称。
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// 默认 relay 地址（用户 VPS 上的部署）。
+pub const DEFAULT_RELAY: &str = "https://echonion.org/agent";
+
+/// `config.toml` 里的 `[[agents]]`：追加或覆盖内置 agent 表。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentOverride {
+    /// agent 标识，与内置表同 id 即覆盖，否则追加。
+    pub id: String,
+    /// 显示名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// 启动命令（第一个元素是可执行文件）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    /// 追加的环境变量。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+/// daemon 的全部本地配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    /// relay 基址，例如 `https://echonion.org/agent`。
+    pub relay: String,
+    /// 配对得到的设备 id（`dev_…`）。
+    #[serde(default)]
+    pub device_id: String,
+    /// 配对得到的设备凭据（`devtok_…`）。
+    #[serde(default)]
+    pub device_token: String,
+    /// 设备显示名，手机会显示它。
+    #[serde(default)]
+    pub name: String,
+    /// Worker 的 cwd 必须落在这些根目录之下。
+    #[serde(default)]
+    pub roots: Vec<String>,
+    /// 用户自填的标签，例如 `["NDK", "签名 key"]`。
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// 追加或覆盖内置 agent 表。
+    #[serde(default)]
+    pub agents: Vec<AgentOverride>,
+}
+
+/// 当前平台的协议名（`macos` / `windows` / `linux`）。
+pub fn os_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+/// 用户主目录；拿不到就退化成当前目录，避免整台机器不可用。
+pub fn home_dir() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// 本机主机名。
+pub fn host_name() -> String {
+    hostname::get()
+        .ok()
+        .and_then(|h| h.into_string().ok())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+impl Config {
+    /// 配置目录 `~/.nion-daemon`。
+    pub fn dir() -> PathBuf {
+        home_dir().join(".nion-daemon")
+    }
+
+    /// 配置文件路径。
+    pub fn path() -> PathBuf {
+        Self::dir().join("config.toml")
+    }
+
+    /// SQLite 路径（发件箱、已处理 seq、Worker 状态）。
+    pub fn db_path() -> PathBuf {
+        Self::dir().join("daemon.db")
+    }
+
+    /// 还没有配对过时的默认配置。
+    pub fn defaulted() -> Self {
+        Self {
+            relay: DEFAULT_RELAY.to_string(),
+            device_id: String::new(),
+            device_token: String::new(),
+            name: host_name(),
+            roots: vec![home_dir().to_string_lossy().into_owned()],
+            tags: Vec::new(),
+            agents: Vec::new(),
+        }
+    }
+
+    /// 从磁盘读配置；文件不存在返回默认配置，并把默认值补齐（roots / name）。
+    pub fn load() -> Result<Self> {
+        let path = Self::path();
+        let mut cfg = if path.exists() {
+            let text = std::fs::read_to_string(&path)
+                .with_context(|| format!("读取配置失败：{}", path.display()))?;
+            toml::from_str::<Config>(&text)
+                .with_context(|| format!("解析配置失败：{}", path.display()))?
+        } else {
+            Self::defaulted()
+        };
+        if cfg.relay.trim().is_empty() {
+            cfg.relay = DEFAULT_RELAY.to_string();
+        }
+        if cfg.name.trim().is_empty() {
+            cfg.name = host_name();
+        }
+        if cfg.roots.is_empty() {
+            cfg.roots = vec![home_dir().to_string_lossy().into_owned()];
+        }
+        Ok(cfg)
+    }
+
+    /// 写回磁盘（目录不存在则创建）。
+    pub fn save(&self) -> Result<()> {
+        let dir = Self::dir();
+        std::fs::create_dir_all(&dir).with_context(|| format!("创建目录失败：{}", dir.display()))?;
+        let text = toml::to_string_pretty(self).context("序列化配置失败")?;
+        let path = Self::path();
+        std::fs::write(&path, text).with_context(|| format!("写配置失败：{}", path.display()))?;
+        Ok(())
+    }
+
+    /// 记录配对结果。
+    pub fn set_pairing(&mut self, relay: &str, device_id: &str, device_token: &str) {
+        self.relay = relay.trim_end_matches('/').to_string();
+        self.device_id = device_id.to_string();
+        self.device_token = device_token.to_string();
+    }
+
+    /// HTTP 基址（去掉结尾斜杠）。
+    pub fn base_url(&self) -> String {
+        self.relay.trim_end_matches('/').to_string()
+    }
+
+    /// WebSocket 地址：`https://host/agent` → `wss://host/agent/v1/ws`。
+    pub fn ws_url(&self) -> String {
+        let base = self.base_url();
+        let ws = if let Some(rest) = base.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = base.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            base
+        };
+        format!("{ws}/v1/ws")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `[[agents]]` 的 TOML 形状必须能被读回（手写配置文件依赖它）。
+    #[test]
+    fn config_roundtrip_keeps_agent_overrides() {
+        let text = r#"
+relay = "https://echonion.org/agent"
+device_id = "dev_abc"
+device_token = "devtok_x"
+name = "MacBook"
+roots = ["/Users/me"]
+tags = ["NDK"]
+
+[[agents]]
+id = "claude"
+name = "Claude Code"
+command = ["npx", "-y", "@agentclientprotocol/claude-agent-acp"]
+
+[agents.env]
+CLAUDE_CODE_EXECUTABLE = "/usr/local/bin/claude"
+"#;
+        let cfg: Config = toml::from_str(text).unwrap();
+        assert_eq!(cfg.tags, vec!["NDK".to_string()]);
+        assert_eq!(cfg.agents.len(), 1);
+        assert_eq!(cfg.agents[0].command[0], "npx");
+        assert_eq!(
+            cfg.agents[0].env.get("CLAUDE_CODE_EXECUTABLE").unwrap(),
+            "/usr/local/bin/claude"
+        );
+
+        let again: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(again.agents[0].env, cfg.agents[0].env);
+        assert_eq!(again.relay, cfg.relay);
+    }
+}
