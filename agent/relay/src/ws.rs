@@ -55,7 +55,7 @@ pub async fn run(socket: WebSocket, state: Arc<AppState>, principal: Principal) 
         Ok(value) => value,
         Err(e) => {
             tracing::error!(you = %id, error = %e, "读取已接受的最大 id 失败");
-            disconnect(&state, &id, generation, owner.as_deref());
+            disconnect(&state, &id, generation);
             return;
         }
     };
@@ -63,7 +63,7 @@ pub async fn run(socket: WebSocket, state: Arc<AppState>, principal: Principal) 
     let devices = (principal.role == Role::User).then(|| device_summaries(&state, &id));
     let hello = ServerFrame::Hello { you: id.clone(), last_id, devices };
     if !write_frame(&mut sink, &hello).await {
-        disconnect(&state, &id, generation, owner.as_deref());
+        disconnect(&state, &id, generation);
         return;
     }
 
@@ -82,7 +82,7 @@ pub async fn run(socket: WebSocket, state: Arc<AppState>, principal: Principal) 
     // 连上先按 seq 补发所有未确认的消息。
     let mut sent_up_to = 0u64;
     if !flush(&mut sink, &state, &id, &mut sent_up_to).await {
-        disconnect(&state, &id, generation, owner.as_deref());
+        disconnect(&state, &id, generation);
         return;
     }
 
@@ -151,13 +151,22 @@ pub async fn run(socket: WebSocket, state: Arc<AppState>, principal: Principal) 
         }
     }
 
-    disconnect(&state, &id, generation, owner.as_deref());
+    disconnect(&state, &id, generation);
 }
 
 /// 连接收尾：注销连接表；设备下线时通知它的 user 并记录 last_seen。
-fn disconnect(state: &AppState, id: &str, generation: u64, owner: Option<&str>) {
+///
+/// owner 从库里现查：设备可能在这条连接存活期间才被认领（或被解绑）。
+fn disconnect(state: &AppState, id: &str, generation: u64) {
     let removed = state.hub.unregister(id, generation);
-    let Some(owner) = owner else { return };
+    let owner = match state.db.principal_by_id(id) {
+        Ok(found) => found.and_then(|p| p.owner_id),
+        Err(e) => {
+            tracing::error!(you = %id, error = %e, "读取 owner 失败");
+            return;
+        }
+    };
+    let Some(owner) = owner.as_deref() else { return };
     let at = now_ms();
     if let Err(e) = state.db.touch_last_seen(id, at) {
         tracing::error!(device = %id, error = %e, "写入 last_seen 失败");
@@ -229,7 +238,11 @@ fn can_send(state: &AppState, principal: &Principal, to: &str) -> rusqlite::Resu
             .db
             .principal_by_id(to)?
             .is_some_and(|peer| peer.role == Role::Device && peer.owner_id.as_deref() == Some(principal.id.as_str()))),
-        Role::Device => Ok(principal.owner_id.as_deref() == Some(to)),
+        // 设备常常先连上再被认领：owner 以库里的为准，不用握手时缓存的那份。
+        Role::Device => Ok(state
+            .db
+            .principal_by_id(&principal.id)?
+            .is_some_and(|me| me.owner_id.as_deref() == Some(to))),
     }
 }
 

@@ -538,6 +538,33 @@ async fn ws_send_to_unbound_recipient_is_rejected() {
     assert_eq!(rejected["error"].as_str(), Some("unknown_recipient"));
 }
 
+/// 设备先连上 WS 再被认领（daemon 的常态）：同一条连接上就能发给新 user，断开时 user 收到离线。
+#[tokio::test]
+async fn device_connected_before_claim_can_send_to_new_owner() {
+    let relay = TestRelay::start(None, 20_000).await;
+    let user = relay.peer(Identity::generate(Role::User));
+    let device = relay.peer(Identity::generate(Role::Device));
+    let pair_id = offer_from(&device).await;
+
+    let mut device_ws = device.ws().await;
+    assert_eq!(read_json(&mut device_ws).await["t"], "hello");
+    let (status, body) = user.call("POST", "/v2/pair/claim", Some(&json!({"pair_id": pair_id}))).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "claim 应成功：{body}");
+    let mut user_ws = user.ws().await;
+    assert_eq!(read_json(&mut user_ws).await["t"], "hello");
+
+    send(&mut device_ws, json!({"t":"send","id":1,"to":user.id(),"ciphertext":"AAAA"})).await;
+    let accepted = read_json(&mut device_ws).await;
+    assert_eq!(accepted["t"], "accepted", "认领后的第一帧不应被拒：{accepted}");
+    let deliver = read_json(&mut user_ws).await;
+    assert_eq!(deliver["t"], "deliver");
+
+    drop(device_ws);
+    let presence = read_json(&mut user_ws).await;
+    assert_eq!(presence["t"], "presence");
+    assert_eq!(presence["online"], false);
+}
+
 /// 离线队列：连上先 hello 再按 seq 补发，ack 过的部分不重发。
 #[tokio::test]
 async fn ws_offline_queue_redelivered_until_acked() {
