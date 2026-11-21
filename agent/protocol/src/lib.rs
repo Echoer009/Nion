@@ -1,42 +1,199 @@
-//! Nion Super Agent 线协议类型（见 docs/super-agent/protocol.md）。
+//! Nion Super Agent 线协议 v2 类型（见 docs/super-agent/protocol.md）。
 //!
-//! relay 只用 [`ClientFrame`] / [`ServerFrame`] 信封；业务消息 [`Msg`] 由 daemon 解析，relay 透传为 `serde_json::Value`。
+//! relay 只用 HTTP 类型和 [`ClientFrame`] / [`ServerFrame`] 信封；业务消息 [`Msg`] 在密文里，由端点解析。
+//! 密码学在 [`crypto`]。
+
+pub mod crypto;
 
 use serde::{Deserialize, Serialize};
 
-/// 协议版本，随 `/v1` 前缀一起变化。
-pub const PROTOCOL_VERSION: u32 = 1;
-
-/// owner 身份的固定 id。
-pub const OWNER_ID: &str = "owner";
+/// 协议版本，随 `/v2` 前缀一起变化。
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// 单帧上限（字节）。
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
-/// 关闭码：凭据无效。
-pub const CLOSE_UNAUTHORIZED: u16 = 4401;
-/// 关闭码：设备已被删除。
+/// 每个 user 最多绑定的设备数。
+pub const MAX_DEVICES_PER_USER: usize = 5;
+
+/// 签名时间戳允许的最大偏差（毫秒）。
+pub const MAX_CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
+
+/// 配对 offer 的有效期（毫秒）。
+pub const PAIR_OFFER_TTL_MS: i64 = 10 * 60 * 1000;
+
+/// Team 邀请的有效期（毫秒）。
+pub const TEAM_INVITE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// 关闭码：设备已被删除或转移。
 pub const CLOSE_DEVICE_REMOVED: u16 = 4403;
 /// 关闭码：被同身份的新连接顶掉。
 pub const CLOSE_REPLACED: u16 = 4409;
 
-/// 设备摘要（owner 看到的设备列表项）。
+// ---------------------------------------------------------------- HTTP
+
+/// 错误响应体 `{"error":"<code>"}`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiError {
+    pub error: String,
+}
+
+/// `GET /v2/health`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Health {
+    pub ok: bool,
+    pub version: String,
+    /// 是否配置了 nion-auth 公钥（决定 App 是否显示 Team）
+    pub login: bool,
+}
+
+/// `PUT /v2/me` 请求体。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PutMe {
+    pub box_pub: String,
+    pub box_sig: String,
+}
+
+/// 已登录账号。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Account {
+    pub id: String,
+    /// `email` / `discord`
+    pub provider: String,
+    pub display: String,
+}
+
+/// `GET /v2/me` / `PUT /v2/me` 响应。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Me {
+    pub id: String,
+    pub role: crypto::Role,
+    pub box_pub: Option<String>,
+    pub account: Option<Account>,
+}
+
+/// `POST /v2/pair/offer` 响应。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PairOffer {
+    pub pair_id: String,
+    pub expires_at: i64,
+}
+
+/// `POST /v2/pair/claim` 请求体。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PairClaim {
+    pub pair_id: String,
+}
+
+/// 设备摘要（user 看到的设备列表项）。名字、系统等都在密文的 `device.info` 里。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeviceSummary {
     pub id: String,
-    pub name: String,
-    pub os: String,
+    pub sign_pub: String,
+    pub box_pub: String,
+    pub box_sig: String,
     pub online: bool,
     pub last_seen: Option<i64>,
     pub paired_at: i64,
 }
 
+/// `POST /v2/pair/claim` 响应。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Claimed {
+    pub device: DeviceSummary,
+}
+
+/// `GET /v2/devices` 响应。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Devices {
+    pub devices: Vec<DeviceSummary>,
+}
+
+/// `POST /v2/login/redeem` 请求体。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Redeem {
+    pub assertion: String,
+}
+
+/// `POST /v2/login/redeem` 响应。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Redeemed {
+    pub account: Account,
+}
+
+/// Team 里的角色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamRole {
+    Owner,
+    Member,
+}
+
+/// 调用者视角的 Team。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Team {
+    pub id: String,
+    pub name: String,
+    pub role: TeamRole,
+    pub created_at: i64,
+}
+
+/// `GET /v2/teams` 响应。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Teams {
+    pub teams: Vec<Team>,
+}
+
+/// `POST /v2/teams` 请求体。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewTeam {
+    pub name: String,
+}
+
+/// `POST /v2/teams/{id}/invites` 响应。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TeamInvite {
+    pub token: String,
+    pub url: String,
+    pub expires_at: i64,
+}
+
+/// `POST /v2/teams/join` 请求体。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JoinTeam {
+    pub token: String,
+}
+
+/// Team 成员。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Member {
+    pub account_id: String,
+    pub display: String,
+    pub provider: String,
+    pub role: TeamRole,
+    pub joined_at: i64,
+}
+
+/// `GET /v2/teams/{id}/members` 响应。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Members {
+    pub members: Vec<Member>,
+}
+
+// ---------------------------------------------------------------- WebSocket
+
 /// 客户端发给 relay 的信封帧。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientFrame {
-    /// 发送一条业务消息给 `to`。`id` 是发送方自增序号，用于幂等。
-    Send { id: u64, to: String, msg: serde_json::Value },
+    /// 发送一条密文给 `to`。`id` 是发送方自增序号（幂等 + AAD）；`box` 只有 `pair.confirm` 带。
+    Send {
+        id: u64,
+        to: String,
+        #[serde(default, rename = "box", skip_serializing_if = "Option::is_none")]
+        box_pub: Option<String>,
+        ciphertext: String,
+    },
     /// 累计确认：`seq` 及之前的投递都已处理。
     Ack { seq: u64 },
 }
@@ -45,9 +202,8 @@ pub enum ClientFrame {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerFrame {
-    /// 连接成功后的第一帧。owner 带设备列表。
-    /// `last_id`：relay 已接受的该身份最大发送 id。客户端若发现它大于自己分配过的最大 id，说明本地计数被重置，
-    /// 必须把未确认帧重新编号到 `last_id` 之后，否则会被当成重复吞掉。
+    /// 连接成功后的第一帧。user 带设备列表。
+    /// `last_id`：relay 已接受的该身份最大发送 id；大于本地计数时，未确认帧要重新编号并重新加密。
     Hello {
         you: String,
         #[serde(default)]
@@ -59,18 +215,32 @@ pub enum ServerFrame {
     Accepted { id: u64 },
     /// 发送被拒（不会重试成功）。
     Rejected { id: u64, error: String },
-    /// 投递一条消息。
-    Deliver { seq: u64, from: String, at: i64, msg: serde_json::Value },
-    /// 设备上下线（只发给 owner）。
+    /// 投递一条密文。`id` 是发送方 send 帧的 id，用来拼 AAD。
+    Deliver {
+        seq: u64,
+        from: String,
+        id: u64,
+        at: i64,
+        #[serde(default, rename = "box", skip_serializing_if = "Option::is_none")]
+        box_pub: Option<String>,
+        ciphertext: String,
+    },
+    /// 队列溢出，丢了 `dropped` 条。占一个 seq，要 ack。
+    Gap { seq: u64, dropped: u64 },
+    /// 设备上下线（只发给 user）。
     Presence { device: String, online: bool, at: i64 },
 }
 
-/// 一个可用（或不可用）的 agent。
+// ---------------------------------------------------------------- 业务消息（密文里）
+
+/// 一个已识别、可用的 agent。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentInfo {
+    /// ACP 注册表 id 或内置补充表 id（omp、dsh）
     pub id: String,
     pub name: String,
     pub version: Option<String>,
+    pub icon: Option<String>,
     pub ready: bool,
     pub note: Option<String>,
 }
@@ -88,6 +258,35 @@ pub struct PermissionOption {
 pub struct PlanEntry {
     pub content: String,
     pub status: String,
+}
+
+/// 提问的一个选项。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AskOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// 一道题（与伙伴 ask_user 同形）。`options` 为空表示纯文本题。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AskQuestion {
+    pub id: String,
+    pub question: String,
+    pub options: Vec<AskOption>,
+    pub multi: bool,
+    /// 推荐选项的下标
+    #[serde(default)]
+    pub recommended: Option<usize>,
+}
+
+/// 一道题的回答。`selected` 是选中的 label；两者都空表示跳过。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AskAnswer {
+    pub id: String,
+    pub selected: Vec<String>,
+    #[serde(default)]
+    pub custom: Option<String>,
 }
 
 /// Worker 状态。
@@ -123,25 +322,32 @@ pub enum BlockOp {
     Append,
 }
 
-/// 业务消息（信封里的 `msg`）。未知 type 由调用方忽略。
+/// 业务消息（加密前的明文 JSON）。未知 type 由调用方忽略。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Msg {
-    // ---- owner -> device ----
+    // ---- user -> device ----
+    #[serde(rename = "pair.confirm")]
+    PairConfirm { pair_secret: String, name: String },
     #[serde(rename = "device.refresh")]
     DeviceRefresh,
+    #[serde(rename = "device.detect")]
+    DeviceDetect,
     #[serde(rename = "worker.spawn")]
     WorkerSpawn { worker: String, agent: String, cwd: String, title: String, prompt: String },
     #[serde(rename = "worker.send")]
     WorkerSend { worker: String, text: String },
     #[serde(rename = "worker.decide")]
     WorkerDecide { worker: String, request_id: String, option_id: String },
+    /// `answers=None` 表示拒绝回答。
+    #[serde(rename = "worker.answer")]
+    WorkerAnswer { worker: String, request_id: String, answers: Option<Vec<AskAnswer>> },
     #[serde(rename = "worker.cancel")]
     WorkerCancel { worker: String },
     #[serde(rename = "worker.stop")]
     WorkerStop { worker: String },
 
-    // ---- device -> owner ----
+    // ---- device -> user ----
     #[serde(rename = "device.info")]
     DeviceInfo {
         name: String,
@@ -203,6 +409,10 @@ pub enum Msg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         option_id: Option<String>,
     },
+    #[serde(rename = "worker.ask")]
+    WorkerAsk { worker: String, request_id: String, questions: Vec<AskQuestion>, at: i64 },
+    #[serde(rename = "worker.ask_resolved")]
+    WorkerAskResolved { worker: String, request_id: String },
 }
 
 /// 当前 Unix 毫秒。
@@ -220,24 +430,33 @@ mod tests {
     /// 线上 JSON 形状必须和协议文档一致（Kotlin 端按文档手写）。
     #[test]
     fn wire_shapes_match_spec() {
-        let f = ClientFrame::Send { id: 17, to: "dev_x".into(), msg: serde_json::json!({"type":"device.refresh"}) };
-        assert_eq!(serde_json::to_value(&f).unwrap(), serde_json::json!({"t":"send","id":17,"to":"dev_x","msg":{"type":"device.refresh"}}));
+        let f = ClientFrame::Send { id: 1, to: "d_x".into(), box_pub: Some("B".into()), ciphertext: "C".into() };
+        assert_eq!(serde_json::to_value(&f).unwrap(), serde_json::json!({"t":"send","id":1,"to":"d_x","box":"B","ciphertext":"C"}));
 
-        let m = Msg::WorkerStateMsg {
-            worker: "w_1".into(), state: WorkerState::Idle, agent: "omp".into(), cwd: "/r".into(), title: "t".into(),
-            session_id: None, detail: None, summary: Some("done".into()), at: 5,
+        let d: ServerFrame = serde_json::from_value(serde_json::json!({
+            "t":"deliver","seq":41,"from":"u_x","id":17,"at":5,"ciphertext":"C"
+        }))
+        .unwrap();
+        assert_eq!(d, ServerFrame::Deliver { seq: 41, from: "u_x".into(), id: 17, at: 5, box_pub: None, ciphertext: "C".into() });
+
+        let a = Msg::WorkerAnswer {
+            worker: "w_1".into(),
+            request_id: "r1".into(),
+            answers: Some(vec![AskAnswer { id: "q1".into(), selected: vec!["是".into()], custom: None }]),
         };
         assert_eq!(
-            serde_json::to_value(&m).unwrap(),
-            serde_json::json!({"type":"worker.state","worker":"w_1","state":"idle","agent":"omp","cwd":"/r","title":"t","summary":"done","at":5})
+            serde_json::to_value(&a).unwrap(),
+            serde_json::json!({"type":"worker.answer","worker":"w_1","request_id":"r1","answers":[{"id":"q1","selected":["是"],"custom":null}]})
         );
 
-        let e: Msg = serde_json::from_value(serde_json::json!({
-            "type":"worker.event","worker":"w_1","n":3,"block":"a1","kind":"turn_end","op":"set","text":"end_turn","at":1
-        })).unwrap();
-        assert!(matches!(e, Msg::WorkerEvent { kind: EventKind::TurnEnd, op: BlockOp::Set, n: 3, .. }));
+        let q: Msg = serde_json::from_value(serde_json::json!({
+            "type":"worker.ask","worker":"w_1","request_id":"r1","at":1,
+            "questions":[{"id":"q1","question":"选哪个","options":[{"label":"A"}],"multi":false}]
+        }))
+        .unwrap();
+        assert!(matches!(q, Msg::WorkerAsk { ref questions, .. } if questions[0].recommended.is_none()));
 
-        let r = ServerFrame::Hello { you: "dev_x".into(), last_id: 0, devices: None };
-        assert_eq!(serde_json::to_value(&r).unwrap(), serde_json::json!({"t":"hello","you":"dev_x","last_id":0}));
+        let me = Me { id: "u_x".into(), role: crypto::Role::User, box_pub: None, account: None };
+        assert_eq!(serde_json::to_value(&me).unwrap(), serde_json::json!({"id":"u_x","role":"user","box_pub":null,"account":null}));
     }
 }

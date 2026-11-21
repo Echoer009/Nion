@@ -1,171 +1,364 @@
-# Nion Super Agent 协议 v1
+# Nion Super Agent 协议 v2
 
-手机（owner）是 Router，各台电脑/服务器上的 `nion-daemon`（device）开 Worker。两端都主动连 `nion-relay`，
-relay 只存储转发，不解析业务消息。daemon 用 ACP（stdio JSON-RPC）驱动本机 agent。
+手机（user）是 Router，各台电脑上的 `nion-daemon`（device）开 Worker。两端都主动连 `nion-relay`。
+relay 靠签名认人、按绑定关系路由，**只转发密文**；业务消息端到端加密，relay 解不开。daemon 用 ACP（stdio JSON-RPC）驱动本机 agent。
 
 ```
-手机 Nion ──wss──▶ nion-relay（echonion.org/agent）◀──wss── nion-daemon ──stdio/ACP──▶ omp / claude / opencode …
+手机 Nion ──wss + 密文──▶ nion-relay（echonion.org/agent 或自部署）◀──wss + 密文── nion-daemon ──stdio/ACP──▶ omp / claude / opencode …
+                                   ▲
+nion-auth（echonion.org/auth）── 签发登录断言（只用于 Team）
 ```
 
-Rust 类型的唯一来源是 `agent/protocol/src/lib.rs`；Kotlin 端手写同形 JSON（`app/.../agent/AgentProtocol.kt`）。
-两边字段名一律 snake_case。时间一律 Unix 毫秒（`i64`）。
+- Rust 类型与密码学的唯一来源：`agent/protocol/src/lib.rs` + `agent/protocol/src/crypto.rs`。
+- Kotlin 端按本文手写同形 JSON 和同样的密码学（BouncyCastle）。
+- 两侧都必须通过 `docs/super-agent/test-vectors.json`（§10）。
+- 字段名一律 snake_case；时间一律 Unix 毫秒（`i64`）；二进制一律 **base64url 无填充**（下文简称 b64）。
+- v1 端点、owner 密钥、device token、配对码全部删除，不兼容。
 
-## 1 身份与凭据
+## 1 身份
 
-| 身份 | id | 凭据 | 来源 |
-|---|---|---|---|
-| owner（手机） | 固定 `owner` | relay 环境变量 `NION_RELAY_OWNER_SECRET` | 部署时生成，手机在设置里填 |
-| device（daemon） | `dev_<12 位随机小写字母数字>` | `devtok_<32 位随机>`，relay 只存 SHA-256 | 配对时由 relay 签发 |
+每个端点（principal）有两对长期密钥，各 32 字节种子：
 
-HTTP 与 WebSocket 都用 `Authorization: Bearer <凭据>`，凭据不进 URL。relay 按凭据判定角色。
-单 relay 只有一个 owner（自用）。
+| 密钥 | 算法 | 用途 |
+|---|---|---|
+| sign | Ed25519 | 向 relay 证明身份；给自己的 box 公钥背书 |
+| box | X25519 | 端到端加密 |
 
-## 2 HTTP 接口（基址 `https://echonion.org/agent`，本地开发 `http://127.0.0.1:8790`）
+| 角色 | role 字符串 | id |
+|---|---|---|
+| 手机 | `user` | `u_` + `base32(sha256(sign_pub))` 前 20 个字符，小写 |
+| 电脑 | `device` | `d_` + 同上 |
 
-| 方法 路径 | 认证 | 请求 | 响应 |
-|---|---|---|---|
-| `GET /v1/health` | 无 | — | `{"ok":true,"version":"…"}` |
-| `POST /v1/pair/start` | 无 | `{"name":"MacBook","os":"macos"}` | `200 {"device_id","device_token","code":"ABCD-2345","expires_at"}` |
-| `POST /v1/pair/wait` | device_token（未批准也可用） | `{}` | 长轮询 ≤ 50 秒：`{"status":"pending"|"approved"|"expired"}` |
-| `POST /v1/pair/claim` | owner | `{"code":"ABCD-2345"}` | `200 {"device":DeviceSummary}`；`404 code_not_found`、`410 code_expired` |
-| `GET /v1/devices` | owner | — | `{"devices":[DeviceSummary]}` |
-| `DELETE /v1/devices/{id}` | owner | — | `204`；该设备凭据立即失效，在线连接以 4403 关闭 |
+base32 为 RFC 4648 字母表（`A–Z2–7`），转小写，不填充。
 
-- 配对码 8 位，字母表 `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`，显示为 `XXXX-XXXX`，10 分钟有效，claim 时忽略大小写与 `-`。
-- 未批准的 device_token 只能调 `pair/wait`，不能连 WebSocket（401）。
-- `DeviceSummary = {"id","name","os","online":bool,"last_seen":i64|null,"paired_at":i64}`。
+**box 背书**：`box_sig = Ed25519(sign_key, "nion-box-v2\n" || box_pub)`（`box_pub` 为 32 字节原始值）。
+任何一端从 relay 拿到对方的 `box_pub` 都必须用**自己已信任的对方 sign 公钥**验 `box_sig`，验不过就当作没有这台设备。
+这样 relay 换不掉加密公钥。
 
-## 3 WebSocket：`GET /v1/ws`
+存储：手机放在 Android Keystore 包裹的加密存储里；daemon 放在 `~/.nion-daemon/identity.json`
+（`{"sign_seed":b64,"box_seed":b64}`，unix 权限 0600，Windows 仅当前用户 ACL）。
 
-连接即认证。relay 每 25 秒发 WS ping，60 秒无任何帧视为断开。单帧 ≤ 1 MiB（超出以 1009 关闭）。
+## 2 请求认证（HTTP 与 WebSocket 同一种）
+
+每个需要认证的请求带四个头：
+
+| 头 | 值 |
+|---|---|
+| `X-Nion-Role` | `user` / `device` |
+| `X-Nion-Key` | sign_pub（b64） |
+| `X-Nion-Ts` | 毫秒时间戳（十进制） |
+| `X-Nion-Sig` | 签名（b64） |
+
+签名对象（UTF-8，`\n` 是真换行，末尾无换行）：
+
+```
+nion-relay-auth-v2
+<role>
+<METHOD 大写>
+<path>
+<ts_ms>
+<hex(sha256(body))，小写>
+```
+
+- `path` 是从 `/v2` 起的路径，不含 relay 基址前缀（`https://echonion.org/agent` 的 `/agent` 不算）和查询串。
+- body 为空（GET、DELETE、WS 握手）时哈希空串：`e3b0c442…b855`。
+- relay 用 `X-Nion-Key` 推出 id，验签；`|now - ts| > 5 分钟` 回 `401 clock_skew`，签名不对回 `401 bad_signature`。不做防重放缓存（靠 TLS）。
+- **第一次认证成功就创建 principal**（匿名，无邮箱无密码）。role 以第一次为准，之后不同 role 用同一把钥匙回 `401 role_mismatch`。
+
+## 3 HTTP 接口
+
+基址：默认 `https://echonion.org/agent`，本地开发 `http://127.0.0.1:8790`，自部署自填。
+错误一律 `{"error":"<code>"}`，下表只列业务错误码；所有认证接口都可能回 §2 的 401。
+
+### 3.1 自身与健康
+
+| 方法 路径 | 认证 | 请求 → 响应 |
+|---|---|---|
+| `GET /v2/health` | 无 | `{"ok":true,"version":"…","login":bool}`；`login`=是否配置了 nion-auth 公钥（决定 App 是否显示 Team） |
+| `PUT /v2/me` | 任意 | `{"box_pub":b64,"box_sig":b64}` → `Me`。`400 bad_box_sig`。每次启动都可以重放（幂等） |
+| `GET /v2/me` | 任意 | → `Me` |
+
+`Me = {"id","role","box_pub":b64|null,"account":Account|null}`，`Account = {"id":"a_…","provider":"email"|"discord","display":"…"}`。
+
+### 3.2 配对与设备
+
+| 方法 路径 | 认证 | 请求 → 响应 |
+|---|---|---|
+| `POST /v2/pair/offer` | device | `{}` → `{"pair_id":"p_…","expires_at"}`。有效 10 分钟。`409 no_box_key`（还没 `PUT /v2/me`） |
+| `POST /v2/pair/claim` | user | `{"pair_id"}` → `{"device":DeviceSummary}`。`404 not_found`、`410 expired`、`409 claimed`、`409 device_limit` |
+| `GET /v2/devices` | user | → `{"devices":[DeviceSummary]}` |
+| `DELETE /v2/devices/{id}` | user | → `204`；解除绑定，设备的在线连接以 4403 关闭 |
+| `DELETE /v2/me/owner` | device | → `204`；设备自己解绑（`nion-daemon unpair`），手机收到 `presence` 后看到它消失（`GET /v2/devices` 不再有） |
+
+`DeviceSummary = {"id","sign_pub":b64,"box_pub":b64,"box_sig":b64,"online":bool,"last_seen":i64|null,"paired_at":i64}`。
+设备名、系统、agent 列表都在密文的 `device.info` 里，relay 不知道。
+
+- `pair_id` = `p_` + 16 个随机 base32 小写字符。
+- 一台设备同一时刻只属于一个 user。claim 一台已属于别人的设备 = 转移（设备主动出示新二维码就表示同意）。
+- 每个 user 最多绑 **5 台**；claim 自己已绑的设备不占名额。
+- offer 被 claim 后作废（再 claim 回 `409 claimed`）。
+
+### 3.3 登录（只为 Team）
+
+| 方法 路径 | 认证 | 请求 → 响应 |
+|---|---|---|
+| `POST /v2/login/redeem` | user | `{"assertion"}` → `{"account":Account}` |
+| `POST /v2/logout` | user | → `204`；principal 与 account 脱钩 |
+
+错误：`404 login_disabled`（没配 nion-auth 公钥）、`400 bad_assertion`（格式或签名不对）、`401 assertion_expired`、
+`403 principal_mismatch`（断言里的 `principal` 不是调用者）、`409 assertion_used`（jti 已兑换过）。
+
+account 由 `(provider, subject)` 唯一确定，第一次兑换时创建，id = `a_` + 16 个随机 base32 小写字符。
+
+### 3.4 Team（需要已登录，否则 `401 login_required`）
+
+| 方法 路径 | 请求 → 响应 |
+|---|---|
+| `GET /v2/teams` | → `{"teams":[Team]}` |
+| `POST /v2/teams` | `{"name"}` → `Team`（调用者为 owner） |
+| `DELETE /v2/teams/{id}` | → `204`（仅 owner） |
+| `POST /v2/teams/{id}/invites` | `{}` → `{"token","url","expires_at"}`（仅 owner；7 天内可多次使用） |
+| `POST /v2/teams/join` | `{"token"}` → `Team`。`404 not_found`、`410 expired`、`409 already_member` |
+| `GET /v2/teams/{id}/members` | → `{"members":[Member]}`（成员可看） |
+| `DELETE /v2/teams/{id}/members/{account_id}` | → `204`。owner 可删别人；成员可删自己（退出）；owner 删自己 `409 owner_cannot_leave` |
+
+`Team = {"id":"t_…","name","role":"owner"|"member","created_at"}`；
+`Member = {"account_id","display","provider","role","joined_at"}`。
+非成员访问回 `404 not_found`，非 owner 做 owner 操作回 `403 forbidden`。
+
+- 邀请链接 `url` = `<invite_base><token>`，`invite_base` 默认 `https://echonion.org/t/`（relay 配置）。网页打开后跳 `nion://team?token=<token>`；装了 App 的 Android 上 App Links 直接打开 App。
+- Team 名字和成员显示名不加密（relay 要展示给成员），隐私说明里写清楚。
+- 预留表 `grants`（谁能给谁的设备派活、哪些 Router 互联），1.0 不开放任何路由。
+
+## 4 端到端加密
+
+每对（user, device）一把对称会话密钥：
+
+```
+shared      = X25519(my_box_secret, peer_box_pub)
+salt        = min(id_a, id_b) + "\n" + max(id_a, id_b)     // 两个 id 按字节序排
+session_key = HKDF-SHA256(ikm = shared, salt, info = "nion-e2e-v2", 输出 32 字节)
+```
+
+每条业务消息：
+
+```
+aad        = from_id + "\n" + to_id + "\n" + <send 帧的 id，十进制>
+ciphertext = b64( nonce(12 字节随机) || ChaCha20-Poly1305(session_key, nonce, aad, utf8(JSON 业务消息)) )
+```
+
+- 解密失败的帧直接 ack 掉、丢弃、记日志（不处理）。
+- AAD 绑定了收发双方和发送序号，relay 改投、重排、重放都会解密失败或被 id 去重。
+- 不做前向保密（长期密钥直接 ECDH），隐私说明里写清楚。
+
+## 5 扫码配对
+
+```mermaid
+sequenceDiagram
+  participant D as 电脑 daemon
+  participant R as relay
+  participant P as 手机
+  D->>R: PUT /v2/me {box_pub, box_sig}
+  D->>R: POST /v2/pair/offer → pair_id
+  D->>D: 生成 pair_secret（32 字节，只进二维码）
+  D->>D: 显示二维码 nion://pair?r=…&p=…&k=…&s=…
+  P->>P: 扫码（或点深链）
+  P->>R: POST /v2/pair/claim {pair_id} → DeviceSummary
+  P->>P: 核对 DeviceSummary.id == d_(k)，用 k 验 box_sig
+  P->>R: send(to=设备, box=手机 box_pub, 密文 pair.confirm{pair_secret, name})
+  R->>D: deliver(box=手机 box_pub, 密文)
+  D->>D: 用 deliver.box 推会话密钥解密；pair_secret 相符 → 信任 (from, box)
+  D-->>P: device.info（密文）
+```
+
+二维码内容（所有值 URL 编码）：
+
+```
+nion://pair?r=<relay 基址>&p=<pair_id>&k=<设备 sign_pub b64>&s=<pair_secret b64>
+```
+
+- 手机把 `r` 当作这台设备所在的 relay；手机当前服务器地址和 `r` 不同时，提示「这台电脑用的是另一台服务器」并拒绝（1.0 一台手机只连一台 relay）。
+- 设备的信任状态只有一份：`{user_id, user_box_pub}`。只解密来自它的消息，只给它发消息。重新配对（新二维码）成功后替换。
+- 设备在等待配对期间也连着 WS（§6），所以能收到 `pair.confirm`。`pair.confirm` 是唯一会被「未信任发送方」解密的消息：daemon 对任何 `from` 用 `deliver.box` 试解，只认 `pair_secret` 等于当前二维码的那条。
+- 手机对设备的信任来自二维码：`k` 是设备 sign 公钥，box 公钥靠 `box_sig` 背书。
+
+## 6 WebSocket：`GET /v2/ws`
+
+握手是一次签了名的 GET（§2，body 为空）。认证失败直接 401，不升级。
+relay 每 25 秒发 WS ping，60 秒无任何帧视为断开。单帧 ≤ 1 MiB（超出以 1009 关闭）。
 同一身份的新连接顶掉旧连接（旧连接以 4409 关闭）。
 
-### 3.1 信封（relay 只看信封）
+### 6.1 帧
 
 客户端 → relay：
 ```json
-{"t":"send","id":17,"to":"dev_ab12cd34ef56","msg":{…}}
+{"t":"send","id":17,"to":"d_wyxim75c6m5p4ywv22yw","ciphertext":"…"}
+{"t":"send","id":1,"to":"d_…","box":"<发送方 box_pub>","ciphertext":"…"}   // 只有 pair.confirm 带 box
 {"t":"ack","seq":40}
 ```
 relay → 客户端：
 ```json
-{"t":"hello","you":"owner","last_id":16,"devices":[DeviceSummary]}        // owner 连接成功后第一帧
-{"t":"hello","you":"dev_ab12cd34ef56","last_id":0}                        // device 连接成功后第一帧
+{"t":"hello","you":"u_…","last_id":16,"devices":[DeviceSummary]}   // user 连接后第一帧
+{"t":"hello","you":"d_…","last_id":0}                               // device 连接后第一帧
 {"t":"accepted","id":17}
 {"t":"rejected","id":17,"error":"unknown_recipient"}
-{"t":"deliver","seq":41,"from":"owner","at":1763750000000,"msg":{…}}
-{"t":"presence","device":"dev_ab12cd34ef56","online":true,"at":1763750000000}   // 只发给 owner
+{"t":"deliver","seq":41,"from":"u_…","id":17,"at":1763750000000,"ciphertext":"…"}
+{"t":"deliver","seq":42,"from":"u_…","id":1,"at":…,"box":"…","ciphertext":"…"}
+{"t":"gap","seq":43,"dropped":120}                                  // 队列溢出，丢了 N 条
+{"t":"presence","device":"d_…","online":true,"at":1763750000000}   // 只发给 user
 ```
 
-### 3.2 可靠投递（两段各自确认）
+`deliver.id` 是发送方 send 帧的 id，原样带过来，接收方用它拼 AAD。
 
-1. **发送端 → relay**：每个身份维护自增 `id`（u64，从 1 开始，持久化）。帧进本地发件箱，收到 `accepted`/`rejected`
-   才删除。重连后按 id 顺序重发未确认的帧。relay 对每个发送方记录已接受的最大 id，`id ≤ 已接受` 的帧直接回
-   `accepted` 不重复入队（幂等）。
-   hello 里的 `last_id` 是 relay 已接受的该身份最大 id。客户端持久化"分配过的最大 id"；若 `last_id` 大于它，
-   说明本地库被清过（重装、删库），客户端必须把所有未确认帧按原顺序重新编号为 `last_id+1…`，并把计数推进到
-   新的最大值，然后再发送。正常情况下 `last_id` 不可能超过本地计数。
-2. **relay → 接收端**：relay 先把消息写进接收方的持久队列，分配该接收方的自增 `seq`，再回 `accepted`。
-   接收方在线就立即 `deliver`；接收方处理完后回 `ack`（累计确认：`seq` 及之前全部确认），relay 删除已确认的。
-   每次连接建立后，relay 先发 `hello`，再按 seq 顺序重发所有未确认的消息。
-3. 接收方持久化"已处理的最大 seq"，`seq ≤` 它的 deliver 直接再 ack 一次、不处理。
-4. 每个接收方队列上限 20000 条，超出丢最旧的，并在下一次投递前插入一条
-   `{"t":"deliver","seq":…,"from":"relay","msg":{"type":"relay.gap","dropped":N}}`。
-5. `to` 只能是：owner 发给自己已配对的 device；device 只能发给 `owner`。否则 `rejected`。
+### 6.2 路由
 
-### 3.3 关闭码
+- user 只能发给自己绑定的 device；device 只能发给绑定它的 user（claim 那一刻起就绑定了，所以 `pair.confirm` 能送达）。否则 `rejected unknown_recipient`。
+- 设备被删除或转移后，旧 user 的队列里发往它的消息作废。
+
+### 6.3 可靠投递（与 v1 相同）
+
+1. 发送端每个身份维护自增 `id`（u64，从 1 开始，持久化），帧进本地发件箱，收到 `accepted`/`rejected` 才删除；重连后按 id 顺序重发。relay 对每个发送方记录已接受的最大 id，`id ≤` 它的帧直接回 `accepted` 不重复入队。
+   hello 里的 `last_id` 大于本地分配过的最大 id，说明本地被清过：未确认帧按原顺序重新编号为 `last_id+1…` 并**重新加密**（id 在 AAD 里）。
+2. relay 先写接收方持久队列、分配接收方自增 `seq`，再回 `accepted`。在线就 `deliver`；接收方处理完回 `ack`（累计确认）。每次连接建立后先 `hello`，再按 seq 重发所有未确认的。
+3. 接收方持久化已处理的最大 seq，`seq ≤` 它的直接再 ack、不处理。
+4. 每个接收方队列上限 20000 条，超出丢最旧的，并在下一条投递前插入 `gap` 帧（`gap` 也有 seq，要 ack）。
+
+### 6.4 关闭码
 
 | 码 | 含义 | 客户端处理 |
 |---|---|---|
-| 4401 | 凭据无效 | 停止重连，提示重新配对/检查密钥 |
-| 4403 | 设备已被删除 | 删除本地凭据，停止重连 |
+| 4403 | 设备已被删除 / 转移 | daemon：清掉信任状态，回到等待配对 |
 | 4409 | 被同身份新连接顶掉 | 不自动重连（另一个实例在跑） |
 | 其他 / 网络断开 | — | 带抖动的指数退避重连（1s 起，上限 60s），永不放弃 |
 
-## 4 业务消息（`msg`，relay 不解析）
+## 7 业务消息（密文里的 JSON）
 
-所有 `msg` 都是 `{"type":"…", …}`。未知 `type` 必须忽略（向前兼容）。
+都是 `{"type":"…", …}`。未知 `type` 必须忽略。
 
-### 4.1 owner → device
+### 7.1 user → device
 
 | type | 字段 | 说明 |
 |---|---|---|
-| `device.refresh` | — | daemon 重发 `device.info`，并为每个已知 Worker 发一次 `worker.state` |
-| `worker.spawn` | `worker, agent, cwd, title, prompt` | `worker` 由手机生成（`w_<uuid 去横线>`）。启动 agent → `session/new` → 发首条 prompt |
-| `worker.send` | `worker, text` | 发给 Worker 的一句话。正在跑一轮时排队，本轮结束后发出 |
+| `pair.confirm` | `pair_secret, name` | 见 §5。`name` 是手机名 |
+| `device.refresh` | — | 重发 `device.info`，并为每个已知 Worker 发一次 `worker.state` |
+| `device.detect` | — | 重新识别 agent（§8），完成后发 `device.info` |
+| `worker.spawn` | `worker, agent, cwd, title, prompt` | `worker` 由手机生成（`w_<uuid 去横线>`）；`agent` 是 `device.info.agents[].id` |
+| `worker.send` | `worker, text` | 正在跑一轮时排队，本轮结束后发出 |
 | `worker.decide` | `worker, request_id, option_id` | 回答一次权限请求 |
-| `worker.cancel` | `worker` | 取消当前这一轮（ACP `session/cancel`），Worker 保留 |
-| `worker.stop` | `worker` | 结束 Worker：取消、关进程，状态变 `stopped`，之后的消息都回 `failed` |
+| `worker.answer` | `worker, request_id, answers` | 回答一次提问。`answers=null` 表示拒绝回答 |
+| `worker.cancel` | `worker` | 取消当前这一轮（ACP `session/cancel`） |
+| `worker.stop` | `worker` | 结束 Worker，状态变 `stopped` |
 
-### 4.2 device → owner
+### 7.2 device → user
 
 | type | 字段 | 说明 |
 |---|---|---|
-| `device.info` | `name, os, arch, hostname, daemon_version, home, roots[], tags[], agents[]` | 每次连上 relay 后、收到 `device.refresh` 时发 |
-| `worker.state` | `worker, state, agent, cwd, title, session_id?, detail?, summary?, at` | Worker 状态变化时发 |
-| `worker.event` | `worker, n, block, kind, op, text?, title?, status?, entries?, at` | Worker 的输出，见 4.3 |
-| `worker.permission` | `worker, request_id, title, detail?, options[], at` | agent 请求权限，等手机回答 |
-| `worker.permission_resolved` | `worker, request_id, option_id?` | 权限请求已结束（`option_id` 为空表示被取消），手机撤掉卡片 |
+| `device.info` | `name, os, arch, hostname, daemon_version, home, roots[], tags[], agents[]` | 配对成功、每次连上 relay、收到 `device.refresh` / `device.detect` 后发 |
+| `worker.state` | `worker, state, agent, cwd, title, session_id?, detail?, summary?, at` | 同 v1 |
+| `worker.event` | `worker, n, block, kind, op, text?, title?, status?, entries?, at` | 同 v1（§9） |
+| `worker.permission` | `worker, request_id, title, detail?, options[], at` | 同 v1 |
+| `worker.permission_resolved` | `worker, request_id, option_id?` | 同 v1 |
+| `worker.ask` | `worker, request_id, questions[], at` | agent 向用户提问（§8.3），Worker 状态同时变 `waiting` |
+| `worker.ask_resolved` | `worker, request_id` | 提问已结束（已答、被取消），手机收起 |
 
-`options[]` 元素：`{"option_id","name","kind"}`，`kind` 原样取自 ACP：`allow_once` / `allow_always` / `reject_once` / `reject_always`。
+`agents[]` 元素：`{"id","name","version":str|null,"icon":url|null,"ready":true,"note":null|"…"}`。
+`ready=false` 时 `note` 写原因；手机只允许对 `ready=true` 的 agent spawn。
+`os`：`macos` / `windows` / `linux`。`state`：`starting` / `running` / `waiting` / `idle` / `stopped` / `failed`（含义同 v1）。
 
-`agents[]` 元素：`{"id":"omp","name":"omp","version":"19.0.0"|null,"ready":true,"note":null|"…"}`。
-`ready=false` 时 `note` 写原因（未安装、initialize 失败…）。手机只允许对 `ready=true` 的 agent spawn。
+### 7.3 提问（与伙伴 `ask_user` 同形）
 
-`os` 取值：`macos` / `windows` / `linux`。`roots[]`：daemon 配置里允许 Worker 工作的根目录。
+```json
+{"questions":[{"id":"q1","question":"…","options":[{"label":"…","description":null}],"multi":false,"recommended":0}]}
+{"answers":[{"id":"q1","selected":["…"],"custom":"…"}]}
+```
 
-`state` 取值：
+- `options` 为空表示纯文本题，只能用 `custom` 回答。
+- `recommended` 是推荐选项的下标，可为 null。
+- `selected` 是选中的 `label`；`custom` 是用户打的字（可为 null）。两者都空表示这题跳过。
 
-| state | 含义 |
+## 8 daemon 的 ACP 行为
+
+### 8.1 agent 识别
+
+数据源按优先级合并（同 id 前者覆盖后者）：
+1. `config.toml` 的 `[[agents]]`（`id, name, command[], env{}`）。
+2. 内置补充表：
+
+| id | 名称 | 启动 |
+|---|---|---|
+| `omp` | omp | `omp acp` |
+| `dsh` | DeepSeek Harness | 有 `dsh-acp` 用 `dsh-acp`；否则有 `dsh` 用 `dsh --profile acp` |
+
+3. ACP 官方注册表 `https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json`：每 24 小时拉一次，缓存 `~/.nion-daemon/registry.json`，拉不到用缓存，再不行用编译时内置快照。注册表的 `id` 直接作为 agent id（`claude-acp`、`codex-acp`、`gemini`、`opencode` …），`name`、`version`、`icon` 也取自注册表。
+   - `binary`：PATH 里有 `cmd` 的文件名（`./opencode` → `opencode`）就用它加 `args`。
+   - `npx`：npm 全局装了该包（`npm ls -g --json`），用包的 `bin` 命令加 `args`；没装不算。
+   - `uvx`：`uv tool list` 里有，同理。
+   - 转接器（`claude-acp`、`codex-acp`）：本机有 `claude` / `codex` 时才是候选，用 `npx -y <包>` 加 `args` 启动；`claude-acp` 额外设 `CLAUDE_CODE_EXECUTABLE=<which claude>`。
+
+每个候选试跑一次 `initialize`（超时 15 秒），成功的 `ready=true`，失败的不上报（手机只看到真能用的）。结果缓存，`device.detect` 或 daemon 重启时重跑。一个都没有时手机显示推荐（omp、Claude Code、Gemini CLI、dsh）。
+
+### 8.2 Worker
+
+- 每个 Worker 一个 agent 子进程、一个 ACP session。`initialize` 声明 `clientCapabilities: {"elicitation":{"form":{}}}`，不提供 fs / terminal（这些请求回 JSON-RPC 错误）。
+- `session/request_permission` → `worker.permission`，等 `worker.decide` / `worker.cancel` / `worker.stop`；取消时回 `{"outcome":{"outcome":"cancelled"}}`。
+- daemon 重启后：`loadSession=true` 的 Worker 在下一次 `worker.send` 时重新拉起并 `session/load`；不支持的标 `failed`。
+- `cwd` 必须在某个 `roots[]` 之下且存在，否则 `failed`。
+
+### 8.3 `elicitation/create` → `worker.ask`
+
+ACP v1 的 `elicitation/create`（`mode:"form"`，`requestedSchema` 是扁平 JSON Schema object）归一成 §7.3 的题目：
+
+| schema 属性 | 题目 |
 |---|---|
-| `starting` | 正在启动 agent / 建会话 |
-| `running` | 正在跑一轮 |
-| `waiting` | 这一轮卡在权限请求上，等你 |
-| `idle` | 这一轮结束，等下一句话。带 `summary`：最后一条 agent 消息的末尾 ≤ 600 字 |
-| `stopped` | 被 `worker.stop` 结束 |
-| `failed` | 出错（`detail` 写原因）。进程崩溃、cwd 不存在、agent 不可用、未知 worker 都是它 |
+| `type:"string"` + `enum` 或 `oneOf[{const,title}]` | 单选；选项 label 取 `title`（没有就取值） |
+| `type:"array"` + `items.enum` / `items.anyOf` | 多选 |
+| `type:"boolean"` | 单选「是 / 否」 |
+| `type:"string"`，名字是另一题的伴生字段（`<k>_custom`、`<k>__other`、`question_<n>_custom`） | 不单独成题，作为那题的 `custom` |
+| 其他 `type:"string"` / `number` | 纯文本题 |
 
-### 4.3 `worker.event`：按块追加
+`question` 取属性的 `title`，没有就取 `description`，再没有用整个请求的 `message`。`recommended` 取 `default` 对应的下标。
+回答时 daemon 反向填回 `content`：选项值、伴生字段写 `custom`；纯文本题写 `custom`（数字题按数字解析）。
+`answers=null` → `{"action":"decline"}`；Worker 被 cancel / stop → `{"action":"cancel"}`。
+agent 不声明 elicitation（如 Gemini CLI）时不会提问，只会走权限请求。
 
-Worker 的输出被组织成**块**（block）。每个事件作用于一个块：
+## 9 `worker.event`：按块追加（同 v1）
 
-| kind | block | op | 字段 | 手机怎么处理 |
-|---|---|---|---|---|
-| `user` | `u<k>` | `set` | `text` | 你（或 Router）发出的那句话 |
-| `agent` | `a<k>` | `append` | `text` | 追加到该块的文本末尾 |
-| `thought` | `r<k>` | `append` | `text` | 追加（UI 默认折叠） |
-| `tool` | `t_<toolCallId>` | `set` | `title, status` | 替换该块；`status`: `pending`/`in_progress`/`completed`/`failed` |
-| `plan` | `plan` | `set` | `entries[{content,status}]` | 替换 |
-| `turn_end` | `e<k>` | `set` | `text`=stop_reason | 一轮结束的分隔线 |
-| `system` | `s<k>` | `set` | `text` | daemon 自己的提示（重启、恢复会话失败…） |
+| kind | block | op | 字段 |
+|---|---|---|---|
+| `user` | `u<k>` | `set` | `text` |
+| `agent` | `a<k>` | `append` | `text` |
+| `thought` | `r<k>` | `append` | `text` |
+| `tool` | `t_<toolCallId>` | `set` | `title, status`（`pending`/`in_progress`/`completed`/`failed`） |
+| `plan` | `plan` | `set` | `entries[{content,status}]` |
+| `turn_end` | `e<k>` | `set` | `text`=stop_reason |
+| `system` | `s<k>` | `set` | `text` |
 
-- `n`：该 Worker 的事件序号，从 1 自增，daemon 持久化。手机按 `(worker, n)` 去重。
-- daemon 合并 agent / thought 的流式碎片：同一块的碎片攒到 **1.5 秒或 4 KB** 再发一个 `append` 事件，
-  一轮结束时立即冲刷。不要逐 token 发。
-- 块 id 中的 `<k>` 是该 Worker 内自增的整数。
+`n` 为该 Worker 事件序号（持久化），手机按 `(worker, n)` 去重；agent / thought 碎片攒到 1.5 秒或 4 KB 再发，一轮结束立即冲刷。
 
-## 5 daemon 的 ACP 行为
+## 10 登录断言（nion-auth）
 
-- 每个 Worker 一个 agent 子进程，一个 ACP session。`initialize` 声明 `clientCapabilities: {}`
-  （不提供 fs / terminal，agent 自己读写磁盘、跑命令）。agent 发来的 `fs/*`、`terminal/*` 请求回 JSON-RPC 错误。
-- `session/request_permission` → 转成 `worker.permission`，一直等到 `worker.decide`、`worker.cancel` 或 `worker.stop`。
-  取消时按 ACP 回 `{"outcome":{"outcome":"cancelled"}}`。
-- daemon 重启后：对 agent `loadSession=true` 的 Worker，下一次 `worker.send` 时重新拉起进程并 `session/load`；
-  不支持的标成 `failed`（`detail`: "daemon 重启，agent 不支持恢复会话"）。
-- 内置 agent 表（按此顺序探测，命令不存在就 `ready=false`）：
+App 打开 `https://echonion.org/auth/start?purpose=agent&provider=<email|discord>&principal=<u_…>`（自部署：`<auth 基址>/start`）。
+nion-auth 完成 Discord OAuth 或邮箱验证码后签发断言，跳回 `nion://agentauth?assertion=<断言>`：
 
-| id | 启动命令 |
+```
+assertion = b64(payload_json) + "." + b64(Ed25519(issuer_key, "nion-auth-assertion-v1\n" || payload_json))
+payload   = {"v":1,"jti":"…","provider":"email"|"discord","subject":"…","display":"…","principal":"u_…","exp":<ms>}
+```
+
+- `subject`：邮箱（小写）或 Discord user id；`display`：邮箱或 Discord 用户名。
+- 有效期 10 分钟；relay 记录已兑换的 jti（至少保留到 exp 之后）。
+- relay 只配 nion-auth 的公钥（`NION_RELAY_AUTH_PUBKEY`，b64），不接 Discord、不发邮件。
+
+## 11 测试向量
+
+`docs/super-agent/test-vectors.json`，所有种子为 32 字节 hex，Rust（`cargo test -p nion-agent-protocol`）和 Kotlin（`AgentCryptoTest`）都必须逐项通过：
+
+| 字段 | 检查 |
 |---|---|
-| `omp` | `omp acp` |
-| `claude` | `npx -y @agentclientprotocol/claude-agent-acp`，环境变量 `CLAUDE_CODE_EXECUTABLE=<which claude>`；没装 `claude` 就 `ready=false` |
-| `opencode` | `opencode acp` |
-
-  `config.toml` 的 `[[agents]]` 可以追加或覆盖（`id, name, command[], env{}`）。
-- Worker 的 `cwd` 必须在某个 `roots[]` 之下（规范化后比较）且存在，否则 `failed`。
-
-## 6 手机端行为
-
-- 设置里填 relay 地址（默认 `https://echonion.org/agent`）和 owner 密钥；输入配对码批准新设备。
-- 有 Worker 处于 `starting/running/waiting` 时开前台服务保持连接；全部空闲后关掉。
-- `worker.permission` 到达 → 「待你拍板」卡片 + 系统通知。`worker.state=idle/failed` 且这个 Worker 是 Router 派的 →
-  交给伙伴转述。
+| `*_sign_seed` / `*_box_seed` → `*_sign_pub` / `*_box_pub` | 公钥派生 |
+| `user_id` / `device_id` | §1 id 派生 |
+| `user_box_sig` / `device_box_sig` | §1 box 背书（Ed25519 确定性签名，可逐字节比对） |
+| `shared_secret`、`session_key` | §4 两侧各算一遍都相等 |
+| `nonce` + `plaintext` + `aad`（`send_id`）→ `envelope` | §4 加密逐字节相等；解密还原 |
+| `auth_body` + `auth_ts` → `auth_message` → `auth_sig` | §2，user 身份签 `POST /v2/pair/claim` |
+| `auth_issuer_seed` → `auth_issuer_pub`；`assertion` | §10 验签通过，payload 可解析 |

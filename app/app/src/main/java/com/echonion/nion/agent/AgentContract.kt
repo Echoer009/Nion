@@ -11,28 +11,121 @@ import kotlinx.coroutines.flow.StateFlow
  * UI 与伙伴工具只依赖本文件里的接口和数据类。
  */
 
-/** relay 连接配置。 */
-data class HubConfig(
-    /** relay 基址，例如 https://echonion.org/agent（不带末尾 /） */
-    val relayUrl: String,
-    /** owner 密钥 */
-    val ownerSecret: String,
+/** 默认服务器（relay 基址，不带末尾 /）。 */
+const val DEFAULT_SERVER_URL = "https://echonion.org/agent"
+
+/** 与 relay 的连接状态。UNAUTHORIZED：签名被拒（多半是手机时间差太多）。 */
+enum class ConnState { CONNECTING, ONLINE, OFFLINE, UNAUTHORIZED }
+
+/** 本机身份（首次进 Agent 页自动生成，不需要注册）。 */
+data class AgentIdentity(
+    /** u_ 开头的 principal id */
+    val userId: String,
 )
 
-/** 与 relay 的连接状态。 */
-enum class ConnState { UNCONFIGURED, CONNECTING, ONLINE, OFFLINE, UNAUTHORIZED }
+/** 扫码配对失败的原因，与 relay 错误码及本地核对一一对应。 */
+enum class PairError {
+    /** 二维码 / 链接不是 nion://pair，或缺参数 */
+    INVALID_LINK,
+    /** 二维码里的服务器和当前服务器不同 */
+    OTHER_SERVER,
+    /** relay 返回的设备 id 或 box 背书和二维码里的公钥对不上（可能被掉包） */
+    KEY_MISMATCH,
+    NOT_FOUND,
+    EXPIRED,
+    CLAIMED,
+    /** 已经绑满 5 台 */
+    DEVICE_LIMIT,
+    NETWORK,
+}
 
-/** 设备上一个 agent 的可用情况。 */
+/** 配对失败时 [AgentHubApi.pair] 返回的异常。 */
+class PairException(val error: PairError) : Exception(error.name)
+
+/** 登录方式。 */
+enum class LoginProvider { EMAIL, DISCORD }
+
+/** 已登录账号（只用于 Team）。 */
+data class AgentAccount(
+    val id: String,
+    val provider: LoginProvider,
+    /** 邮箱或 Discord 用户名 */
+    val display: String,
+)
+
+/** Team 里的角色。 */
+enum class TeamRole { OWNER, MEMBER }
+
+/** 我所在的一个 Team。 */
+data class AgentTeam(
+    val id: String,
+    val name: String,
+    val role: TeamRole,
+    val createdAt: Long,
+)
+
+/** Team 成员。 */
+data class TeamMember(
+    val accountId: String,
+    val display: String,
+    val provider: LoginProvider,
+    val role: TeamRole,
+    val joinedAt: Long,
+)
+
+/** 邀请链接。 */
+data class TeamInvite(
+    val token: String,
+    /** https://echonion.org/t/<token> */
+    val url: String,
+    val expiresAt: Long,
+)
+
+/** 提问的一个选项。 */
+data class AskOption(val label: String, val description: String?)
+
+/** 一道题（伙伴 ask_user 与 Worker 提问同形）。options 为空表示纯文本题。 */
+data class AskQuestion(
+    val id: String,
+    val question: String,
+    val options: List<AskOption>,
+    val multi: Boolean,
+    /** 推荐选项的下标 */
+    val recommended: Int?,
+)
+
+/** 一道题的回答。selected 是选中的 label；custom 是用户打的字。两者都空表示跳过。 */
+data class AskAnswer(
+    val id: String,
+    val selected: List<String>,
+    val custom: String?,
+)
+
+/** Worker 发来的一次提问，等你回答。 */
+data class PendingAsk(
+    val workerId: String,
+    val requestId: String,
+    val questions: List<AskQuestion>,
+    val at: Long,
+)
+
+/** 设备上一个已识别、可用的 agent。 */
 data class AgentInfo(
+    /** ACP 注册表 id 或内置 id（omp、dsh） */
     val id: String,
     val name: String,
     val version: String?,
+    /** 图标 URL（来自 ACP 注册表） */
+    val icon: String?,
     val ready: Boolean,
     val note: String?,
 )
 
-/** daemon 申报的设备详情（device.info）。 */
+/** daemon 申报的设备详情（device.info，密文里来的，relay 看不到）。 */
 data class DeviceInfo(
+    val name: String,
+    /** macos / windows / linux */
+    val os: String,
     val arch: String,
     val hostname: String,
     val daemonVersion: String,
@@ -42,12 +135,14 @@ data class DeviceInfo(
     val agents: List<AgentInfo>,
 )
 
-/** 一台已配对设备。info 为空表示还没收到过 device.info。 */
+/**
+ * 一台已配对设备。info 为空表示刚配对、还没收到过 device.info（UI 显示「正在连接…」）。
+ * signPub / boxPub 是配对时从二维码与 relay 拿到并验过背书的公钥。
+ */
 data class AgentDevice(
     val id: String,
-    val name: String,
-    /** macos / windows / linux */
-    val os: String,
+    val signPub: String,
+    val boxPub: String,
     val online: Boolean,
     val lastSeen: Long?,
     val pairedAt: Long,
@@ -116,29 +211,44 @@ data class WorkerReport(
     val detail: String?,
 )
 
-/** Super Agent 中枢：连接、设备、Worker、权限的唯一来源。 */
+/** Super Agent 中枢：身份、连接、设备、Worker、权限、提问、登录与 Team 的唯一来源。 */
 interface AgentHubApi {
-    val config: StateFlow<HubConfig?>
+    /** 本机身份。首次访问时生成并持久化，之后不变。 */
+    val identity: StateFlow<AgentIdentity>
+    /** 当前服务器（relay 基址），默认 [DEFAULT_SERVER_URL]。 */
+    val serverUrl: StateFlow<String>
     val connection: StateFlow<ConnState>
     val devices: StateFlow<List<AgentDevice>>
     /** 按 updatedAt 降序 */
     val workers: StateFlow<List<AgentWorker>>
     /** 按 at 升序 */
     val permissions: StateFlow<List<PendingPermission>>
+    /** Worker 的提问，按 at 升序 */
+    val asks: StateFlow<List<PendingAsk>>
     /** 伙伴派出的 Worker 的汇报 */
     val reports: SharedFlow<WorkerReport>
+
+    /** 服务器是否开放登录（/v2/health 的 login）；false 时不显示 Team 入口。 */
+    val loginAvailable: StateFlow<Boolean>
+    /** 已登录账号；null 表示未登录 */
+    val account: StateFlow<AgentAccount?>
+    /** 我所在的 Team；未登录时为空 */
+    val teams: StateFlow<List<AgentTeam>>
 
     /** 某个 Worker 的全部块，按 order 升序。 */
     fun blocks(workerId: String): Flow<List<WorkerBlock>>
 
-    /** 保存配置并（重新）连接。 */
-    suspend fun configure(relayUrl: String, ownerSecret: String)
+    /** 换服务器（高级设置）。已配对的设备属于旧服务器，会被清空。 */
+    suspend fun setServerUrl(url: String)
 
-    /** 用配对码批准一台新设备。 */
-    suspend fun claimPairCode(code: String): Result<AgentDevice>
+    /** 用二维码内容或 nion://pair 深链配对一台电脑。失败时是 [PairException]。 */
+    suspend fun pair(uri: String): Result<AgentDevice>
 
-    /** 删除设备（relay 侧吊销），本地连同其 Worker 一起删掉。 */
+    /** 删除设备（relay 侧解绑），本地连同其 Worker 一起删掉。 */
     suspend fun removeDevice(deviceId: String): Result<Unit>
+
+    /** 让设备重新识别本机 agent（device.detect）。 */
+    suspend fun detectAgents(deviceId: String)
 
     /** 在设备上开一个 Worker，立即返回 worker id（消息进发件箱，离线也能排队）。 */
     suspend fun spawn(deviceId: String, agent: String, cwd: String, title: String, prompt: String, origin: WorkerOrigin): String
@@ -149,6 +259,9 @@ interface AgentHubApi {
     /** 回答一次权限请求。 */
     suspend fun decide(workerId: String, requestId: String, optionId: String)
 
+    /** 回答一次提问；answers 为 null 表示拒绝回答。 */
+    suspend fun answer(workerId: String, requestId: String, answers: List<AskAnswer>?)
+
     /** 取消当前这一轮。 */
     suspend fun cancel(workerId: String)
 
@@ -157,6 +270,36 @@ interface AgentHubApi {
 
     /** 从列表里删除一个已结束（stopped / failed）的 Worker 及其块。 */
     suspend fun forget(workerId: String)
+
+    /** 登录页地址（在浏览器打开，完成后经 nion://agentauth 回到 App）。 */
+    fun loginUrl(provider: LoginProvider): String
+
+    /** 兑换 nion://agentauth 带回来的断言。 */
+    suspend fun redeemLogin(assertion: String): Result<AgentAccount>
+
+    /** 退出登录。 */
+    suspend fun logout()
+
+    /** 重新拉取我所在的 Team。 */
+    suspend fun refreshTeams(): Result<Unit>
+
+    /** 建 Team，我是 owner。 */
+    suspend fun createTeam(name: String): Result<AgentTeam>
+
+    /** 生成邀请链接（仅 owner）。 */
+    suspend fun createInvite(teamId: String): Result<TeamInvite>
+
+    /** 用邀请 token 加入 Team（来自 https://echonion.org/t/<token> 或 nion://team?token=）。 */
+    suspend fun joinTeam(token: String): Result<AgentTeam>
+
+    /** Team 成员列表。 */
+    suspend fun members(teamId: String): Result<List<TeamMember>>
+
+    /** 移除成员；移除自己即退出。 */
+    suspend fun removeMember(teamId: String, accountId: String): Result<Unit>
+
+    /** 解散 Team（仅 owner）。 */
+    suspend fun deleteTeam(teamId: String): Result<Unit>
 }
 
 /** 全局入口。NionApp.onCreate 里赋值。 */
