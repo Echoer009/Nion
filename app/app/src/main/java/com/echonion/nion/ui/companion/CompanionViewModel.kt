@@ -12,10 +12,15 @@ import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.AP
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
 import com.echonion.nion.NionApp
+import com.echonion.nion.agent.AgentHubRegistry
+import com.echonion.nion.agent.WorkerReport
+import com.echonion.nion.agent.WorkerState
 import com.echonion.nion.core
 import com.echonion.nion.ui.companion.sticker.StickerService
+import com.echonion.nion.ui.companion.tools.AgentTools
 import com.echonion.nion.ui.companion.tools.ToolExecutor
 import com.echonion.nion.ui.companion.tools.ToolResult
+import com.echonion.nion.ui.companion.tools.ToolRegistry
 import com.echonion.nion.ui.companion.tools.MemoryTool
 import com.echonion.nion.ui.companion.tools.DataType
 import com.echonion.nion.ui.companion.tools.ToolPhrasePool
@@ -23,6 +28,7 @@ import com.echonion.nion.preset.CharacterPreset
 import com.echonion.nion.preset.CharacterPresetInitializer
 import com.echonion.nion.util.HolidayUtils
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -289,6 +295,26 @@ class CompanionViewModel(
     var focusCompletionEnabled by mutableStateOf(true)
         private set
 
+    // ── Super Agent（伙伴当 Router） ──
+
+    /**
+     * Super Agent 总开关（settings 表 agent_enabled == "true"）。
+     *
+     * 控制两件事：是否把 agent_* 工具注入给 LLM、是否在系统提示词里追加 Router 说明。
+     * 关闭时两者都与引入该功能之前完全一致，保证 tools JSON 与提示词前缀的字节不变。
+     */
+    var agentEnabled by mutableStateOf(false)
+        private set
+
+    /** 还没转述给用户的 Worker 汇报（API 没配好 / 正在回复时先攒在这里） */
+    private val pendingWorkerReports = ArrayDeque<WorkerReport>()
+
+    /** Worker 汇报订阅任务：开启 Super Agent 后启动，hub 会在有订阅者时补发未处理的汇报 */
+    private var reportCollectorJob: Job? = null
+
+    /** 是否正在把 Worker 汇报转述进对话，防止并发发起两轮 Agent Loop */
+    private var flushingReports = false
+
     /**
      * 用户偏好列表 —— AI 记住的用户要求，每次对话都注入系统提示词。
      * 数据结构：JSONArray of {id, content, category, created_at}
@@ -425,6 +451,8 @@ class CompanionViewModel(
             loadStickers()
             isDataLoading = false
             Log.d("NionCompanion", "[init] 全部加载完成 → messages.size=${messages.size}, conversations.size=${conversationList.size}")
+            // 订阅时 hub 可能已补发过 Worker 汇报，此时聊天历史刚恢复完，把它们交给伙伴转述
+            flushWorkerReports()
         }
 
         // 安全超时：5 秒后如果 isInitialized 仍未变 true，强制初始化
@@ -528,6 +556,134 @@ class CompanionViewModel(
         } finally {
             isInitialized = true
         }
+
+        // 同步 Super Agent 开关：开启时才会注入 agent_* 工具、追加 Router 提示词、订阅 Worker 汇报
+        refreshAgentEnabled()
+    }
+
+    /**
+     * 重新读取 Super Agent 开关并同步到 [ToolRegistry]。
+     *
+     * 两个作用点：
+     * 1. [ToolRegistry.agentEnabled] 决定下一次请求的 tools JSON 是否包含 agent_* 工具；
+     * 2. 开启时启动 Worker 汇报订阅（hub 在有订阅者时会补发之前没送达的汇报，
+     *    所以"伙伴界面没开时"产生的汇报会在下次打开伙伴时被处理）。
+     *
+     * 每次发起对话前也会调用一次，保证用户在设置里刚切换的开关立刻生效。
+     */
+    private suspend fun refreshAgentEnabled() {
+        // settings 读取内部有互斥锁，切到 IO 线程避免阻塞主线程
+        val enabled = withContext(Dispatchers.IO) { AgentTools.isEnabled(core) }
+        agentEnabled = enabled
+        // 工具列表按这个开关增删；tools JSON 缓存以工具名为 key，开关切换不会复用错条目
+        ToolRegistry.agentEnabled = enabled
+        if (enabled) {
+            startWorkerReportCollector()
+            // 重新开启时把关闭期间攒下的汇报补上（队列保留，不清空）
+            viewModelScope.launch { flushWorkerReports() }
+        } else {
+            // 关闭后不再处理新的汇报，等用户重新开启再补
+            stopWorkerReportCollector()
+        }
+    }
+
+    /**
+     * 停止订阅 Worker 汇报流（Super Agent 被关闭时）。
+     * 已排队未转述的汇报保留在队列里，重新开启后会补上。
+     */
+    private fun stopWorkerReportCollector() {
+        reportCollectorJob?.cancel()
+        reportCollectorJob = null
+    }
+
+    /**
+     * 订阅 hub 的 Worker 汇报流。
+     *
+     * 只订阅一次（ViewModel 生命周期内保持）；汇报先入队，再交给独立的协程转述，
+     * 避免在 collect 里跑整轮 Agent Loop 而卡住 hub 的 emit 缓冲。
+     */
+    private fun startWorkerReportCollector() {
+        if (reportCollectorJob?.isActive == true) return
+        reportCollectorJob = viewModelScope.launch {
+            AgentHubRegistry.api.reports.collect { report ->
+                pendingWorkerReports.addLast(report)
+                launch { flushWorkerReports() }
+            }
+        }
+    }
+
+    /**
+     * 把排队的 Worker 汇报作为"系统事件"一条条交给伙伴，由伙伴用自己的语气转述。
+     *
+     * 事件以 role=user 的形式进 [conversationHistory]（不进 UI 消息列表，用户只看到伙伴的转述），
+     * 然后复用 [runAgentLoop]，伙伴可以顺手查 agent_workers / 设备信息再说话。
+     * 条件不满足时（正在回复、初始化未完成、API 未配置）直接返回，队列保留到下次触发。
+     */
+    private suspend fun flushWorkerReports() {
+        if (!agentEnabled) return
+        if (flushingReports || isLoading || isDataLoading) return
+        if (pendingWorkerReports.isEmpty()) return
+        // API 没配好就先攒着（用户配置好 API 后，下一次打开伙伴或发消息会再触发）
+        val provider = currentProvider ?: return
+        val key = apiKey ?: return
+        val model = modelName ?: return
+
+        flushingReports = true
+        isLoading = true
+        try {
+            while (pendingWorkerReports.isNotEmpty()) {
+                val report = pendingWorkerReports.removeFirst()
+                conversationHistory.add(JSONObject().apply {
+                    put("role", "user")
+                    put("content", buildWorkerReportEvent(report))
+                    // 事件不对应任何 UI 气泡，但仍打上内部标记，和普通消息同构
+                    put("_msg_id", "event_${UUID.randomUUID()}")
+                })
+                runAgentLoop(provider, key, model)
+            }
+        } finally {
+            isLoading = false
+            flushingReports = false
+            requestSave()
+        }
+    }
+
+    /**
+     * 把一条 Worker 汇报拼成交给伙伴的事件文本。
+     *
+     * @param report hub 发来的汇报（Worker 一轮结束时的状态 + summary / detail）
+     * @return 事件文本，结尾明确要求伙伴用自己语气简短转述
+     */
+    private fun buildWorkerReportEvent(report: WorkerReport): String = buildString {
+        append("【系统事件·Worker 汇报】你派出去的 Worker 有结果了，这不是用户在跟你说话。\n")
+        append("worker_id：").append(report.workerId).append('\n')
+        append("标题：").append(report.title).append('\n')
+        append("设备：").append(report.deviceName).append('\n')
+        append("agent：").append(report.agent).append('\n')
+        append("状态：").append(workerStateLabel(report.state)).append('\n')
+        if (!report.summary.isNullOrBlank()) {
+            append("最后一条消息：").append(report.summary.trim()).append('\n')
+        }
+        if (!report.detail.isNullOrBlank()) {
+            append("详情：").append(report.detail.trim()).append('\n')
+        }
+        append("请用你自己的语气，简短告诉用户：完成了什么 / 为什么失败 / 需不需要TA做什么。")
+        append("不要复述这段格式，也不要假装知道更多细节。")
+    }
+
+    /**
+     * Worker 状态转成给模型看的中文说明（协议里的 waiting 表示卡在权限请求上）。
+     *
+     * @param state Worker 状态枚举
+     * @return 中文说明
+     */
+    private fun workerStateLabel(state: WorkerState): String = when (state) {
+        WorkerState.STARTING -> "正在启动"
+        WorkerState.RUNNING -> "正在跑"
+        WorkerState.WAITING -> "卡在权限请求上（等用户去 Agent 页拍板）"
+        WorkerState.IDLE -> "这一轮结束了，等下一句话"
+        WorkerState.STOPPED -> "已停止"
+        WorkerState.FAILED -> "失败"
     }
 
     /**
@@ -1601,6 +1757,10 @@ class CompanionViewModel(
 
         Log.d(TAG, "[sendMessage] 启动 AgentLoop → msgCount=${messages.size}")
         viewModelScope.launch {
+            // 每次对话前同步 Super Agent 开关：工具列表和系统提示词都按它增删，
+            // 用户刚在设置里切换过也不用重启 App
+            refreshAgentEnabled()
+
             // 优先使用预编码缓存，未完成的在 IO 线程补编
             val encodedImages = if (imageUris.isNotEmpty()) {
                 imageUris.mapNotNull { uri ->
@@ -1647,6 +1807,8 @@ class CompanionViewModel(
             isLoading = false
             requestSave()
             Log.d(TAG, "[sendMessage] AgentLoop 结束 → msgCount=${messages.size}")
+            // 用户这一轮说完了，把攒着的 Worker 汇报交给伙伴接着转述
+            flushWorkerReports()
         }
     }
 
@@ -1743,6 +1905,11 @@ class CompanionViewModel(
                 }
             }
             "websearch" -> "正在搜索互联网..."
+            "agent_devices" -> "正在看有哪些设备..."
+            "agent_workers" -> "正在看 Worker 的进展..."
+            "agent_spawn" -> "正在派活给电脑..."
+            "agent_send" -> "正在给 Worker 传话..."
+            "agent_stop" -> "正在结束 Worker..."
             else -> "正在执行操作..."
         }
     }
@@ -1811,6 +1978,25 @@ class CompanionViewModel(
                 ?: ""
 
             when (toolName) {
+                // Super Agent 工具：hub 侧校验失败（设备/agent/cwd/worker 不对）时返回 {"error"}，
+                // 用失败话术展示，避免"操作完成"式的误导
+                "agent_devices", "agent_workers", "agent_spawn", "agent_send", "agent_stop" -> {
+                    if (resultJson.has("error")) {
+                        ToolPhrasePool.pick(companionStyle, "fail")
+                    } else {
+                        when (toolName) {
+                            "agent_devices" -> ToolPhrasePool.pick(companionStyle, "agent_devices")
+                            "agent_workers" -> ToolPhrasePool.pick(companionStyle, "agent_workers")
+                            "agent_spawn" -> ToolPhrasePool.pick(
+                                companionStyle,
+                                "agent_spawn",
+                                mapOf("name" to args.optString("title", "")),
+                            )
+                            "agent_send" -> ToolPhrasePool.pick(companionStyle, "agent_send")
+                            else -> ToolPhrasePool.pick(companionStyle, "agent_stop")
+                        }
+                    }
+                }
                 "query" -> {
                     // 统计查询结果数量
                     val count = if (resultJson.has("checklists")) resultJson.getJSONArray("checklists").length()
@@ -2191,6 +2377,8 @@ class CompanionViewModel(
             isLoading = false
             // 同 sendMessage，保留 tool 历史不删除
             requestSave()
+            // 这一轮结束，把攒着的 Worker 汇报交给伙伴转述
+            flushWorkerReports()
         }
     }
 
@@ -2349,6 +2537,12 @@ class CompanionViewModel(
             }
             // 注入表情包标签列表，让 AI 知道可以在回复中使用哪些表情
             append(buildStickerPrompt())
+            // Super Agent 开启时追加固定的 Router 说明（放在稳定前缀末尾、纯静态文本，
+            // 关闭时不拼接，提示词与引入该功能前逐字节一致）
+            if (agentEnabled) {
+                append("\n\n")
+                append(PromptDefaults.AGENT_ROUTER)
+            }
         }
         apiMessages.add(JSONObject().apply {
             put("role", "system")

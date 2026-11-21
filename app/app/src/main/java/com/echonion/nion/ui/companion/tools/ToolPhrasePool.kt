@@ -17,6 +17,8 @@ package com.echonion.nion.ui.companion.tools
  * - manage                          管理操作（设置循环等）
  * - remember                        记录用户偏好
  * - memory                          记忆用户信息
+ * - agent_devices / agent_workers / agent_spawn / agent_send / agent_stop
+ *                                   Super Agent 工具（看设备、看 Worker、派活、传话、停掉）
  * - fail                            操作失败兜底
  *
  * 数据按性别拆分到独立文件：

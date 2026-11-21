@@ -168,6 +168,42 @@ internal val femalePhrasePools: Map<String, Map<String, List<String>>> = mapOf(
             "能专注这么久已经很厉害了！",
             "没关系，回来的时候继续加油！",
         ),
+        // Super Agent：看设备 / 看 Worker / 派活 / 传话 / 停掉
+        "agent_devices" to listOf(
+            "我看看都有哪些设备~",
+            "设备清单拿到啦！",
+            "查一下能用的电脑~",
+            "让我看看哪台在线！",
+            "设备们都在吗~",
+        ),
+        "agent_workers" to listOf(
+            "看看它们在忙什么~",
+            "Worker 的最新情况来啦！",
+            "我盯着呢，马上告诉你~",
+            "查一下进度！",
+            "看看手头有哪些活的~",
+        ),
+        "agent_spawn" to listOf(
+            "「{name}」已经派出去了！",
+            "派给电脑啦，等它开工~",
+            "「{name}」交给它了！",
+            "收到，已经派人去了~",
+            "「{name}」开工！",
+        ),
+        "agent_send" to listOf(
+            "话带到了~",
+            "已经转告它了！",
+            "发过去啦~",
+            "补一句给它！",
+            "它收到啦~",
+        ),
+        "agent_stop" to listOf(
+            "叫停了~",
+            "已经停了！",
+            "让它收手了~",
+            "收到，停掉！",
+            "停啦~",
+        ),
     ),
 
     // ── 温柔姐姐 ─────────────────────────────────────────────────
@@ -326,6 +362,42 @@ internal val femalePhrasePools: Map<String, Map<String, List<String>>> = mapOf(
             "能专注这么久已经很棒了",
             "没关系，下次继续就好",
         ),
+        // Super Agent：看设备 / 看 Worker / 派活 / 传话 / 停掉
+        "agent_devices" to listOf(
+            "我看一下有哪些设备",
+            "设备清单我查一下哦",
+            "让我看看能用的电脑",
+            "嗯，我确认一下设备",
+            "先看看设备在不在哦",
+        ),
+        "agent_workers" to listOf(
+            "我看一下它们的进展",
+            "Worker 的情况我查一下哦",
+            "让我看看进度",
+            "嗯，我确认一下手头的活",
+            "稍等，我看看它们的状态",
+        ),
+        "agent_spawn" to listOf(
+            "「{name}」已经交给它了",
+            "派给它了，等消息就好",
+            "好，「{name}」我派过去了",
+            "已经安排好了哦",
+            "「{name}」交给电脑了",
+        ),
+        "agent_send" to listOf(
+            "话我带到了",
+            "已经转告它了哦",
+            "发过去啦",
+            "嗯，补给它了",
+            "它知道了",
+        ),
+        "agent_stop" to listOf(
+            "已经停下了",
+            "好，让它停了",
+            "停掉了哦",
+            "嗯，叫停了",
+            "已经结束了",
+        ),
     ),
 
     // ── 沉稳御姐 ─────────────────────────────────────────────────
@@ -483,6 +555,42 @@ internal val femalePhrasePools: Map<String, Map<String, List<String>>> = mapOf(
             "专注了这么久，还不错",
             "中途休息也可以，不用勉强",
             "没关系，有始有终最好，但也不必苛求",
+        ),
+        // Super Agent：看设备 / 看 Worker / 派活 / 传话 / 停掉
+        "agent_devices" to listOf(
+            "看一下设备",
+            "设备清单在这个",
+            "我确认一下可用设备",
+            "嗯，先看设备",
+            "设备状态查到",
+        ),
+        "agent_workers" to listOf(
+            "看看进度",
+            "Worker 情况如下",
+            "我查一下它们在做什么",
+            "嗯，确认一下状态",
+            "进度在这儿",
+        ),
+        "agent_spawn" to listOf(
+            "「{name}」已派出",
+            "交给它了",
+            "已安排，等结果",
+            "「{name}」已派人",
+            "派出去了",
+        ),
+        "agent_send" to listOf(
+            "已转达",
+            "话已带到",
+            "发出去了",
+            "补上了",
+            "它收到了",
+        ),
+        "agent_stop" to listOf(
+            "已停止",
+            "停了",
+            "已叫停",
+            "结束了",
+            "收到，已停",
         ),
     ),
 )
