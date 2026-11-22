@@ -42,7 +42,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -359,6 +361,20 @@ fun UnderlineSelector(
 }
 
 /**
+ * 输入框文字样式：bodyLarge，行高固定、不按字形裁剪。
+ *
+ * 默认会按首末行字形的上下伸裁掉行距，中文、拼音和 emoji 的伸量不同，打字时高度就会差一两个像素来回跳。
+ *
+ * @param color 文字颜色
+ */
+@Composable
+fun composerTextStyle(color: Color): TextStyle =
+    MaterialTheme.typography.bodyLarge.copy(
+        color = color,
+        lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None),
+    )
+
+/**
  * 对话输入栏 —— 与伙伴聊天的输入框同款：24dp 圆角、2dp 描边（聚焦主色）、
  * 无底色文本框 + 右侧发送图标（可发时主色）。
  *
@@ -387,14 +403,14 @@ fun AgentChatInput(
         shape = RoundedCornerShape(24.dp),
         color = scheme.primaryContainer.copy(alpha = if (focused) NionAlpha.BG_HIGHLIGHT else 0f),
         border = BorderStroke(2.dp, if (focused) scheme.primary else scheme.outline),
-        modifier = Modifier
-            .fillMaxWidth()
-            // 提问出现/提交时输入框整体向上长高/缩回
-            .animateContentSize(spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow)),
+        modifier = Modifier.fillMaxWidth(),
     ) {
       Column {
-        if (ask != null) {
-            AskQuestionsSection(state = ask, onSubmit = onAskSubmit)
+        // 弹簧只作用在提问区：提问出现/提交时输入框向上长高/缩回；打字引起的高度变化不走动画，否则会抖
+        Box(Modifier.animateContentSize(spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow))) {
+            if (ask != null) {
+                AskQuestionsSection(state = ask, onSubmit = onAskSubmit)
+            }
         }
         Row(
             modifier = Modifier
@@ -409,7 +425,7 @@ fun AgentChatInput(
                     .weight(1f)
                     .padding(vertical = 10.dp)
                     .onFocusChanged { focused = it.isFocused },
-                textStyle = MaterialTheme.typography.bodyLarge.copy(color = scheme.onSurface),
+                textStyle = composerTextStyle(scheme.onSurface),
                 maxLines = 4,
                 enabled = enabled,
                 decorationBox = { inner ->

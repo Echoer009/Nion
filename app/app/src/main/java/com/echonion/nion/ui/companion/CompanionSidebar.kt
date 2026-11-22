@@ -2179,12 +2179,11 @@ private fun ChatInputBar(
                 else
                     MaterialTheme.colorScheme.outline,
             ),
-            modifier = Modifier
-                .fillMaxWidth()
-                // 提问出现/提交时输入框整体向上长高/缩回
-                .animateContentSize(spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow)),
+            modifier = Modifier.fillMaxWidth(),
         ) {
             Column {
+              // 弹簧只作用在提问区 / 命令补全区：它们出现消失时输入框向上长高/缩回；打字引起的高度变化不走动画，否则会抖
+              Column(Modifier.animateContentSize(spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow))) {
                 // 伙伴的提问：与斜杠命令补全同一位置（二者不会同时出现）
                 if (ask != null) {
                     AskQuestionsSection(state = ask, onSubmit = onAskSubmit)
@@ -2232,6 +2231,7 @@ private fun ChatInputBar(
                         color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
                     )
                 }
+              } // 提问区 + 命令补全区闭合
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2266,9 +2266,7 @@ private fun ChatInputBar(
                         // focusRequester 让补全命令点击后能请求焦点，光标由 LaunchedEffect 置末尾
                         .focusRequester(focusRequester)
                         .onFocusChanged { focusState.value = it.isFocused },
-                    textStyle = MaterialTheme.typography.bodyLarge.copy(
-                        color = MaterialTheme.colorScheme.onSurface,
-                    ),
+                    textStyle = com.echonion.nion.ui.agent.composerTextStyle(MaterialTheme.colorScheme.onSurface),
                     maxLines = 3,
                     enabled = !isLoading,
                     decorationBox = { innerTextField ->
