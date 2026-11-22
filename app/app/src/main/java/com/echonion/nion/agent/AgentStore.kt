@@ -80,20 +80,38 @@ class AgentStore(context: Context) :
                 "with_box INTEGER NOT NULL DEFAULT 0)",
         )
         db.execSQL("CREATE TABLE inbox_state(k TEXT PRIMARY KEY, v INTEGER NOT NULL)")
+        createMeshApprovals(db)
     }
 
     /**
-     * 升级库 —— 2 → 3 补列保留数据；v1 的 owner 密钥/配对码库直接丢弃重建（v1 从未发布给用户）。
+     * 建设备间审批表（只存 DEVICE_OP：SETTING 审批挂在内存里的协程上，重启后无人可接）。
+     *
+     * @param db 可写库
+     */
+    private fun createMeshApprovals(db: SQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE mesh_approvals(" +
+                "id TEXT PRIMARY KEY, from_device TEXT NOT NULL, target_device TEXT NOT NULL, " +
+                "via_worker TEXT NOT NULL, via_agent TEXT NOT NULL, via_title TEXT NOT NULL, " +
+                "title TEXT NOT NULL, detail TEXT, at_ms INTEGER NOT NULL)",
+        )
+    }
+
+    /**
+     * 升级库 —— 2 → 3 补列、3 → 4 加审批表，都保留数据；v1 的 owner 密钥/配对码库直接丢弃重建（v1 从未发布给用户）。
      *
      * @param db 可写库
      * @param oldVersion 旧版本号
      * @param newVersion 新版本号
      */
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // 2 → 3 只加列：保留配对、Worker 与发件箱（删表会让手机忘掉仍信任它的设备）
-        if (oldVersion == 2) {
-            db.execSQL("ALTER TABLE workers ADD COLUMN origin_device TEXT")
-            db.execSQL("ALTER TABLE workers ADD COLUMN origin_worker TEXT")
+        // 只加列 / 加表：保留配对、Worker 与发件箱（删表会让手机忘掉仍信任它的设备）
+        if (oldVersion >= 2) {
+            if (oldVersion == 2) {
+                db.execSQL("ALTER TABLE workers ADD COLUMN origin_device TEXT")
+                db.execSQL("ALTER TABLE workers ADD COLUMN origin_worker TEXT")
+            }
+            createMeshApprovals(db)
             return
         }
         // 1 是 v1 协议（owner 密钥）的库，与 v2 不兼容，整库重建
@@ -105,6 +123,7 @@ class AgentStore(context: Context) :
         db.execSQL("DROP TABLE IF EXISTS asks")
         db.execSQL("DROP TABLE IF EXISTS outbox")
         db.execSQL("DROP TABLE IF EXISTS inbox_state")
+        db.execSQL("DROP TABLE IF EXISTS mesh_approvals")
         onCreate(db)
     }
 
@@ -152,6 +171,7 @@ class AgentStore(context: Context) :
             db.delete("asks", null, null)
             db.delete("outbox", null, null)
             db.delete("inbox_state", null, null)
+            db.delete("mesh_approvals", null, null)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -721,6 +741,75 @@ class AgentStore(context: Context) :
      */
     fun deletePermissionsOfWorker(workerId: String) {
         writableDatabase.delete("permissions", "worker_id=?", arrayOf(workerId))
+    }
+
+    // ------------------------------------------------------------------ 设备间审批
+
+    /**
+     * 读出全部待拍板的设备间请求（DEVICE_OP）。
+     *
+     * @return 按到达时间升序
+     */
+    fun meshApprovals(): List<MeshApproval> =
+        readableDatabase.rawQuery(
+            "SELECT id, from_device, target_device, via_worker, via_agent, via_title, title, detail, at_ms " +
+                "FROM mesh_approvals ORDER BY at_ms ASC",
+            null,
+        ).use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    add(
+                        MeshApproval(
+                            id = c.getString(0),
+                            kind = MeshApprovalKind.DEVICE_OP,
+                            fromDeviceId = c.getString(1),
+                            targetDeviceId = c.getString(2),
+                            via = MeshVia(worker = c.getString(3), agent = c.getString(4), title = c.getString(5)),
+                            title = c.getString(6),
+                            detail = c.stringOrNull(7),
+                            at = c.getLong(8),
+                        ),
+                    )
+                }
+            }
+        }
+
+    /**
+     * 写入一条设备间请求（只应传 DEVICE_OP）。
+     *
+     * @param approval 审批
+     */
+    fun upsertMeshApproval(approval: MeshApproval) {
+        val values = ContentValues().apply {
+            put("id", approval.id)
+            put("from_device", approval.fromDeviceId)
+            put("target_device", approval.targetDeviceId)
+            put("via_worker", approval.via.worker)
+            put("via_agent", approval.via.agent)
+            put("via_title", approval.via.title)
+            put("title", approval.title)
+            put("detail", approval.detail)
+            put("at_ms", approval.at)
+        }
+        writableDatabase.insertWithOnConflict("mesh_approvals", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    /**
+     * 删除一条设备间请求（已回答）。
+     *
+     * @param id 审批 id
+     */
+    fun deleteMeshApproval(id: String) {
+        writableDatabase.delete("mesh_approvals", "id=?", arrayOf(id))
+    }
+
+    /**
+     * 删除涉及某台设备的设备间请求（设备删除 / 解绑后）。
+     *
+     * @param deviceId 设备 id（发起方或目标方）
+     */
+    fun deleteMeshApprovalsOfDevice(deviceId: String) {
+        writableDatabase.delete("mesh_approvals", "from_device=? OR target_device=?", arrayOf(deviceId, deviceId))
     }
 
     // ------------------------------------------------------------------ 提问

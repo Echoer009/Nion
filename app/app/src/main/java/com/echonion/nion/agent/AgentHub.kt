@@ -220,6 +220,10 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
         _workers.value = store.workers()
         _permissions.value = store.permissions()
         _asks.value = store.asks()
+        // 设备端等审批最多 10 分钟，超时按拒绝（协议 §7.6）：更早的卡片已经没人在等，删掉不再显示
+        val (alive, expired) = store.meshApprovals().partition { it.at > System.currentTimeMillis() - MESH_APPROVAL_WAIT_MS }
+        expired.forEach { store.deleteMeshApproval(it.id) }
+        _meshApprovals.value = alive
         _blocksVersion.update { it + 1 }
         syncService()
     }
@@ -774,6 +778,7 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
             detail = AgentProtocol.meshApprovalDetail(parsed.op),
             at = if (parsed.at > 0) parsed.at else System.currentTimeMillis(),
         )
+        store.upsertMeshApproval(approval)
         _meshApprovals.update { it + approval }
         AgentNotifications.showMeshApproval(app, approval)
     }
@@ -806,6 +811,7 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
      */
     private fun forgetMeshDevice(deviceId: String) {
         meshSessionAllowed.removeIf { it.first == deviceId }
+        store.deleteMeshApprovalsOfDevice(deviceId)
         val dropped = _meshApprovals.value.filter {
             it.fromDeviceId == deviceId || it.targetDeviceId == deviceId
         }
@@ -1582,10 +1588,13 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
             meshSessionAllowed += approval.fromDeviceId to approval.via.worker
         }
         when (approval.kind) {
-            MeshApprovalKind.DEVICE_OP -> enqueue(
-                approval.targetDeviceId,
-                AgentProtocol.encodeMeshApprovalDecide(approvalId, allow = decision != MeshDecision.DENY),
-            )
+            MeshApprovalKind.DEVICE_OP -> {
+                store.deleteMeshApproval(approvalId)
+                enqueue(
+                    approval.targetDeviceId,
+                    AgentProtocol.encodeMeshApprovalDecide(approvalId, allow = decision != MeshDecision.DENY),
+                )
+            }
             MeshApprovalKind.SETTING -> meshApprovalWaiters[approvalId]?.complete(decision)
         }
     }
@@ -1760,6 +1769,9 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
 
     private companion object {
         const val TAG = "AgentHub"
+
+        /** 设备端等一次设备间审批的上限（协议 §7.6），超时后设备按拒绝处理 */
+        const val MESH_APPROVAL_WAIT_MS = 10 * 60_000L
 
         /** runSession 的返回值：网络错误/连不上（非 WebSocket 关闭码） */
         const val NETWORK_ERROR = -1
