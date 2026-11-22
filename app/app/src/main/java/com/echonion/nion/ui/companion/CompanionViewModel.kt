@@ -1908,6 +1908,7 @@ class CompanionViewModel(
                 }
             }
             "websearch" -> "正在搜索互联网..."
+            "webfetch" -> "正在读网页..."
             "agent_devices" -> "正在看有哪些设备..."
             "agent_workers" -> "正在看 Worker 的进展..."
             "agent_spawn" -> "正在派活给电脑..."
@@ -2037,11 +2038,14 @@ class CompanionViewModel(
                 }
                 "settings" -> ToolPhrasePool.pick(companionStyle, "settings")
                 "websearch" -> {
-                    // websearch 工具根据搜索结果数量选取话术
+                    // websearch 工具根据搜索结果数量选取话术；没配置搜索服务时直接说明
                     val count = resultJson.optJSONArray("results")?.length() ?: 0
                     val subKey = if (count > 0) "search_results" else "search_empty"
-                    ToolPhrasePool.pick(companionStyle, subKey, mapOf("count" to count.toString()))
+                    if (resultJson.optBoolean("needs_setup")) "联网搜索还没配置"
+                    else if (resultJson.has("error")) "搜索出错了"
+                    else ToolPhrasePool.pick(companionStyle, subKey, mapOf("count" to count.toString()))
                 }
+                "webfetch" -> if (resultJson.has("error")) "没读到这个网页" else "读完了"
                 "ask_user" -> if (resultJson.optBoolean("cancelled", false)) "先不问了" else "收到你的回答"
                 else -> ToolPhrasePool.pick(companionStyle, "create_generic")
             }

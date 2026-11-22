@@ -741,6 +741,14 @@ private fun ProfileContent(
 
         Spacer(modifier = Modifier.height(24.dp))
 
+        SectionHeader("联网搜索")
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        ProfileWebSearchSettings(viewModel = viewModel)
+
+        Spacer(modifier = Modifier.height(24.dp))
+
         // ══════════════════════════════════════════════════════════════
         // Phone Agent 配置 —— 功能暂未成熟，注释禁用
         // ══════════════════════════════════════════════════════════════

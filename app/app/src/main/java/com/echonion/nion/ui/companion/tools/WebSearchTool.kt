@@ -4,35 +4,10 @@ import org.json.JSONObject
 import uniffi.nion_core.NionCore
 
 /**
- * 网页搜索工具 —— 通过 Bing 搜索互联网，获取最新信息。
+ * 网页搜索工具 —— 用用户在「联网搜索」里配置的搜索服务（默认 DeepSeek）查互联网。
  *
- * 此工具为只读工具，不修改任何本地数据，不触发 UI 刷新。
- * 搜索结果（标题、URL、摘要）以 JSON 格式回传给 LLM，由 LLM 综合分析后回复用户。
- *
- * 重要约束：Bing 对中文查询存在字典模式 bug（搜索"拼多多"会返回"拼"的字典释义），
- * 所有 URL 参数组合均无法关闭此 bug，因此搜索词必须使用英文。
- *
- * LLM 应在以下场景调用此工具：
- * - 用户询问实时事件、最新新闻
- * - 需要查询天气以外的外部知识（天气已有专门的 query entity_type=weather）
- * - 需要验证某个事实或获取最新数据
- *
- * 不需要搜索的场景（LLM 应直接回答）：
- * - 通用知识问答（如"什么是量子力学"）
- * - 数学计算、翻译等
- * - 关于用户本地任务/清单/分组的操作
- *
- * 返回 JSON 格式：
- * ```json
- * {
- *   "results": [
- *     {"title": "页面标题", "url": "https://...", "snippet": "摘要..."},
- *     ...
- *   ],
- *   "count": 5,
- *   "query": "search query"
- * }
- * ```
+ * 只读，不触发 UI 刷新。结果（标题、链接、摘要，部分服务商带长摘要和日期）以 JSON 回给模型；
+ * 没配置搜索服务时返回 `needs_setup`，由伙伴转告用户去设置。
  */
 object WebSearchTool : Tool {
 
@@ -42,9 +17,9 @@ object WebSearchTool : Tool {
 
     override val description =
         "搜索互联网获取最新信息。当用户询问实时事件、新闻、或需要查询外部知识时使用。" +
-            "返回搜索结果的标题、链接和摘要，由你综合分析后回复用户。" +
-            "【必须遵守】搜索词只能使用英文。无论用户用什么语言提问，你必须将关键词翻译成英文后再搜索。" +
-            "绝对不要在搜索词中使用中文、日文、韩文等非拉丁字符，否则搜索将失败。" +
+            "返回搜索结果的标题、链接和摘要，由你综合分析后回复用户；需要细读某个结果时用 webfetch 读全文。" +
+            "搜索词用和话题最匹配的语言，中文话题直接用中文。" +
+            "如果结果里有 needs_setup，告诉用户去伙伴资料页的「联网搜索」配置搜索服务。" +
             "通用知识和数学计算不需要搜索。天气查询请使用 query 工具（entity_type=weather）。"
 
     /** 参数 Schema：只需一个搜索关键词 */
@@ -54,7 +29,7 @@ object WebSearchTool : Tool {
         "properties": {
             "query": {
                 "type": "string",
-                "description": "搜索关键词，必须使用英文，将中文话题翻译为英文后再搜索"
+                "description": "搜索关键词，不超过 128 个字符"
             }
         },
         "required": ["query"]
@@ -64,19 +39,54 @@ object WebSearchTool : Tool {
     override fun parametersSchema(): JSONObject = JSONObject(schema)
 
     /**
-     * 执行搜索。
-     *
-     * 从参数中提取搜索关键词，调用 [WebSearchService] 执行搜索，
-     * 返回搜索结果 JSON 供 LLM 分析。
+     * 执行搜索：取出关键词交给 [WebSearchService.search]。
      *
      * @param params 包含 query 字段的参数对象
-     * @param core NionCore 单例（此工具不使用 core，但接口要求传入）
+     * @param core 用于读取搜索配置
      * @return 搜索结果 JSON 字符串
      */
-    override suspend fun execute(params: JSONObject, core: NionCore): String {
-        val query = params.optString("query", "").takeIf { it.isNotEmpty() }
-            ?: return """{"error":"搜索关键词不能为空","results":[],"count":0,"query":""}"""
+    override suspend fun execute(params: JSONObject, core: NionCore): String =
+        WebSearchService.search(core, params.getString("query"))
+}
 
-        return WebSearchService.search(query)
+/**
+ * 网页阅读工具 —— 读取一个网页的正文（Markdown 或纯文本），用于细读搜索结果或用户给的链接。
+ *
+ * 只读，不触发 UI 刷新。正文最多 20000 字符。
+ */
+object WebFetchTool : Tool {
+
+    override val name = "webfetch"
+
+    override val affectsData = emptySet<DataType>()
+
+    override val description =
+        "读取一个网页的正文。用户发来链接、或搜索结果的摘要不够回答问题时使用。" +
+            "返回网页标题和正文，由你提炼后回复用户，不要整段照搬。"
+
+    /** 参数 Schema：一个 http/https 地址 */
+    private val schema = """
+    {
+        "type": "object",
+        "properties": {
+            "url": {
+                "type": "string",
+                "description": "要读取的网页地址，以 http:// 或 https:// 开头"
+            }
+        },
+        "required": ["url"]
     }
+    """.trimIndent()
+
+    override fun parametersSchema(): JSONObject = JSONObject(schema)
+
+    /**
+     * 执行抓取：取出地址交给 [WebSearchService.fetch]。
+     *
+     * @param params 包含 url 字段的参数对象
+     * @param core 用于读取搜索配置
+     * @return `{url,title,content}` 或带 error 的 JSON 字符串
+     */
+    override suspend fun execute(params: JSONObject, core: NionCore): String =
+        WebSearchService.fetch(core, params.getString("url"))
 }
