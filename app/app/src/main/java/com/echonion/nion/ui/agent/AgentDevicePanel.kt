@@ -140,7 +140,7 @@ fun AgentDevicePanel(
             ) {
                 item(key = "all") {
                     DrawerItem(
-                        icon = LucideIcons.SquareTerminal,
+                        icon = LucideIcons.Sparkle,
                         name = "全部",
                         subtitle = when (connection) {
                             ConnState.ONLINE -> if (workers.isEmpty()) "服务器在线" else "服务器在线 · ${workers.size}个Worker"

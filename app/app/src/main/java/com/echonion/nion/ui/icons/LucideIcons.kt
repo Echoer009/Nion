@@ -112,6 +112,8 @@ val Cloud: ImageVector by lazy { buildLucide("Cloud", listOf("M17.5,19H9a7,7 0 1
 
 /** lucide:square-terminal */
 val SquareTerminal: ImageVector by lazy { buildLucide("SquareTerminal", listOf("m7,11l2,-2l-2,-2", "M11,13h4", "M5,3H19A2,2 0 0,1 21,5V19A2,2 0 0,1 19,21H5A2,2 0 0,1 3,19V5A2,2 0 0,1 5,3Z")) }
+/** 单颗四角星（Lucide sparkle）：Agent tab；与「记忆」用的 Sparkles 区分开 */
+val Sparkle: ImageVector by lazy { buildLucide("Sparkle", listOf("M11.017,2.814a1,1 0 0,1 1.966,0l1.051,5.558a2,2 0 0,0 1.594,1.594l5.558,1.051a1,1 0 0,1 0,1.966l-5.558,1.051a2,2 0 0,0 -1.594,1.594l-1.051,5.558a1,1 0 0,1 -1.966,0l-1.051,-5.558a2,2 0 0,0 -1.594,-1.594l-5.558,-1.051a1,1 0 0,1 0,-1.966l5.558,-1.051a2,2 0 0,0 1.594,-1.594Z")) }
 
 
 /** lucide:monitor */

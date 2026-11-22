@@ -86,7 +86,7 @@ val bottomNavItems = listOf(
     BottomNavItem("schedule", "日程", LucideIcons.Calendar),
     BottomNavItem("pomodoro", "专注", LucideIcons.Timer),
     BottomNavItem("music", "音乐", LucideIcons.Music),
-    BottomNavItem("agent", "Agent", LucideIcons.SquareTerminal),
+    BottomNavItem("agent", "Agent", LucideIcons.Sparkle),
     BottomNavItem("settings", "设置", LucideIcons.Settings),
 )
 
