@@ -113,6 +113,23 @@ object SettingsRegistry {
             .flatMap { deviceItems(it) }
 
     /**
+     * 设备上的 agent 只能看、只能改 `device.` 开头的设置项（协议 §7.6）。
+     *
+     * @param id 设置项 id
+     * @return true 表示属于设备类设置
+     */
+    fun isDeviceSetting(id: String): Boolean = id.startsWith(DEVICE_PREFIX)
+
+    /**
+     * 设备设置项所属的设备 id（确认卡片要写清是哪台设备）。
+     *
+     * @param id 设置项 id，形如 `device.<设备 id>.<字段>`
+     * @return 设备 id；不是合法的设备设置项时返回 null
+     */
+    fun deviceIdOf(id: String): String? =
+        if (isDeviceSetting(id)) splitDeviceId(id)?.first else null
+
+    /**
      * 读一项设置的当前值。
      *
      * @param core 读设置

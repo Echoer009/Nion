@@ -121,6 +121,38 @@ object AgentNotifications {
     }
 
     /**
+     * 弹出一条设备间请求 / 设置修改的审批通知（协议 §7.6）。
+     *
+     * 和权限请求同一渠道、同一风格：标题是一句话说明，正文是命令原文、路径等详情。
+     *
+     * @param context 任意 Context
+     * @param approval 待拍板的设备间请求
+     */
+    fun showMeshApproval(context: Context, approval: MeshApproval) {
+        val body = approval.detail?.takeIf { it.isNotBlank() } ?: "点开选择允许或拒绝"
+        val notification = NotificationCompat.Builder(context, CHANNEL_PERMISSION)
+            .setSmallIcon(R.drawable.ic_launcher)
+            .setContentTitle(approval.title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(openAppIntent(context, meshId(approval.id)))
+            .build()
+        manager(context).notify(meshId(approval.id), notification)
+    }
+
+    /**
+     * 撤掉一条设备间审批通知（已拍板、涉及设备被删除或换服务器）。
+     *
+     * @param context 任意 Context
+     * @param approvalId 审批 id
+     */
+    fun cancelMeshApproval(context: Context, approvalId: String) {
+        manager(context).cancel(meshId(approvalId))
+    }
+
+    /**
      * 构造"点通知打开 App"的 PendingIntent，点击后 App 直接进 Agent 页。
      *
      * @param context 任意 Context
@@ -160,6 +192,15 @@ object AgentNotifications {
      */
     private fun askId(workerId: String, requestId: String): Int =
         ("agent_ask/$workerId/$requestId").hashCode() and 0x7FFFFFFF
+
+    /**
+     * 设备间审批通知的稳定 id —— 同一个审批始终一条通知。
+     *
+     * @param approvalId 审批 id
+     * @return 通知 id
+     */
+    private fun meshId(approvalId: String): Int =
+        ("agent_mesh/$approvalId").hashCode() and 0x7FFFFFFF
 
     /**
      * 取通知管理器。

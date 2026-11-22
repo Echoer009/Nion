@@ -209,6 +209,9 @@ enum class WorkerState { STARTING, RUNNING, WAITING, IDLE, STOPPED, FAILED }
 /** Worker 是谁开的：用户在 Agent 页手动开，还是伙伴（Router）派的。 */
 enum class WorkerOrigin { USER, ROUTER }
 
+/** 经 agent.ask 开的 Worker 的发起者：哪台设备上的哪个 Worker（协议 worker.state.origin）。 */
+data class WorkerRequester(val deviceId: String, val workerId: String)
+
 /** 一个 Worker（中间那一栏的一张卡）。 */
 data class AgentWorker(
     val id: String,
@@ -222,6 +225,8 @@ data class AgentWorker(
     /** 失败原因等 */
     val detail: String?,
     val origin: WorkerOrigin,
+    /** 别的设备上的 agent 经 agent.ask 开的才有 */
+    val requestedBy: WorkerRequester?,
     val createdAt: Long,
     val updatedAt: Long,
 )
@@ -254,6 +259,61 @@ data class PendingPermission(
     val at: Long,
 )
 
+/**
+ * 设备上的 agent 在发起请求时的身份（协议 via）：发起方设备上的哪个 Worker。
+ *
+ * @property worker 发起方设备上的 Worker id
+ * @property agent agent id（如 omp）
+ * @property title 那个 Worker 的标题
+ */
+data class MeshVia(val worker: String, val agent: String, val title: String)
+
+/** 设备间审批的种类：别的设备要在这台设备上动手（mesh.approval），或设备上的 agent 要改设置（settings.request 的确认项）。 */
+enum class MeshApprovalKind { DEVICE_OP, SETTING }
+
+/**
+ * 一条等你拍板的设备间请求，显示在 Agent 页「待你拍板」里，同时发系统通知。
+ *
+ * @property id 审批 id（mesh.approval 的 approval；设置确认由手机自己生成）
+ * @property kind 种类
+ * @property fromDeviceId 发起请求的设备
+ * @property targetDeviceId 要被操作的设备（SETTING 时为设置项所属设备）
+ * @property via 发起方 Worker
+ * @property title 一句话，例如「MacBook 上的 omp 想在 VPS 执行命令」
+ * @property detail 命令原文、路径与大小、设置项「旧值 → 新值」与理由等
+ */
+data class MeshApproval(
+    val id: String,
+    val kind: MeshApprovalKind,
+    val fromDeviceId: String,
+    val targetDeviceId: String,
+    val via: MeshVia,
+    val title: String,
+    val detail: String?,
+    val at: Long,
+)
+
+/** 对设备间请求的回答。ALLOW_SESSION：同一个发起 Worker 之后的同类请求自动放行，Worker 结束即失效。 */
+enum class MeshDecision { ALLOW, ALLOW_SESSION, DENY }
+
+/**
+ * 设备上 agent 的设置请求（settings.request），由 [AgentHubRegistry.settingsHandler] 执行。
+ *
+ * @property deviceId 发起请求的设备
+ * @property action list / get / set
+ * @property id 设置项 id（只认 `device.` 开头）
+ * @property value 新值（JSON 值原样）
+ * @property reason agent 给的理由
+ */
+data class DeviceSettingsRequest(
+    val deviceId: String,
+    val via: MeshVia,
+    val action: String,
+    val id: String?,
+    val value: Any?,
+    val reason: String?,
+)
+
 /** 伙伴派出的 Worker 一轮结束（idle / failed）时发给伙伴的汇报。 */
 data class WorkerReport(
     val workerId: String,
@@ -279,6 +339,8 @@ interface AgentHubApi {
     val permissions: StateFlow<List<PendingPermission>>
     /** Worker 的提问，按 at 升序 */
     val asks: StateFlow<List<PendingAsk>>
+    /** 设备间请求与设备 agent 设置确认，按 at 升序 */
+    val meshApprovals: StateFlow<List<MeshApproval>>
     /** 伙伴派出的 Worker 的汇报 */
     val reports: SharedFlow<WorkerReport>
 
@@ -343,6 +405,19 @@ interface AgentHubApi {
     /** 从列表里删除一个已结束（stopped / failed）的 Worker 及其块。 */
     suspend fun forget(workerId: String)
 
+    /** 回答一条 [MeshApproval]。DEVICE_OP 回 mesh.approval.decide；SETTING 唤醒等它的 [confirmForDevice]。 */
+    suspend fun decideMesh(approvalId: String, decision: MeshDecision)
+
+    /**
+     * 设备上的 agent 要改一项确认级设置：生成一条 SETTING 审批并挂起到用户回答。
+     * 同一 (deviceId, via.worker) 点过「本次会话都允许」时直接返回 ALLOW。全局「模型改设置无需确认」由调用方先判。
+     *
+     * @param targetDeviceId 设置项所属设备
+     * @param title 一句话说明，例如「把 VPS 的开放范围从 只开放工作目录 改成 整台电脑」
+     * @param detail 理由等
+     */
+    suspend fun confirmForDevice(deviceId: String, via: MeshVia, targetDeviceId: String, title: String, detail: String?): MeshDecision
+
     /** 登录页地址（在浏览器打开，完成后经 nion://agentauth 回到 App）。 */
     fun loginUrl(provider: LoginProvider): String
 
@@ -377,4 +452,10 @@ interface AgentHubApi {
 /** 全局入口。NionApp.onCreate 里赋值。 */
 object AgentHubRegistry {
     lateinit var api: AgentHubApi
+
+    /**
+     * 执行设备 agent 的设置请求，返回结果 JSON（即伙伴 settings 工具的返回值）。
+     * 由伙伴设置工具一侧在 NionApp.onCreate 注册；中枢收到 settings.request 时调用，结果原样回 settings.result。
+     */
+    lateinit var settingsHandler: suspend (DeviceSettingsRequest) -> org.json.JSONObject
 }

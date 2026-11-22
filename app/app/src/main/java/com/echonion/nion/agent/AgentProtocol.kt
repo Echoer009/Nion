@@ -112,6 +112,42 @@ data class BlockEvent(
 data class DeviceInfoMsg(val name: String, val os: String, val info: DeviceInfo)
 
 /**
+ * 解析后的 `mesh.approval`（协议 §7.6）：别的设备请求在目标设备上动手，等手机审批。
+ *
+ * @property approval 审批 id，回答时原样带回
+ * @property from 发起请求的设备
+ * @property via 发起方设备上的那个 Worker
+ * @property op 原请求去掉 `req` 与 `via`（fs.write 的 data 换成 size）
+ * @property at 请求时间（Unix 毫秒）
+ */
+data class MeshApprovalMsg(
+    val approval: String,
+    val from: String,
+    val via: MeshVia,
+    val op: Map<String, Any?>,
+    val at: Long,
+)
+
+/**
+ * 解析后的 `settings.request`（协议 §7.6）：设备上的 agent 经 MCP 查看或修改设置。
+ *
+ * @property req 请求 id，回答时原样带回
+ * @property action list / get / set
+ * @property id 设置项 id（只认 `device.` 开头）
+ * @property value 新值（JSON 值原样）
+ * @property reason agent 给的理由
+ * @property via 发起方设备上的那个 Worker
+ */
+data class SettingsRequestMsg(
+    val req: String,
+    val action: String,
+    val id: String?,
+    val value: Any?,
+    val reason: String?,
+    val via: MeshVia,
+)
+
+/**
  * 投递确认器 —— 保证 relay 的重复投递不重复处理，并把 ack 做成累计语义（协议 §6.3 第 2、3 条）。
  *
  * relay 按 seq 顺序投递，因此「已处理的最大 seq」就代表 seq 及之前的全部消息都已处理：
@@ -161,6 +197,9 @@ object AgentProtocol {
 
     /** 关闭码：被同身份新连接顶掉，不自动重连 */
     const val CLOSE_REPLACED = 4409
+
+    /** 设备间审批卡片里 prompt 摘录的最大字数 */
+    private const val MESH_DETAIL_MAX = 300
 
     /**
      * 解码 relay 发来的信封帧。
@@ -286,6 +325,112 @@ object AgentProtocol {
                 agentOverrides = msg.arr("agent_overrides").orEmpty().mapNotNull { parseAgentOverride(it) },
             ),
         )
+    }
+
+    /**
+     * 解析发起方 Worker（协议 §7.6 的 `via`）。
+     *
+     * @param value 原始 JSON 值
+     * @return 发起方；缺 worker 或 agent 时返回 null
+     */
+    fun parseVia(value: Any?): MeshVia? {
+        val map = value.asStringMap() ?: return null
+        return MeshVia(
+            worker = map.str("worker") ?: return null,
+            agent = map.str("agent") ?: return null,
+            title = map.str("title") ?: "",
+        )
+    }
+
+    /**
+     * 解析 `worker.state.origin`（协议 §7.2）：这个 Worker 是别的设备上哪个 Worker 开的。
+     *
+     * @param value 原始 JSON 值
+     * @return 发起者；没有该字段、缺 device 或 worker 时返回 null
+     */
+    fun parseWorkerRequester(value: Any?): WorkerRequester? {
+        val map = value.asStringMap() ?: return null
+        return WorkerRequester(
+            deviceId = map.str("device") ?: return null,
+            workerId = map.str("worker") ?: return null,
+        )
+    }
+
+    /**
+     * 解析 `mesh.approval`（协议 §7.6）。
+     *
+     * @param msg 业务消息
+     * @return 解析结果；缺 approval / from / via / op.type 时返回 null
+     */
+    fun parseMeshApproval(msg: Map<String, Any?>): MeshApprovalMsg? {
+        val op = msg.obj("op") ?: return null
+        if (op.str("type") == null) return null
+        return MeshApprovalMsg(
+            approval = msg.str("approval") ?: return null,
+            from = msg.str("from") ?: return null,
+            via = parseVia(msg.obj("via")) ?: return null,
+            op = op,
+            at = msg.long("at") ?: 0L,
+        )
+    }
+
+    /**
+     * 解析 `settings.request`（协议 §7.6）。
+     *
+     * @param from 消息来源设备（即发起请求的设备）
+     * @param msg 业务消息
+     * @return 解析结果；缺 req / action / via 时返回 null
+     */
+    fun parseSettingsRequest(from: String, msg: Map<String, Any?>): SettingsRequestMsg? = SettingsRequestMsg(
+        req = msg.str("req") ?: return null,
+        action = msg.str("action") ?: return null,
+        id = msg.str("id"),
+        value = msg["value"],
+        reason = msg.str("reason"),
+        via = parseVia(msg.obj("via")) ?: return null,
+    )
+
+    /**
+     * 设备间审批卡片的一句话：「<来源设备名> 上的 <agent> 想在 <目标设备名> 执行命令 / 写文件 / 开 Worker」。
+     *
+     * @param fromName 发起设备名
+     * @param via 发起方 Worker
+     * @param targetName 目标设备名
+     * @param op 原始操作（`mesh.approval.op`）
+     * @return 标题
+     */
+    fun meshApprovalTitle(fromName: String, via: MeshVia, targetName: String, op: Map<String, Any?>): String {
+        val action = when (op.str("type")) {
+            "shell.exec" -> "执行命令"
+            "fs.write" -> "写文件"
+            else -> "开 Worker"
+        }
+        return "$fromName 上的 ${via.agent} 想在 $targetName $action"
+    }
+
+    /**
+     * 设备间审批卡片的详情：命令原文与工作目录、路径与大小、agent 与 prompt 摘录。
+     *
+     * @param op 原始操作（`mesh.approval.op`）
+     * @return 详情；缺字段时尽量拼出已有部分
+     */
+    fun meshApprovalDetail(op: Map<String, Any?>): String = when (op.str("type")) {
+        "shell.exec" -> {
+            val command = op.str("command").orEmpty()
+            val cwd = op.str("cwd").orEmpty()
+            if (cwd.isBlank()) command else "$command\n\n工作目录：$cwd"
+        }
+        "fs.write" -> {
+            val path = op.str("path").orEmpty()
+            val size = op.long("size") ?: 0L
+            "$path（$size 字节）"
+        }
+        else -> {
+            val agent = op.str("agent").orEmpty()
+            val cwd = op.str("cwd").orEmpty()
+            val prompt = op.str("prompt").orEmpty().take(MESH_DETAIL_MAX)
+            if (cwd.isBlank()) "agent：$agent\n$prompt" else "agent：$agent\n工作目录：$cwd\n$prompt"
+        }
     }
 
     /**
@@ -422,6 +567,43 @@ object AgentProtocol {
             "custom" to answer.custom,
         )
     }
+
+    /**
+     * 编 `mesh.roster` 请求（协议 §7.6）：把手机签好的设备名单发给一台设备。
+     *
+     * @param roster `b64(payload_json).b64(sig)` 形式的名单
+     * @return 业务消息
+     */
+    fun encodeMeshRoster(roster: String): Map<String, Any?> = mapOf(
+        "type" to "mesh.roster",
+        "roster" to roster,
+    )
+
+    /**
+     * 编 `mesh.approval.decide` 请求（协议 §7.6）：回答一次设备间审批。
+     *
+     * @param approval 审批 id（来自 `mesh.approval`）
+     * @param allow true 才允许目标设备执行
+     * @return 业务消息
+     */
+    fun encodeMeshApprovalDecide(approval: String, allow: Boolean): Map<String, Any?> = mapOf(
+        "type" to "mesh.approval.decide",
+        "approval" to approval,
+        "allow" to allow,
+    )
+
+    /**
+     * 编 `settings.result` 请求（协议 §7.6）：把设置请求的执行结果回给设备。
+     *
+     * @param req 设备发来的请求 id
+     * @param result 伙伴 settings 工具返回的 JSON 对象原样
+     * @return 业务消息
+     */
+    fun encodeSettingsResult(req: String, result: Any?): Map<String, Any?> = mapOf(
+        "type" to "settings.result",
+        "req" to req,
+        "result" to result,
+    )
 
     /**
      * 编 `fs.list` 请求（协议 §7.4）。

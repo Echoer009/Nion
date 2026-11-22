@@ -8,8 +8,10 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsTopHeight
@@ -326,6 +328,11 @@ fun NionApp() {
                     // padding(innerPadding) 之后 ⇒ 只覆盖状态栏与底部导航栏之间的内容区。
                     modifier = Modifier
                         .padding(innerPadding)
+                        // 键盘：窗口不平移（adjustResize），内容区底边直接停在键盘上沿。
+                        // 先扣掉底部导航栏已占的高度，避免键盘上方多出一截空白；
+                        // 子页面再写 imePadding 也不会重复（这里已消费掉 IME inset）
+                        .consumeWindowInsets(innerPadding)
+                        .imePadding()
                         .background(Brush.verticalGradient(listOf(immersiveTop, immersiveBottom))),
                     leftPanel = { onDrag, onDragStopped, modifier ->
                         // 播放页沉浸时音源面板随取色染色（与导航栏同一套配色）

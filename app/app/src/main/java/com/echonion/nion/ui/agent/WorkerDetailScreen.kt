@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -90,9 +89,12 @@ fun WorkerDetailScreen(
     val blocks by blocksFlow.collectAsState(initial = emptyList())
     val permissions by hub.permissions.collectAsState()
     val asks by hub.asks.collectAsState()
+    val meshApprovals by hub.meshApprovals.collectAsState()
 
     // 本 Worker 的待审批请求，固定在输入框上方
     val workerPermissions = permissions.filter { it.workerId == worker.id }
+    // 本 Worker 发起的设备间请求（Worker id 全局唯一，via.worker 就是它）
+    val workerMesh = meshApprovals.filter { it.via.worker == worker.id }
     // 本 Worker 正在等你回答的提问（同一时刻只会有一个），题目嵌进输入框
     val pendingAsk = asks.firstOrNull { it.workerId == worker.id }
     val askState = pendingAsk?.let { rememberAskState(it.requestId, it.questions) }
@@ -199,8 +201,7 @@ fun WorkerDetailScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(MaterialTheme.colorScheme.background)
-                    // 键盘弹出时把输入框顶上去（edge-to-edge 下必须自己吃 IME inset）
-                    .imePadding()
+                    // 键盘由 NionApp 根部统一让位（adjustResize + imePadding），这里不再垫
                     .padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -213,6 +214,14 @@ fun WorkerDetailScreen(
                         onDecide = { option ->
                             runAction { hub.decide(worker.id, permission.requestId, option.optionId) }
                         },
+                    )
+                }
+                // 这个 Worker 发起的设备间请求（它的 agent 要在别的设备上动手）：同样贴住输入框
+                workerMesh.forEach { approval ->
+                    MeshApprovalCard(
+                        approval = approval,
+                        fromDeviceName = deviceName,
+                        onDecide = { decision -> runAction { hub.decideMesh(approval.id, decision) } },
                     )
                 }
 

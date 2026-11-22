@@ -10,9 +10,11 @@ mod ask;
 mod config;
 mod hub;
 mod identity;
+mod mcp;
 mod mesh;
 mod pair;
 mod pairpage;
+mod peer;
 mod process;
 mod qr;
 mod registry;
@@ -62,6 +64,8 @@ enum Cmd {
     Uninstall,
     /// 打印身份、配对状态与识别到的 agent
     Status,
+    /// MCP stdio 服务（daemon 给 agent 子进程挂的那个，不手动运行）
+    Mcp,
 }
 
 fn main() -> Result<()> {
@@ -77,6 +81,7 @@ fn main() -> Result<()> {
             Cmd::Install { relay } => service::install(relay.as_deref()),
             Cmd::Uninstall => service::uninstall(),
             Cmd::Status => service::status().await,
+            Cmd::Mcp => mcp::stdio(),
         }
     })
 }
@@ -101,7 +106,13 @@ async fn run_daemon() -> Result<()> {
     let ctx = Arc::new(Ctx::new(cfg, store, identity, wake_tx));
     let hub = Arc::new(Hub::new(ctx.clone()));
 
-    // 上次没跑完的 Worker：能恢复的等下次发言恢复会话，不能恢复的标 failed。
+    // 给 agent 用的本机 MCP 桥（§8.4）：随机端口 + 随机 token，只在内存里。
+    match mcp::serve_bridge(ctx.clone(), hub.clone()).await {
+        Ok(bridge) => ctx.set_mcp(bridge),
+        Err(e) => eprintln!("[daemon] 起 MCP 桥失败，agent 将拿不到 nion_* 工具：{e:#}"),
+    }
+
+    // 上次没跑完的 Worker：能恢复的等下次会话时恢复，不能恢复的标 failed。
     if let Err(e) = hub.restore().await {
         eprintln!("[daemon] 恢复上次的 Worker 失败：{e:#}");
     }

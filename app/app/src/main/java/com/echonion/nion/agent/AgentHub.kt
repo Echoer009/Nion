@@ -111,6 +111,19 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     private val _asks = MutableStateFlow<List<PendingAsk>>(emptyList())
     override val asks: StateFlow<List<PendingAsk>> = _asks.asStateFlow()
 
+    /** 设备间请求与设置确认；只在内存里（重启即失效，协议 §7.6） */
+    private val _meshApprovals = MutableStateFlow<List<MeshApproval>>(emptyList())
+    override val meshApprovals: StateFlow<List<MeshApproval>> = _meshApprovals.asStateFlow()
+
+    /** 等用户拍板的设置请求：审批 id → 结果（[confirmForDevice] 挂起在它上面） */
+    private val meshApprovalWaiters = ConcurrentHashMap<String, CompletableDeferred<MeshDecision>>()
+
+    /** 点过「本次会话都允许」的 (发起设备, 发起方 Worker)，那个 Worker 结束即移除（协议 §7.6） */
+    private val meshSessionAllowed = ConcurrentHashMap.newKeySet<Pair<String, String>>()
+
+    /** 上次签发名单的 issued_at，保证每份新名单都更大（协议 §7.6） */
+    private var rosterIssuedAt = 0L
+
     /** 伙伴派出的 Worker 汇报；没有订阅者时汇报留在库里，订阅开始后补发 */
     private val _reports = MutableSharedFlow<WorkerReport>(extraBufferCapacity = 32)
     override val reports: SharedFlow<WorkerReport> = _reports.asSharedFlow()
@@ -201,6 +214,7 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     private suspend fun loadInitialState() = withContext(Dispatchers.IO) {
         inbox = InboxTracker(store.readCounter(COUNTER_MAX_SEQ))
         sendSeq = store.readCounter(COUNTER_SEND_ID)
+        rosterIssuedAt = store.readCounter(COUNTER_ROSTER_AT)
         _serverUrl.value = store.readServerUrl()
         _devices.value = store.devices()
         _workers.value = store.workers()
@@ -402,6 +416,8 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
                 _connection.value = ConnState.ONLINE
                 // user 的 hello 带设备列表，是 relay 侧的权威绑定关系
                 frame.devices?.let { reconcileDevices(it) }
+                // 连上 relay 后对每台设备补发一次当前名单（协议 §7.6）
+                issueRoster()
                 flushOutbox()
             }
             is ServerFrame.Accepted -> {
@@ -441,6 +457,7 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
             val summary = remote[local.id]
             if (summary == null) {
                 store.deleteDevice(local.id)
+                forgetMeshDevice(local.id)
                 continue
             }
             if (summary.signPub != local.signPub) {
@@ -521,8 +538,12 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     private suspend fun handleMessage(from: String, msg: Map<String, Any?>) {
         when (msg.str("type")) {
             "device.info" -> {
-                store.setDeviceInfo(from, AgentProtocol.parseDeviceInfoMsg(msg))
+                val previous = store.device(from)?.info
+                val message = AgentProtocol.parseDeviceInfoMsg(msg)
+                store.setDeviceInfo(from, message)
                 reloadDevices()
+                // 改名 / 换系统要重签名单，设备才知道该用哪个名字（协议 §7.6）
+                if (previous?.name != message.name || previous?.os != message.os) issueRoster()
             }
             "worker.state" -> handleWorkerState(from, msg)
             "worker.event" -> handleWorkerEvent(from, msg)
@@ -530,6 +551,9 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
             "worker.permission_resolved" -> handlePermissionResolved(msg)
             "worker.ask" -> handleAsk(from, msg)
             "worker.ask_resolved" -> handleAskResolved(msg)
+            "mesh.approval" -> handleMeshApproval(from, msg)
+            // 确认卡片可能要等用户很久，不能占住投递消费协程（它还要 ack 后续投递）
+            "settings.request" -> scope.launch { handleSettingsRequest(from, msg) }
             "fs.list_result", "fs.read_result", "fs.write_result", "shell.exec_result", "op.error" ->
                 completePendingReply(msg)
             else -> Log.d(TAG, "忽略未知消息类型：${msg.str("type")}")
@@ -557,6 +581,8 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
         val state = AgentProtocol.parseWorkerState(msg.str("state")) ?: return
         val at = msg.long("at") ?: System.currentTimeMillis()
         val prev = store.worker(workerId)
+        // 经 agent.ask 开的 Worker 会带 origin，手机据此标注来源（协议 §7.2）
+        val requestedBy = AgentProtocol.parseWorkerRequester(msg.obj("origin"))
         if (prev == null) {
             // 手机重装后 daemon 仍在汇报：用 deliver 的 from 兜底建卡
             store.insertWorker(
@@ -568,6 +594,7 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
                 state = state,
                 origin = WorkerOrigin.USER,
                 at = at,
+                requestedBy = requestedBy,
             )
         } else {
             store.updateWorkerState(
@@ -579,8 +606,11 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
                 summary = msg.str("summary"),
                 detail = msg.str("detail"),
                 at = at,
+                requestedBy = requestedBy,
             )
         }
+        // 发起方 Worker 结束了，它的「本次会话都允许」随即失效（协议 §7.6）
+        if (state == WorkerState.STOPPED) dropMeshSessionAllowance(prev?.deviceId ?: from, workerId)
         // 伙伴派的 Worker 结算（进入 idle/failed）→ 持久化一条汇报，等伙伴界面订阅时补发
         val origin = prev?.origin ?: WorkerOrigin.USER
         val settled = state == WorkerState.IDLE || state == WorkerState.FAILED
@@ -703,6 +733,136 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
             at = System.currentTimeMillis(),
         )
         return true
+    }
+
+    // -------------------------------------------------------- 设备之间（§7.6）
+
+    /**
+     * 设备名：优先 `device.info` 里的名字，还没上报时用 id。
+     *
+     * @param deviceId 设备 id
+     * @return 展示用名字
+     */
+    private fun deviceName(deviceId: String): String = store.device(deviceId)?.info?.name ?: deviceId
+
+    /**
+     * 处理 `mesh.approval`：那个发起方 Worker 有会话级放行就直接回 allow，否则落一张审批卡并发通知。
+     *
+     * @param target 要执行操作的设备（deliver 的 from）
+     * @param msg 业务消息
+     */
+    private suspend fun handleMeshApproval(target: String, msg: Map<String, Any?>) {
+        val parsed = AgentProtocol.parseMeshApproval(msg) ?: return
+        // 发起设备已被删除：这张审批没有任何人能执行，丢掉（协议 §7.6）
+        if (store.device(parsed.from) == null) return
+        if (parsed.from to parsed.via.worker in meshSessionAllowed) {
+            enqueue(target, AgentProtocol.encodeMeshApprovalDecide(parsed.approval, allow = true))
+            return
+        }
+        val approval = MeshApproval(
+            id = parsed.approval,
+            kind = MeshApprovalKind.DEVICE_OP,
+            fromDeviceId = parsed.from,
+            targetDeviceId = target,
+            via = parsed.via,
+            title = AgentProtocol.meshApprovalTitle(
+                deviceName(parsed.from),
+                parsed.via,
+                deviceName(target),
+                parsed.op,
+            ),
+            detail = AgentProtocol.meshApprovalDetail(parsed.op),
+            at = if (parsed.at > 0) parsed.at else System.currentTimeMillis(),
+        )
+        _meshApprovals.update { it + approval }
+        AgentNotifications.showMeshApproval(app, approval)
+    }
+
+    /**
+     * 执行设备上的 agent 发来的设置请求（协议 §7.6），把结果原样回 `settings.result`。
+     *
+     * @param from 发起请求的设备
+     * @param msg 业务消息
+     */
+    private suspend fun handleSettingsRequest(from: String, msg: Map<String, Any?>) {
+        val request = AgentProtocol.parseSettingsRequest(from, msg) ?: return
+        val result = AgentHubRegistry.settingsHandler(
+            DeviceSettingsRequest(
+                deviceId = from,
+                via = request.via,
+                action = request.action,
+                id = request.id,
+                value = request.value,
+                reason = request.reason,
+            ),
+        )
+        enqueue(from, AgentProtocol.encodeSettingsResult(request.req, AgentJson.parse(result.toString())))
+    }
+
+    /**
+     * 清掉涉及某台设备的审批与它的 Worker 的会话级放行（设备删除 / 解绑后，协议 §7.6）。
+     *
+     * @param deviceId 被删除的设备
+     */
+    private fun forgetMeshDevice(deviceId: String) {
+        meshSessionAllowed.removeIf { it.first == deviceId }
+        val dropped = _meshApprovals.value.filter {
+            it.fromDeviceId == deviceId || it.targetDeviceId == deviceId
+        }
+        if (dropped.isEmpty()) return
+        _meshApprovals.update { list ->
+            list.filterNot { it.fromDeviceId == deviceId || it.targetDeviceId == deviceId }
+        }
+        for (approval in dropped) {
+            AgentNotifications.cancelMeshApproval(app, approval.id)
+            // 设置请求还挂着的，按拒绝结算，别让它永远等着
+            meshApprovalWaiters.remove(approval.id)?.complete(MeshDecision.DENY)
+        }
+    }
+
+    /**
+     * 丢掉某个发起方 Worker 的会话级放行（它停止了或被忘了，协议 §7.6）。
+     *
+     * @param deviceId 发起方所在设备
+     * @param workerId 发起方 Worker id
+     */
+    private fun dropMeshSessionAllowance(deviceId: String, workerId: String) {
+        meshSessionAllowed.remove(deviceId to workerId)
+    }
+
+    /**
+     * 按当前已配对设备重签一份名单并发给每台设备（协议 §7.6）：配对成功、删除设备、改名后与每次连上 relay 后调用。
+     *
+     * 设备名 / 系统取自 `device.info`，还没上报时名字回退成 id、系统为空串。
+     */
+    private suspend fun issueRoster() {
+        val paired = store.devices()
+        if (paired.isEmpty()) return
+        val key = identityReady.await()
+        val boxSigs = store.deviceBoxSigs()
+        val issuedAt = maxOf(System.currentTimeMillis(), rosterIssuedAt + 1)
+        rosterIssuedAt = issuedAt
+        store.writeCounter(COUNTER_ROSTER_AT, issuedAt)
+        val roster = AgentCrypto.signRoster(
+            key,
+            RosterPayload(
+                v = 1,
+                user = key.id,
+                userSignPub = key.signPub,
+                issuedAt = issuedAt,
+                devices = paired.map { device ->
+                    RosterDevice(
+                        id = device.id,
+                        name = device.info?.name?.takeIf { it.isNotBlank() } ?: device.id,
+                        os = device.info?.os.orEmpty(),
+                        signPub = device.signPub,
+                        boxPub = device.boxPub,
+                        boxSig = boxSigs.getValue(device.id),
+                    )
+                },
+            ),
+        )
+        for (device in paired) enqueue(device.id, AgentProtocol.encodeMeshRoster(roster))
     }
 
     // ------------------------------------------------------------ 发件箱
@@ -1029,6 +1189,12 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
         _workers.value = emptyList()
         _permissions.value = emptyList()
         _asks.value = emptyList()
+        _meshApprovals.value.forEach { AgentNotifications.cancelMeshApproval(app, it.id) }
+        meshApprovalWaiters.values.forEach { it.complete(MeshDecision.DENY) }
+        meshApprovalWaiters.clear()
+        meshSessionAllowed.clear()
+        _meshApprovals.value = emptyList()
+        rosterIssuedAt = 0
         _account.value = null
         _teams.value = emptyList()
         inbox.reset()
@@ -1070,6 +1236,8 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
         reloadDevices()
         // 带 box 的 pair.confirm：设备用它自己的 box 私钥试解，只认 pair_secret 对得上的那条
         enqueue(summary.id, AgentPairing.confirmMessage(link, Build.MODEL), withBox = true)
+        // 新设备入网：名单里要加上它，并用它刚给的 sign 公钥让其他设备认识它（协议 §7.6）
+        issueRoster()
         Result.success(
             store.device(summary.id)
                 ?: AgentDevice(
@@ -1120,6 +1288,9 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
             reloadPermissions()
             reloadAsks()
             _blocksVersion.update { it + 1 }
+            forgetMeshDevice(deviceId)
+            // 名单少了一台设备，剩下的都要重签一份（协议 §7.6）
+            issueRoster()
         }
     }
 
@@ -1371,6 +1542,7 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
             AgentNotifications.cancelAsk(app, it.workerId, it.requestId)
         }
         store.deleteAsksOfWorker(workerId)
+        dropMeshSessionAllowance(worker.deviceId, workerId)
         reloadWorkers()
         reloadPermissions()
         reloadAsks()
@@ -1385,11 +1557,78 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
         store.asks().filter { it.workerId == workerId }.forEach {
             AgentNotifications.cancelAsk(app, it.workerId, it.requestId)
         }
+        store.worker(workerId)?.let { dropMeshSessionAllowance(it.deviceId, workerId) }
         store.deleteWorker(workerId)
         reloadWorkers()
         reloadPermissions()
         reloadAsks()
         _blocksVersion.update { it + 1 }
+    }
+
+    /**
+     * 回答一条设备间审批（协议 §7.6）。
+     *
+     * DEVICE_OP 把 allow 回给目标设备；SETTING 唤醒等它的 [confirmForDevice]。
+     * 「本次会话都允许」按 (发起设备, 发起方 Worker) 记在内存里，那个 Worker 结束即失效。
+     *
+     * @param approvalId 审批 id
+     * @param decision 允许 / 本次会话都允许 / 拒绝
+     */
+    override suspend fun decideMesh(approvalId: String, decision: MeshDecision) = withContext(Dispatchers.IO) {
+        val approval = _meshApprovals.value.firstOrNull { it.id == approvalId } ?: return@withContext
+        _meshApprovals.update { list -> list.filterNot { it.id == approvalId } }
+        AgentNotifications.cancelMeshApproval(app, approvalId)
+        if (decision == MeshDecision.ALLOW_SESSION) {
+            meshSessionAllowed += approval.fromDeviceId to approval.via.worker
+        }
+        when (approval.kind) {
+            MeshApprovalKind.DEVICE_OP -> enqueue(
+                approval.targetDeviceId,
+                AgentProtocol.encodeMeshApprovalDecide(approvalId, allow = decision != MeshDecision.DENY),
+            )
+            MeshApprovalKind.SETTING -> meshApprovalWaiters[approvalId]?.complete(decision)
+        }
+    }
+
+    /**
+     * 设备上的 agent 要改一项确认级设置：生成一张 SETTING 审批卡挂起，等用户 [decideMesh]（协议 §7.6）。
+     *
+     * 同一 (deviceId, via.worker) 点过「本次会话都允许」时直接返回 ALLOW；卡片与通知的撤除由 [decideMesh] 负责。
+     *
+     * @param deviceId 发起请求的设备
+     * @param via 发起方 Worker
+     * @param targetDeviceId 设置项所属设备
+     * @param title 一句话说明
+     * @param detail 理由等
+     * @return 用户的决定
+     */
+    override suspend fun confirmForDevice(
+        deviceId: String,
+        via: MeshVia,
+        targetDeviceId: String,
+        title: String,
+        detail: String?,
+    ): MeshDecision = withContext(Dispatchers.IO) {
+        if (deviceId to via.worker in meshSessionAllowed) return@withContext MeshDecision.ALLOW
+        val approval = MeshApproval(
+            id = "a_" + UUID.randomUUID().toString().replace("-", ""),
+            kind = MeshApprovalKind.SETTING,
+            fromDeviceId = deviceId,
+            targetDeviceId = targetDeviceId,
+            via = via,
+            title = title,
+            detail = detail,
+            at = System.currentTimeMillis(),
+        )
+        val waiter = CompletableDeferred<MeshDecision>()
+        meshApprovalWaiters[approval.id] = waiter
+        _meshApprovals.update { it + approval }
+        AgentNotifications.showMeshApproval(app, approval)
+        try {
+            waiter.await()
+        } finally {
+            meshApprovalWaiters.remove(approval.id)
+        }
     }
 
     /**

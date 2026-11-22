@@ -50,6 +50,8 @@ class AgentStore(context: Context) :
             "CREATE TABLE workers(" +
                 "id TEXT PRIMARY KEY, device_id TEXT NOT NULL, agent TEXT NOT NULL, cwd TEXT NOT NULL, " +
                 "title TEXT NOT NULL, state TEXT NOT NULL, summary TEXT, detail TEXT, origin TEXT NOT NULL, " +
+                // origin_device / origin_worker：经 agent.ask 开的 Worker 是别的设备上哪个 Worker 开的（协议 §7.6）
+                "origin_device TEXT, origin_worker TEXT, " +
                 "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, " +
                 // last_n：该 Worker 已应用的最大事件序号，按 (worker, n) 去重
                 "last_n INTEGER NOT NULL DEFAULT 0, " +
@@ -81,13 +83,20 @@ class AgentStore(context: Context) :
     }
 
     /**
-     * 升级库 —— v1 的 owner 密钥/配对码库直接丢弃重建（v1 从未发布给用户）。
+     * 升级库 —— 2 → 3 补列保留数据；v1 的 owner 密钥/配对码库直接丢弃重建（v1 从未发布给用户）。
      *
      * @param db 可写库
      * @param oldVersion 旧版本号
      * @param newVersion 新版本号
      */
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        // 2 → 3 只加列：保留配对、Worker 与发件箱（删表会让手机忘掉仍信任它的设备）
+        if (oldVersion == 2) {
+            db.execSQL("ALTER TABLE workers ADD COLUMN origin_device TEXT")
+            db.execSQL("ALTER TABLE workers ADD COLUMN origin_worker TEXT")
+            return
+        }
+        // 1 是 v1 协议（owner 密钥）的库，与 v2 不兼容，整库重建
         db.execSQL("DROP TABLE IF EXISTS config")
         db.execSQL("DROP TABLE IF EXISTS devices")
         db.execSQL("DROP TABLE IF EXISTS workers")
@@ -205,6 +214,16 @@ class AgentStore(context: Context) :
         ).use { c -> if (c.moveToFirst()) readDevice(c) else null }
 
     /**
+     * 读出每台设备的 box 背书（签发名单时用，协议 §7.6）。
+     *
+     * @return 设备 id → box_sig（b64）
+     */
+    fun deviceBoxSigs(): Map<String, String> =
+        readableDatabase.rawQuery("SELECT id, box_sig FROM devices", null).use { c ->
+            buildMap { while (c.moveToNext()) put(c.getString(0), c.getString(1)) }
+        }
+
+    /**
      * 写入/更新一台设备的信任公钥与在线状态（保留已有的 info 列）。
      *
      * @param summary relay 给的设备摘要
@@ -300,7 +319,8 @@ class AgentStore(context: Context) :
      */
     fun workers(): List<AgentWorker> =
         readableDatabase.rawQuery(
-            "SELECT id, device_id, agent, cwd, title, state, summary, detail, origin, created_at, updated_at " +
+            "SELECT id, device_id, agent, cwd, title, state, summary, detail, origin, created_at, updated_at, " +
+                "origin_device, origin_worker " +
                 "FROM workers ORDER BY updated_at DESC",
             null,
         ).use { c -> buildList { while (c.moveToNext()) add(readWorker(c)) } }
@@ -313,7 +333,8 @@ class AgentStore(context: Context) :
      */
     fun worker(workerId: String): AgentWorker? =
         readableDatabase.rawQuery(
-            "SELECT id, device_id, agent, cwd, title, state, summary, detail, origin, created_at, updated_at " +
+            "SELECT id, device_id, agent, cwd, title, state, summary, detail, origin, created_at, updated_at, " +
+                "origin_device, origin_worker " +
                 "FROM workers WHERE id=?",
             arrayOf(workerId),
         ).use { c -> if (c.moveToFirst()) readWorker(c) else null }
@@ -329,6 +350,7 @@ class AgentStore(context: Context) :
      * @param state 初始状态
      * @param origin 用户手开还是伙伴派
      * @param at 创建时间
+     * @param requestedBy 经 agent.ask 开的 Worker 的发起者（哪台设备上哪个 Worker），没有为 null
      */
     fun insertWorker(
         workerId: String,
@@ -339,6 +361,7 @@ class AgentStore(context: Context) :
         state: WorkerState,
         origin: WorkerOrigin,
         at: Long,
+        requestedBy: WorkerRequester? = null,
     ) {
         val values = ContentValues().apply {
             put("id", workerId)
@@ -348,6 +371,10 @@ class AgentStore(context: Context) :
             put("title", title)
             put("state", AgentProtocol.workerStateName(state))
             put("origin", origin.name)
+            requestedBy?.let {
+                put("origin_device", it.deviceId)
+                put("origin_worker", it.workerId)
+            }
             put("created_at", at)
             put("updated_at", at)
         }
@@ -366,6 +393,7 @@ class AgentStore(context: Context) :
      * @param summary 本轮结束时的摘要（仅 idle 有）
      * @param detail 失败原因等
      * @param at 状态变更时间
+     * @param requestedBy 经 agent.ask 开的 Worker 的发起者；null 表示这次上报没带，保留原值
      */
     fun updateWorkerState(
         workerId: String,
@@ -376,6 +404,7 @@ class AgentStore(context: Context) :
         summary: String?,
         detail: String?,
         at: Long,
+        requestedBy: WorkerRequester? = null,
     ) {
         val values = ContentValues().apply {
             put("agent", agent)
@@ -384,6 +413,10 @@ class AgentStore(context: Context) :
             put("state", AgentProtocol.workerStateName(state))
             put("summary", summary)
             put("detail", detail)
+            requestedBy?.let {
+                put("origin_device", it.deviceId)
+                put("origin_worker", it.workerId)
+            }
             put("updated_at", at)
         }
         writableDatabase.update("workers", values, "id=?", arrayOf(workerId))
@@ -497,6 +530,9 @@ class AgentStore(context: Context) :
         summary = c.stringOrNull(6),
         detail = c.stringOrNull(7),
         origin = if (c.getString(8) == WorkerOrigin.ROUTER.name) WorkerOrigin.ROUTER else WorkerOrigin.USER,
+        requestedBy = c.stringOrNull(11)?.let { device ->
+            WorkerRequester(deviceId = device, workerId = c.getString(12))
+        },
         createdAt = c.getLong(9),
         updatedAt = c.getLong(10),
     )
@@ -946,7 +982,7 @@ class AgentStore(context: Context) :
 
     private companion object {
         const val DB_NAME = "nion_agent.db"
-        const val VERSION = 2
+        const val VERSION = 3
         const val KEY_SERVER_URL = "server_url"
     }
 }
@@ -976,3 +1012,8 @@ internal const val COUNTER_MAX_SEQ = "max_seq"
  * 已用过的最大发送 id 在 inbox_state 里的 key —— 保证发送序号只增不减。
  */
 internal const val COUNTER_SEND_ID = "send_id"
+
+/**
+ * 上次签发设备名单的 issued_at 在 inbox_state 里的 key —— 重启后仍严格递增（协议 §7.6）。
+ */
+internal const val COUNTER_ROSTER_AT = "roster_at"

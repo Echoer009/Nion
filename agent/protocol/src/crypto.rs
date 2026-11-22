@@ -21,6 +21,8 @@ const BOX_DOMAIN: &[u8] = b"nion-box-v2\n";
 const E2E_INFO: &[u8] = b"nion-e2e-v2";
 /// 登录断言签名对象的前缀。
 const ASSERTION_DOMAIN: &[u8] = b"nion-auth-assertion-v1\n";
+/// 设备名单签名对象的前缀。
+const ROSTER_DOMAIN: &[u8] = b"nion-roster-v1\n";
 
 /// principal 的角色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,6 +295,58 @@ pub fn sign_assertion(issuer_seed: &[u8; 32], payload: &AssertionPayload) -> Str
     format!("{}.{}", b64(&json), b64(&sig.to_bytes()))
 }
 
+/// 设备名单里的一台设备（§7.6）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RosterDevice {
+    pub id: String,
+    pub name: String,
+    /// `macos` / `windows` / `linux`
+    pub os: String,
+    pub sign_pub: String,
+    pub box_pub: String,
+    pub box_sig: String,
+}
+
+/// 手机签发的设备名单载荷（§7.6）。字段顺序即签名字节顺序。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RosterPayload {
+    pub v: u32,
+    /// 签发者 user id
+    pub user: String,
+    pub user_sign_pub: String,
+    /// 签发时间（Unix 毫秒），设备只接受比已存更新的
+    pub issued_at: i64,
+    pub devices: Vec<RosterDevice>,
+}
+
+impl Identity {
+    /// 签发设备名单：`b64(payload_json).b64(sig)`（手机用；Rust 侧只在测试里用到）。
+    pub fn sign_roster(&self, payload: &RosterPayload) -> String {
+        let json = serde_json::to_vec(payload).expect("名单可序列化");
+        let mut msg = ROSTER_DOMAIN.to_vec();
+        msg.extend_from_slice(&json);
+        format!("{}.{}", b64(&json), b64(&self.sign.sign(&msg).to_bytes()))
+    }
+}
+
+/// 验名单本身：签名、`user` 与 `user_sign_pub` 相符、每台设备的 id 与 box 背书。
+/// 不检查「签发者是不是我信任的 user」和 `issued_at` 新旧，那是 daemon 的状态。
+pub fn verify_roster(roster: &str) -> Option<RosterPayload> {
+    let (payload_b64, sig) = roster.split_once('.')?;
+    let json = unb64(payload_b64)?;
+    let p: RosterPayload = serde_json::from_slice(&json).ok()?;
+    let mut msg = ROSTER_DOMAIN.to_vec();
+    msg.extend_from_slice(&json);
+    let user_pub = unb64_32(&p.user_sign_pub)?;
+    let ok = principal_id(Role::User, &user_pub) == p.user
+        && verify(&p.user_sign_pub, &msg, sig)
+        && p.devices.iter().all(|d| {
+            unb64_32(&d.sign_pub).is_some_and(|k| principal_id(Role::Device, &k) == d.id)
+                && verify_box_sig(&d.sign_pub, &d.box_pub, &d.box_sig)
+        });
+    ok.then_some(p)
+}
+
 /// 32 字节随机值（pair_secret 等）。
 pub fn random32() -> [u8; 32] {
     let mut b = [0u8; 32];
@@ -394,5 +448,24 @@ mod tests {
         assert_eq!(sign_assertion(&seed(&v, "auth_issuer_seed"), &p), s(&v, "assertion"));
         assert_eq!(verify_assertion(s(&v, "auth_issuer_pub"), s(&v, "assertion"), p.exp), Err(AssertionError::Expired));
         assert_eq!(verify_assertion(s(&v, "user_sign_pub"), s(&v, "assertion"), 0), Err(AssertionError::Bad));
+    }
+
+    /// 名单：签发逐字节等于向量；验签通过；改一个设备名或换签发者都验不过。
+    #[test]
+    fn roster_matches_vectors() {
+        let v = vectors();
+        let (user, device) = pair(&v);
+        let p: RosterPayload = serde_json::from_str(s(&v, "roster_payload")).unwrap();
+        assert_eq!(user.sign_roster(&p), s(&v, "roster"));
+        assert_eq!(verify_roster(s(&v, "roster")), Some(p.clone()));
+
+        let mut renamed = p.clone();
+        renamed.devices[0].name = "Evil".into();
+        let (_, sig) = s(&v, "roster").split_once('.').unwrap();
+        let forged = format!("{}.{sig}", b64(&serde_json::to_vec(&renamed).unwrap()));
+        assert_eq!(verify_roster(&forged), None);
+
+        // 设备拿自己的钥签同一份载荷：签名对不上载荷里的 user_sign_pub。
+        assert_eq!(verify_roster(&device.sign_roster(&p)), None);
     }
 }

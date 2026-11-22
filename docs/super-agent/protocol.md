@@ -212,7 +212,8 @@ relay → 客户端：
 
 ### 6.2 路由
 
-- user 只能发给自己绑定的 device；device 只能发给绑定它的 user（claim 那一刻起就绑定了，所以 `pair.confirm` 能送达）。否则 `rejected unknown_recipient`。
+- user 只能发给自己绑定的 device；device 只能发给绑定它的 user（claim 那一刻起就绑定了，所以 `pair.confirm` 能送达），或同一 user 名下的其他 device（§7.6）。否则 `rejected unknown_recipient`。
+- `presence` 只发给 user；设备之间不推在线状态。
 - 设备被删除或转移后，旧 user 的队列里发往它的消息作废。
 
 ### 6.3 可靠投递（与 v1 相同）
@@ -254,6 +255,9 @@ relay → 客户端：
 | `shell.exec` | `req, cwd, command, timeout_ms` | 执行一条命令（§7.4） |
 | `mesh.policy.set` | `scope, approve` | 改这台设备的权限（§7.5） |
 | `device.config.set` | `name, tags[], roots[], agents[]` | 整体替换设备配置（§7.5） |
+| `mesh.roster` | `roster` | 手机签发的设备名单（§7.6） |
+| `mesh.approval.decide` | `approval, allow` | 回答一次设备间请求的审批（§7.6） |
+| `settings.result` | `req, result` | 回答设备上 agent 的设置请求（§7.6） |
 
 ### 7.2 device → user
 
@@ -271,6 +275,10 @@ relay → 客户端：
 | `fs.write_result` | `req, path, size` | §7.4 |
 | `shell.exec_result` | `req, exit_code, stdout, stderr, truncated, timed_out` | §7.4 |
 | `op.error` | `req, code, message` | §7.4 的任一请求失败 |
+| `mesh.approval` | `approval, from, via, op, at` | 别的设备请求在本机写文件 / 执行命令 / 开 Worker，等手机审批（§7.6） |
+| `settings.request` | `req, action, id?, value?, reason?, via` | 本机 agent 经 MCP 查看或修改设置（§7.6） |
+
+`worker.state` 可带 `origin: {"device":"d_…","worker":"w_…"}`：这个 Worker 是别的设备上那个 Worker 经 `agent.ask` 开的（§7.6）；手机据此标注来源。
 
 `agents[]` 元素：`{"id","name","version":str|null,"icon":url|null,"ready":true,"note":null|"…"}`。
 `ready=false` 时 `note` 写原因；手机只允许对 `ready=true` 的 agent spawn。
@@ -330,6 +338,49 @@ relay → 客户端：
 - `policy`：`{"scope":"roots","approve":"ask"}`。
 - `agent_overrides`：当前 `config.toml` 的 `[[agents]]` 原样（同上形状），手机编辑配置时以它为底。
 
+### 7.6 设备之间
+
+同一 user 名下的设备可以互发 §7.4 的请求和 `agent.ask`，会话密钥照 §4 由两台设备的 id 与 box 公钥推出。设备靠手机签发的**名单**认识彼此，不向 relay 查公钥。
+
+**名单** `mesh.roster {roster}`：
+
+```
+roster  = b64(payload_json) + "." + b64(Ed25519(user_sign, "nion-roster-v1\n" || payload_json))
+payload = {"v":1,"user":"u_…","user_sign_pub":"…","issued_at":<ms>,
+           "devices":[{"id":"d_…","name":"…","os":"macos","sign_pub":"…","box_pub":"…","box_sig":"…"}]}
+```
+
+- 手机在配对成功、删除设备、设备改名后重签，发给名单里的每台设备；连上 relay 后对每台设备补发一次当前名单。
+- 设备只接受信任的 user 发来的名单，并逐项检查：`principal_id(user, user_sign_pub) == trust.user_id`；签名有效；`issued_at` 大于已存名单的；每项 `principal_id(device, sign_pub) == id` 且 `box_sig` 有效（任一项不过，整份丢弃）。通过后替换本地名单（存数据库）。
+- 只解密、只处理名单里设备发来的消息；名单里没有自己时照存（下一份名单会更新）。重新配对后清空名单。
+
+**设备 → 设备的消息**（其余 type 来自设备时一律忽略）：
+
+| type | 字段 | 说明 |
+|---|---|---|
+| `fs.list` / `fs.read` / `fs.write` / `shell.exec` | 同 §7.4，另加 `via` | 结果同 §7.4，回给发送方设备 |
+| `agent.ask` | `req, agent, cwd?, prompt, title, worker?, via` | 在本机开一个 Worker（`worker` 为空）或往 `worker` 续一轮；`cwd` 为空用第一个 root |
+| `agent.ask_result` | `req, worker, state, text` | 这一轮结束（`idle` / `failed` / `stopped`）时回给发送方；`text` 是本轮 agent 输出拼接，最多 64 KiB（超出保留结尾） |
+| `fs.*_result` / `shell.exec_result` / `op.error` | 同 §7.4 | 回给发请求的设备 |
+
+- `via = {"worker":"w_…","agent":"omp","title":"…"}`：发起请求的是本机哪个 Worker，供审批卡片和会话级放行使用。
+- `agent.ask` 开的 Worker 和手机开的一样上报给手机（`worker.state` 带 `origin`），权限请求、提问照常到手机。`worker` 指向的 Worker 不是这台设备经 `agent.ask` 开的 → `op.error bad_request`。
+- 范围检查同 §7.4，按**目标设备**的 `scope`。`agent.ask` 的 `cwd` 同样检查。
+- `op.error.code` 新增 `denied`（用户拒绝）。
+
+**审批**：目标设备 `approve="ask"` 时，`fs.write`、`shell.exec`、`agent.ask` 先发 `mesh.approval` 给手机，等 `mesh.approval.decide`：`allow=true` 才执行，否则回 `op.error denied`。`fs.list` / `fs.read` 不审批。`approve="auto"` 时直接执行。
+
+```json
+{"type":"mesh.approval","approval":"a_…","from":"d_…","via":{"worker":"w_…","agent":"omp","title":"…"},
+ "op":{"type":"shell.exec","cwd":"/srv","command":"tail -100 nginx.log","timeout_ms":60000},"at":…}
+```
+
+`op` 是原请求去掉 `req` 和 `via`（`fs.write` 的 `data` 换成 `size`，即解码后的字节数）。手机卡片写清「哪台设备的哪个 agent、要在哪台设备做什么」，选项：允许 / 本次会话都允许 / 拒绝。「本次会话都允许」按 `(from, via.worker)` 记在手机内存里，之后同一个 Worker 的请求手机自动回 `allow=true`；那个 Worker 结束即失效。手机删除设备时，涉及它的待审批作废（目标设备收不到 decide，发起方超时）。
+
+**发起方等待**：`fs.*` 60 秒，`shell.exec` 为 `timeout_ms` + 30 秒，`agent.ask` 30 分钟；都**另加**等审批的时间上限 10 分钟。超时按失败返回给 agent，迟到的结果丢弃。
+
+**设置** `settings.request {req, action, id?, value?, reason?, via}`（设备 → user）：设备上的 agent 经 MCP `nion_settings` 查看或修改设置，`action` 取 `list` / `get` / `set`。手机按伙伴 `settings` 工具同一套注册表和确认规则执行，但只认 `device.` 开头的设置项（其余 → 结果里 `error`）；确认卡片的发起方写「<设备名> 上的 <agent>」，会话级放行按 `(设备, via.worker)`。回 `settings.result {req, result}`，`result` 即伙伴 `settings` 工具返回的 JSON 对象原样。发起方等 10 分钟。
+
 ## 8 daemon 的 ACP 行为
 
 ### 8.1 agent 识别
@@ -375,6 +426,35 @@ ACP v1 的 `elicitation/create`（`mode:"form"`，`requestedSchema` 是扁平 JS
 `answers=null` → `{"action":"decline"}`；Worker 被 cancel / stop → `{"action":"cancel"}`。
 agent 不声明 elicitation（如 Gemini CLI）时不会提问，只会走权限请求。
 
+### 8.4 MCP：agent 使用别的设备
+
+daemon 给它启动的每个 Worker 挂一个 stdio MCP 服务器，agent 由此看到 `nion_*` 工具。
+
+- daemon 启动时在 `127.0.0.1:0` 起一个本机桥（随机端口，随机 32 字节 token，只在内存里）。
+- `session/new` / `session/load` 的 `mcpServers` 固定为：
+  ```json
+  [{"name":"nion","command":"<daemon 可执行文件绝对路径>","args":["mcp"],
+    "env":[{"name":"NION_MCP_URL","value":"http://127.0.0.1:<port>"},
+           {"name":"NION_MCP_TOKEN","value":"<token>"},
+           {"name":"NION_MCP_WORKER","value":"w_…"}]}]
+  ```
+- `nion-daemon mcp`：MCP stdio 服务器（换行分隔 JSON-RPC，`protocolVersion` 回 `2025-06-18`），只做转发：`tools/list` 返回下表；`tools/call` → `POST <URL>/call`（`Authorization: Bearer <token>`，body `{"worker","tool","args"}`）→ 桥回 `{"text":"…","is_error":bool}` → MCP 结果 `{"content":[{"type":"text","text":…}],"isError":…}`。
+- 桥按 `NION_MCP_WORKER` 填 `via`（Worker 的 agent 与 title 取自 daemon 自己的记录）。
+
+| 工具 | 参数 | 行为 |
+|---|---|---|
+| `nion_devices` | — | 名单里的设备（id、名字、系统，标出哪台是本机） |
+| `nion_list` | `device, path` | `fs.list` |
+| `nion_read` | `device, path, offset?, limit?` | `fs.read`，`data` 按 UTF-8 有损解码成文本返回，带 `size` / `eof` |
+| `nion_write` | `device, path, content, append?` | `fs.write`，`content` 是文本，超过 512 KiB 由桥分块 |
+| `nion_exec` | `device, command, cwd?, timeout_ms?` | `shell.exec`；`cwd` 为空用目标设备 home，`timeout_ms` 默认 120000 |
+| `nion_ask` | `device, agent, prompt, cwd?, worker?` | `agent.ask`；返回 `worker` 与本轮输出，续聊时把 `worker` 传回来 |
+| `nion_settings` | `action, id?, value?, reason?` | `settings.request`，只能碰 `device.` 设置项 |
+
+- `device` 填名单里的 id 或名字（名字不区分大小写）；找不到 → 工具错误，文本列出可用设备。
+- `device` 是本机时 `nion_list` / `nion_read` / `nion_write` / `nion_exec` 直接在本机执行，按本机 `scope` 检查，不审批；`nion_ask` 对本机直接开 Worker / 续一轮（不经 relay、不审批，Worker 同样带 `origin` 上报手机）。
+- 结果、错误都写成给模型看的中文短文本；`op.error` 的 `code` 原样带上。
+
 ## 9 `worker.event`：按块追加（同 v1）
 
 | kind | block | op | 字段 |
@@ -416,3 +496,4 @@ payload   = {"v":1,"jti":"…","provider":"email"|"discord","subject":"…","dis
 | `nonce` + `plaintext` + `aad`（`send_id`）→ `envelope` | §4 加密逐字节相等；解密还原 |
 | `auth_body` + `auth_ts` → `auth_message` → `auth_sig` | §2，user 身份签 `POST /v2/pair/claim` |
 | `auth_issuer_seed` → `auth_issuer_pub`；`assertion` | §10 验签通过，payload 可解析 |
+| `roster_payload` → `roster` | §7.6 用 `user_sign_seed` 签名，逐字节相等；验签通过 |

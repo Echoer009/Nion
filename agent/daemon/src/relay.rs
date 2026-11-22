@@ -6,6 +6,7 @@
 //!   `id` 在 AAD 里，hello 要求重新编号时必须用新 id 重新加密。
 //! - 收：持久化“已处理的最大 seq”，收到 deliver 先处理再累计 ack；`seq ≤ max_seq` 只补 ack。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -196,28 +197,43 @@ async fn handle_deliver(
         }
     };
 
+    // 带 box 的帧只可能是 pair.confirm（§6.1）：不管当前信任谁都走配对核对。
+    // 同一台手机重新扫码时发送方已经是信任的 user，走下面的长期会话会把它当普通消息吞掉。
+    if let Some(box_pub) = box_pub {
+        if pair::accept_confirm(&ctx.store, &ctx.identity, &from, &box_pub, send_id, &ciphertext) {
+            eprintln!("[daemon] 配对成功：信任 {from}");
+            let hub = hub.clone();
+            tokio::spawn(async move { hub.report_device(false).await });
+        }
+        return;
+    }
+
     // 已信任的 user：用长期会话解密，别的来源一律不认。
     if let Some(trust) = &trust {
         if trust.user_id == from {
             let Some(session) = session_with(ctx, trust) else { return };
             match session.open(send_id, &ciphertext) {
-                Some(plain) => dispatch(hub, &plain),
+                Some(plain) => dispatch_user(hub, &plain),
                 None => eprintln!("[daemon] 来自 {from} 的密文解不开（篡改 / 改投 / 重放），已丢弃"),
+            }
+            return;
+        }
+        // 名单里的设备：会话密钥由它的 box 公钥推出（§7.6）。
+        if let Some(device) = roster_device(ctx, &from) {
+            let Some(box_pub) = crypto::unb64_32(&device.box_pub) else {
+                eprintln!("[daemon] 名单里的设备 {from} box 公钥不是 32 字节，已丢弃");
+                return;
+            };
+            let session = ctx.identity.session(&from, &box_pub);
+            match session.open(send_id, &ciphertext) {
+                Some(plain) => dispatch_device(hub, from, &plain),
+                None => eprintln!("[daemon] 来自设备 {from} 的密文解不开（篡改 / 改投 / 重放），已丢弃"),
             }
             return;
         }
     }
 
-    // 未信任发送方：只有带 box 的帧才有机会是 pair.confirm，且必须对得上当前二维码里的 secret。
-    let Some(box_pub) = box_pub else {
-        eprintln!("[daemon] 忽略来自未信任发送方 {from} 的投递");
-        return;
-    };
-    if pair::accept_confirm(&ctx.store, &ctx.identity, &from, &box_pub, send_id, &ciphertext) {
-        eprintln!("[daemon] 配对成功：信任 {from}");
-        let hub = hub.clone();
-        tokio::spawn(async move { hub.report_device(false).await });
-    }
+    eprintln!("[daemon] 忽略来自未信任发送方 {from} 的投递");
 }
 
 /// 用信任状态的 box 公钥建会话；公钥坏了当作没有这台设备。
@@ -229,8 +245,20 @@ fn session_with(ctx: &Ctx, trust: &Trust) -> Option<Session> {
     Some(ctx.identity.session(&trust.user_id, &box_pub))
 }
 
-/// 把明文业务消息交给 Hub；未知 type 向前兼容，忽略即可。
-fn dispatch(hub: &Arc<Hub>, plain: &[u8]) {
+/// 名单里的一台设备；不在名单里返回 None（名单外发来的帧一律不处理）。
+fn roster_device(ctx: &Ctx, id: &str) -> Option<nion_agent_protocol::crypto::RosterDevice> {
+    match ctx.store.roster() {
+        Ok(Some(roster)) => roster.devices.into_iter().find(|d| d.id == id),
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!("[daemon] 读设备名单失败：{e:#}");
+            None
+        }
+    }
+}
+
+/// 把手机发来的明文业务消息交给 Hub；未知 type 向前兼容，忽略即可。
+fn dispatch_user(hub: &Arc<Hub>, plain: &[u8]) {
     match serde_json::from_slice::<Msg>(plain) {
         Ok(msg) => {
             let hub = hub.clone();
@@ -240,7 +268,21 @@ fn dispatch(hub: &Arc<Hub>, plain: &[u8]) {
     }
 }
 
+/// 把名单里设备发来的明文业务消息交给 Hub（只接受 §7.6 的设备间类型）。
+fn dispatch_device(hub: &Arc<Hub>, from: String, plain: &[u8]) {
+    match serde_json::from_slice::<Msg>(plain) {
+        Ok(msg) => {
+            let hub = hub.clone();
+            tokio::spawn(async move { hub.handle_device(from, msg).await });
+        }
+        Err(e) => eprintln!("[daemon] 忽略无法解析的设备间消息：{e}"),
+    }
+}
+
 /// 按发件箱顺序把 `id > cursor` 的帧加密写出去；还没配对就什么都不发。
+///
+/// 每帧的收件人不一定是手机：设备间请求的收件人是名单里的另一台设备（§7.6），
+/// 各自用自己的会话密钥加密。收件人已经不在名单里（手机删了设备）的帧直接丢掉。
 async fn flush(ctx: &Ctx, ws: &mut Ws, mut cursor: u64) -> Result<u64> {
     loop {
         let batch = ctx.store.pending_out(cursor, BATCH)?;
@@ -250,11 +292,22 @@ async fn flush(ctx: &Ctx, ws: &mut Ws, mut cursor: u64) -> Result<u64> {
         let Some(trust) = ctx.store.trust()? else {
             return Ok(cursor);
         };
-        let Some(session) = session_with(ctx, &trust) else { return Ok(cursor) };
-        for (id, payload) in batch {
+        let sessions = peer_sessions(ctx, &trust);
+        for (id, to, payload) in batch {
+            let target = to.as_deref().unwrap_or(&trust.user_id);
+            let Some(session) = sessions.get(target) else {
+                if target == trust.user_id {
+                    // 信任状态里的 box 公钥解析不出来：先别发，也别把它当“收件人没了”丢掉。
+                    return Ok(cursor);
+                }
+                eprintln!("[daemon] 收件人 {target} 已不在设备名单里，丢弃发件箱帧 {id}");
+                ctx.store.remove_out(id)?;
+                cursor = id;
+                continue;
+            };
             let frame = ClientFrame::Send {
                 id,
-                to: trust.user_id.clone(),
+                to: target.to_string(),
                 box_pub: None,
                 ciphertext: session.seal(id, payload.as_bytes()),
             };
@@ -264,6 +317,29 @@ async fn flush(ctx: &Ctx, ws: &mut Ws, mut cursor: u64) -> Result<u64> {
         }
     }
     Ok(cursor)
+}
+
+/// 收件人 → 会话密钥的表：信任的 user 与名单里的每台设备。
+fn peer_sessions(ctx: &Ctx, trust: &Trust) -> HashMap<String, Session> {
+    let mut sessions = HashMap::new();
+    if let Some(session) = session_with(ctx, trust) {
+        sessions.insert(trust.user_id.clone(), session);
+    }
+    match ctx.store.roster() {
+        Ok(Some(roster)) => {
+            for device in roster.devices {
+                let Some(box_pub) = crypto::unb64_32(&device.box_pub) else {
+                    eprintln!("[daemon] 名单里的设备 {} box 公钥不是 32 字节，跳过", device.id);
+                    continue;
+                };
+                let session = ctx.identity.session(&device.id, &box_pub);
+                sessions.insert(device.id, session);
+            }
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("[daemon] 读设备名单失败：{e:#}"),
+    }
+    sessions
 }
 
 /// 累计确认。
@@ -281,8 +357,10 @@ async fn connect(ctx: &Ctx) -> Result<(Ws, ())> {
         let header = HeaderValue::from_str(&value).context("认证头含非法字符")?;
         request.headers_mut().insert(name, header);
     }
-    let (ws, _) = tokio_tungstenite::connect_async(request)
+    // 握手卡住（网络半通）时不能永远等：超时按普通断线走退避重连。
+    let (ws, _) = tokio::time::timeout(Duration::from_secs(20), tokio_tungstenite::connect_async(request))
         .await
+        .with_context(|| format!("连接 relay 超时：{url}"))?
         .with_context(|| format!("连接 relay 失败：{url}"))?;
     Ok((ws, ()))
 }
@@ -335,7 +413,6 @@ mod tests {
         user: Identity,
         store: Arc<Store>,
         task: tokio::task::JoinHandle<Result<()>>,
-        _dir: tempfile::TempDir,
     }
 
     /// 假 agent 的识别结果（不联网、不起进程）。
@@ -351,13 +428,11 @@ mod tests {
         }
     }
 
-    /// 起一个连到 `port` 的 daemon；Store 里已写好对 `user` 的信任。
+    /// 起一个连到 `port` 的 daemon；Store 里已写好对 `user` 的信任，roots 就是 `dir`。
     async fn start_daemon(dir: &Path, port: u16, trusted: bool) -> Fixture {
-        let _ = dir;
         let device = Identity::generate(Role::Device);
         let user = Identity::generate(Role::User);
-        let tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(Store::open(&tmp.path().join("daemon.db")).unwrap());
+        let store = Arc::new(Store::open(&dir.join("daemon.db")).unwrap());
         if trusted {
             store
                 .set_trust(&Trust { user_id: user.id(), user_box_pub: user.box_pub() })
@@ -366,7 +441,7 @@ mod tests {
         let cfg = crate::config::Config {
             relay: format!("http://127.0.0.1:{port}/agent"),
             name: "测试".into(),
-            roots: vec![tmp.path().to_string_lossy().into_owned()],
+            roots: vec![dir.to_string_lossy().into_owned()],
             tags: vec!["NDK".into()],
             agents: Vec::new(),
         };
@@ -387,7 +462,7 @@ mod tests {
             load_session: false,
         });
         let task = tokio::spawn(run(ctx, hub, wake_rx));
-        Fixture { device, user, store, task, _dir: tmp }
+        Fixture { device, user, store, task }
     }
 
     /// 一次握手：daemon 启动时会先发 `PUT /v2/me`，应答它之后才等 WebSocket 握手。
@@ -699,14 +774,22 @@ mod tests {
         fixture.task.abort();
     }
 
-    /// 未配对时收到带 box 的 pair.confirm：secret 对得上就建立信任并发 device.info。
+    /// 收到带 box 的 pair.confirm：secret 对得上就建立信任并发 device.info。
+    /// 已经信任同一台手机（重新扫码）时也必须走配对核对，而不是被当成普通消息吞掉。
     #[tokio::test]
     async fn pair_confirm_establishes_trust() {
+        for already_trusted in [false, true] {
+            pair_confirm_case(already_trusted).await;
+        }
+    }
+
+    /// [pair_confirm_establishes_trust] 的一种情形。
+    async fn pair_confirm_case(already_trusted: bool) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let dir = tempfile::tempdir().unwrap();
         let (sig_tx, _sig_rx) = tokio::sync::oneshot::channel();
-        let fixture = start_daemon(dir.path(), port, false).await;
+        let fixture = start_daemon(dir.path(), port, already_trusted).await;
         fixture
             .store
             .set_pending_pair(&PendingPair {
@@ -756,7 +839,177 @@ mod tests {
         let trust = fixture.store.trust().unwrap().expect("配对后必须有信任状态");
         assert_eq!(trust.user_id, fixture.user.id());
         assert_eq!(trust.user_box_pub, fixture.user.box_pub());
-        assert!(fixture.store.pending_pair().unwrap().is_none(), "配对成功后要清掉 offer");
+        assert!(fixture.store.pending_pair().unwrap().is_none(), "配对成功后要清掉 offer（already_trusted={already_trusted}）");
+        fixture.task.abort();
+    }
+
+    /// 名单里设备的 `fs.read`：解密、按本机策略执行、结果回给那台设备；
+    /// 设备发来的 user 消息（`worker.spawn`）与名单外发来的一切都丢弃（仍然 ack）。
+    #[tokio::test]
+    async fn device_request_is_served_and_others_are_dropped() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hello.txt"), b"peer data").unwrap();
+        let (sig_tx, _sig_rx) = tokio::sync::oneshot::channel();
+        let fixture = start_daemon(dir.path(), port, true).await;
+        let peer = Identity::generate(Role::Device);
+        fixture
+            .store
+            .set_roster(&nion_agent_protocol::crypto::RosterPayload {
+                v: 1,
+                user: fixture.user.id(),
+                user_sign_pub: fixture.user.sign_pub(),
+                issued_at: 1,
+                devices: vec![nion_agent_protocol::crypto::RosterDevice {
+                    id: peer.id(),
+                    name: "vps".into(),
+                    os: "linux".into(),
+                    sign_pub: peer.sign_pub(),
+                    box_pub: peer.box_pub(),
+                    box_sig: peer.box_sig(),
+                }],
+            })
+            .unwrap();
+
+        let (mut ws, _put) = accept(&listener, sig_tx).await;
+        ws.send(Message::Text(json!({"t": "hello", "you": fixture.device.id(), "last_id": 0}).to_string().into()))
+            .await
+            .unwrap();
+
+        let to_peer = peer.session(&fixture.device.id(), &crypto::unb64_32(&fixture.device.box_pub()).unwrap());
+        let read = json!({"type": "fs.read", "req": "r_peer", "offset": 0, "limit": 100,
+                          "path": dir.path().join("hello.txt").to_string_lossy(),
+                          "via": {"worker": "w_caller", "agent": "omp", "title": "发起方"}});
+        let deliver = |seq: u64, from: &str, id: u64, ciphertext: String| {
+            json!({"t": "deliver", "seq": seq, "from": from, "id": id, "at": 1, "ciphertext": ciphertext}).to_string()
+        };
+        ws.send(Message::Text(deliver(1, &peer.id(), 1, to_peer.seal(1, read.to_string().as_bytes())).into()))
+            .await
+            .unwrap();
+        // 设备不该往本机灌 user 专用消息。
+        let spawn = json!({"type": "worker.spawn", "worker": "w_evil", "agent": "fake", "cwd": "/",
+                           "title": "x", "prompt": "x"});
+        ws.send(Message::Text(deliver(2, &peer.id(), 2, to_peer.seal(2, spawn.to_string().as_bytes())).into()))
+            .await
+            .unwrap();
+        // 名单外的设备：一律丢弃（密文都懒得看）。
+        ws.send(Message::Text(deliver(3, "d_stranger", 3, "AAAA".into()).into()))
+            .await
+            .unwrap();
+
+        let to_user = fixture
+            .user
+            .session(&fixture.device.id(), &crypto::unb64_32(&fixture.device.box_pub()).unwrap());
+        let mut acks = Vec::new();
+        let mut result = None;
+        let mut plaintexts: Vec<serde_json::Value> = Vec::new();
+        while acks.len() < 3 || result.is_none() {
+            let value = next_json(&mut ws).await.expect("应收到帧");
+            match value["t"].as_str() {
+                Some("ack") => acks.push(value["seq"].as_u64().unwrap()),
+                Some("send") => {
+                    let id = value["id"].as_u64().unwrap();
+                    let to = value["to"].as_str().unwrap();
+                    let session = if to == peer.id() { &to_peer } else { &to_user };
+                    let opened = session.open(id, value["ciphertext"].as_str().unwrap()).expect("密文必须能解开");
+                    let msg: serde_json::Value = serde_json::from_slice(&opened).unwrap();
+                    if msg["type"] == "fs.read_result" && msg["req"] == "r_peer" {
+                        result = Some(msg.clone());
+                    }
+                    plaintexts.push(msg);
+                    ws.send(Message::Text(json!({"t": "accepted", "id": id}).to_string().into())).await.unwrap();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(acks, vec![1, 2, 3]);
+        let result = result.expect("名单里设备的读请求必须有结果");
+        assert!(
+            result["path"].as_str().unwrap().ends_with("hello.txt"),
+            "结果里的路径应是规范化后的绝对路径：{result}"
+        );
+        assert_eq!(
+            String::from_utf8(crypto::unb64(result["data"].as_str().unwrap()).unwrap()).unwrap(),
+            "peer data"
+        );
+        // 给设备造成副作用的帧：设备只能收到一条结果，`worker.spawn` 不能被执行。
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        while let Some(value) = tokio::time::timeout(Duration::from_millis(300), next_json(&mut ws)).await.ok().flatten() {
+            if value["t"] == "send" {
+                let id = value["id"].as_u64().unwrap();
+                let to = value["to"].as_str().unwrap();
+                let session = if to == peer.id() { &to_peer } else { &to_user };
+                let opened = session.open(id, value["ciphertext"].as_str().unwrap()).unwrap();
+                plaintexts.push(serde_json::from_slice(&opened).unwrap());
+                ws.send(Message::Text(json!({"t": "accepted", "id": id}).to_string().into())).await.unwrap();
+            }
+        }
+        assert!(
+            !plaintexts.iter().any(|m| m["type"] == "worker.state"),
+            "设备发来的 worker.spawn 不能被执行：{plaintexts:#?}"
+        );
+        assert_eq!(
+            plaintexts.iter().filter(|m| m["type"] == "fs.read_result").count(),
+            1,
+            "名单外 / 设备发来的非法消息不能产生结果：{plaintexts:#?}"
+        );
+        fixture.task.abort();
+    }
+
+    /// 名单必须来自信任的手机：另一个 user 发来的（哪怕密文能解开、名单本身签得对）一律丢弃。
+    #[tokio::test]
+    async fn roster_from_untrusted_user_is_ignored() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+        let (sig_tx, _sig_rx) = tokio::sync::oneshot::channel();
+        let fixture = start_daemon(dir.path(), port, true).await;
+        let (mut ws, _put) = accept(&listener, sig_tx).await;
+        ws.send(Message::Text(json!({"t": "hello", "you": fixture.device.id(), "last_id": 0}).to_string().into()))
+            .await
+            .unwrap();
+
+        // 签名有效、issued_at 也够新，但发送者不是信任的手机。
+        let other = Identity::generate(Role::User);
+        let roster = fixture.user.sign_roster(&nion_agent_protocol::crypto::RosterPayload {
+            v: 1,
+            user: fixture.user.id(),
+            user_sign_pub: fixture.user.sign_pub(),
+            issued_at: 10,
+            devices: Vec::new(),
+        });
+        let other_session = other.session(&fixture.device.id(), &crypto::unb64_32(&fixture.device.box_pub()).unwrap());
+        let body = json!({"type": "mesh.roster", "roster": roster});
+        ws.send(
+            Message::Text(
+                json!({"t": "deliver", "seq": 1, "from": other.id(), "id": 1, "at": 1,
+                       "ciphertext": other_session.seal(1, body.to_string().as_bytes())})
+                .to_string()
+                .into(),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let mut acked = false;
+        let mut sent = Vec::new();
+        while !acked || sent.is_empty() {
+            let value = next_json(&mut ws).await.expect("应收到帧");
+            match value["t"].as_str() {
+                Some("ack") => {
+                    assert_eq!(value["seq"], 1);
+                    acked = true;
+                }
+                Some("send") => {
+                    let id = value["id"].as_u64().unwrap();
+                    sent.push(id);
+                    ws.send(Message::Text(json!({"t": "accepted", "id": id}).to_string().into())).await.unwrap();
+                }
+                _ => {}
+            }
+        }
+        assert!(fixture.store.roster().unwrap().is_none(), "不信任的发送方不能改名单");
         fixture.task.abort();
     }
 }

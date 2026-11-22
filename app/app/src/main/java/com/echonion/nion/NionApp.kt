@@ -17,6 +17,7 @@ import com.echonion.nion.reminder.ReminderScheduler
 import com.echonion.nion.reminder.WeatherAlertEvent
 import com.echonion.nion.reminder.WeatherAlertScheduler
 import com.echonion.nion.ui.companion.tools.DataType
+import com.echonion.nion.ui.companion.tools.SettingsTool
 import com.echonion.nion.ui.focus.CompletionEvent
 import com.echonion.nion.ui.settings.STAGING_DB_NAME
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -180,6 +181,9 @@ class NionApp : Application() {
         // Super Agent 中枢 —— 独立库 nion_agent.db，负责 relay 连接与 Worker 消息落库。
         // 必须在 UI 起来之前赋值给 AgentHubRegistry：页面与伙伴工具都从这里取唯一实例。
         AgentNotifications.createChannels(this)
+        // 设备上的 agent 经 MCP nion_settings 提的请求走这里：同一套注册表，只认 device. 开头的项（协议 §7.6）。
+        // 先于 AgentHub 注册：中枢一连上 relay 就可能收到 settings.request。
+        AgentHubRegistry.settingsHandler = { request -> SettingsTool.handleDeviceRequest(core, request) }
         agentHub = AgentHub(this)
         AgentHubRegistry.api = agentHub
 

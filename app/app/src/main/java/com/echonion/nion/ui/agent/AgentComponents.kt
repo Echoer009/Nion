@@ -48,6 +48,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.echonion.nion.agent.AgentWorker
 import com.echonion.nion.agent.AskAnswer
+import com.echonion.nion.agent.MeshApproval
+import com.echonion.nion.agent.MeshDecision
 import com.echonion.nion.agent.PendingAsk
 import com.echonion.nion.ui.companion.AskQuestionsSection
 import com.echonion.nion.ui.companion.AskState
@@ -59,9 +61,6 @@ import com.echonion.nion.ui.theme.NionAlpha
 /**
  * 「待你拍板」权限卡 —— Agent 列表与 Worker 对话页底部共用。
  *
- * 版式与任务卡一致（surfaceContainerLowest 底、medium 圆角、16/14 内边距、左侧 24dp 状态位），
- * 强调只靠左侧主色警示图标 + 按钮，不另起一套底色。
- *
  * @param permission 权限请求（请求标题、详情、选项、时间）
  * @param worker 该 Worker 的当前快照，用于副信息行；null 表示本地还没有它的数据
  * @param deviceName 设备展示名
@@ -72,6 +71,75 @@ fun PermissionDecisionCard(
     permission: PendingPermission,
     worker: AgentWorker?,
     deviceName: String,
+    onDecide: (PermissionOption) -> Unit,
+) {
+    DecisionCardLayout(
+        title = permission.title,
+        detail = permission.detail,
+        meta = buildString {
+            append(worker?.title ?: permission.workerId)
+            append(" · ")
+            append(deviceName)
+            val time = relativeTime(permission.at)
+            if (time.isNotEmpty()) append(" · ").append(time)
+        },
+        options = permission.options,
+        onDecide = onDecide,
+    )
+}
+
+/** 设备间审批卡的三个选项；kind 沿用权限选项的取值，按钮配色随之一致。 */
+private val MESH_OPTIONS = listOf(
+    PermissionOption(MeshDecision.ALLOW.name, "允许", "allow_once"),
+    PermissionOption(MeshDecision.ALLOW_SESSION.name, "本次都允许", "allow_session"),
+    PermissionOption(MeshDecision.DENY.name, "拒绝", "reject_once"),
+)
+
+/**
+ * 设备间请求的「待你拍板」卡 —— 别的设备上的 agent 要在某台设备上动手，或要改设备设置。
+ * 与权限卡同一个版式，选项固定为「允许 / 本次都允许 / 拒绝」。
+ *
+ * @param approval 审批（标题、详情、发起 Worker、时间）
+ * @param fromDeviceName 发起设备的展示名
+ * @param onDecide 用户点选项时触发
+ */
+@Composable
+fun MeshApprovalCard(
+    approval: MeshApproval,
+    fromDeviceName: String,
+    onDecide: (MeshDecision) -> Unit,
+) {
+    DecisionCardLayout(
+        title = approval.title,
+        detail = approval.detail,
+        meta = buildString {
+            append(approval.via.title.ifBlank { approval.via.agent })
+            append(" · ")
+            append(fromDeviceName)
+            val time = relativeTime(approval.at)
+            if (time.isNotEmpty()) append(" · ").append(time)
+        },
+        options = MESH_OPTIONS,
+        onDecide = { onDecide(MeshDecision.valueOf(it.optionId)) },
+    )
+}
+
+/**
+ * 决策卡的版式：与任务卡一致（surfaceContainerLowest 底、medium 圆角、16/14 内边距、左侧 24dp 状态位），
+ * 强调只靠左侧主色警示图标 + 按钮，不另起一套底色。
+ *
+ * @param title 要你决定的事
+ * @param detail 补充说明，最多 3 行
+ * @param meta 副信息行（谁发起、哪台设备、多久前）
+ * @param options 选项按钮，等宽排开
+ * @param onDecide 点击选项回调
+ */
+@Composable
+private fun DecisionCardLayout(
+    title: String,
+    detail: String?,
+    meta: String,
+    options: List<PermissionOption>,
     onDecide: (PermissionOption) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -93,14 +161,14 @@ fun PermissionDecisionCard(
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    permission.title,
+                    title,
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.Medium,
                     color = scheme.onSurface,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                permission.detail?.takeIf { it.isNotBlank() }?.let { detail ->
+                detail?.takeIf { it.isNotBlank() }?.let { detail ->
                     Spacer(Modifier.height(2.dp))
                     Text(
                         detail,
@@ -112,13 +180,7 @@ fun PermissionDecisionCard(
                 }
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    buildString {
-                        append(worker?.title ?: permission.workerId)
-                        append(" · ")
-                        append(deviceName)
-                        val time = relativeTime(permission.at)
-                        if (time.isNotEmpty()) append(" · ").append(time)
-                    },
+                    meta,
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_SECONDARY),
                     maxLines = 1,
@@ -132,7 +194,7 @@ fun PermissionDecisionCard(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            permission.options.forEach { option ->
+            options.forEach { option ->
                 PermissionOptionButton(
                     option = option,
                     onDecide = onDecide,
@@ -164,6 +226,7 @@ private fun PermissionOptionButton(
     val text = when (option.kind) {
         "allow_once" -> "允许"
         "allow_always" -> "总是允许"
+        "allow_session" -> "本次都允许"
         "reject_once" -> "拒绝"
         "reject_always" -> "总是拒绝"
         else -> option.name

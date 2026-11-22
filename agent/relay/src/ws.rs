@@ -239,10 +239,16 @@ fn can_send(state: &AppState, principal: &Principal, to: &str) -> rusqlite::Resu
             .principal_by_id(to)?
             .is_some_and(|peer| peer.role == Role::Device && peer.owner_id.as_deref() == Some(principal.id.as_str()))),
         // 设备常常先连上再被认领：owner 以库里的为准，不用握手时缓存的那份。
-        Role::Device => Ok(state
-            .db
-            .principal_by_id(&principal.id)?
-            .is_some_and(|me| me.owner_id.as_deref() == Some(to))),
+        // 可发给自己的 owner，或同一 owner 名下的其他设备（§7.6）。
+        Role::Device => {
+            let Some(owner) = state.db.principal_by_id(&principal.id)?.and_then(|me| me.owner_id) else {
+                return Ok(false);
+            };
+            Ok(owner == to
+                || state.db.principal_by_id(to)?.is_some_and(|peer| {
+                    peer.role == Role::Device && peer.id != principal.id && peer.owner_id.as_deref() == Some(owner.as_str())
+                }))
+        }
     }
 }
 

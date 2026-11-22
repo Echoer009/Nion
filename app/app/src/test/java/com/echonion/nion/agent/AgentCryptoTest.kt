@@ -96,6 +96,43 @@ class AgentCryptoTest {
     }
 
     /**
+     * 由向量的 roster_payload 重建载荷。
+     *
+     * @param v 向量对象
+     * @return 名单载荷
+     */
+    private fun rosterPayload(v: Map<String, Any?>): RosterPayload {
+        val payload = AgentJson.parse(str(v, "roster_payload")) as Map<String, Any?>
+        return RosterPayload(
+            v = payload.long("v")!!,
+            user = payload.str("user")!!,
+            userSignPub = payload.str("user_sign_pub")!!,
+            issuedAt = payload.long("issued_at")!!,
+            devices = payload.arr("devices")!!.map { item ->
+                val device = item as Map<String, Any?>
+                RosterDevice(
+                    id = device.str("id")!!,
+                    name = device.str("name")!!,
+                    os = device.str("os")!!,
+                    signPub = device.str("sign_pub")!!,
+                    boxPub = device.str("box_pub")!!,
+                    boxSig = device.str("box_sig")!!,
+                )
+            },
+        )
+    }
+
+    /**
+     * 设备名单与向量逐字节一致：字段顺序或写法一变，设备就会因为验签失败丢掉整份名单。
+     */
+    @Test
+    fun `设备名单与向量一致`() {
+        val v = vectors()
+        val (user, _) = pair(v)
+        assertEquals(str(v, "roster"), AgentCrypto.signRoster(user, rosterPayload(v)))
+    }
+
+    /**
      * 两侧推出同一把会话密钥；信封与向量逐字节一致，方向反了或换 id 都解不开。
      */
     @Test

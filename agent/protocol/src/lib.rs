@@ -365,7 +365,36 @@ pub enum OpErrorCode {
     TooLarge,
     BadRequest,
     Io,
+    /// 用户在手机上拒绝了设备间请求（§7.6）
+    Denied,
 }
+
+/// 设备间请求的发起者：发起方设备上的哪个 Worker（§7.6）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Via {
+    pub worker: String,
+    pub agent: String,
+    pub title: String,
+}
+
+/// `worker.state.origin`：这个 Worker 是哪台设备的哪个 Worker 经 `agent.ask` 开的。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Origin {
+    pub device: String,
+    pub worker: String,
+}
+
+/// `settings.request` 的动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsAction {
+    List,
+    Get,
+    Set,
+}
+
+/// `agent.ask_result.text` 的上限（字节），超出保留结尾。
+pub const ASK_TEXT_MAX: usize = 64 * 1024;
 
 /// `fs.list_result` 最多返回的条数。
 pub const FS_LIST_MAX: usize = 2000;
@@ -434,19 +463,71 @@ pub enum Msg {
     #[serde(rename = "worker.stop")]
     WorkerStop { worker: String },
     #[serde(rename = "fs.list")]
-    FsList { req: String, path: String },
+    FsList {
+        req: String,
+        path: String,
+        /// 只有设备间请求带（§7.6）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<Via>,
+    },
     #[serde(rename = "fs.read")]
-    FsRead { req: String, path: String, offset: u64, limit: u64 },
+    FsRead {
+        req: String,
+        path: String,
+        offset: u64,
+        limit: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<Via>,
+    },
     /// `data` 标准 base64；`append=false` 创建或截断。
     #[serde(rename = "fs.write")]
-    FsWrite { req: String, path: String, data: String, append: bool },
+    FsWrite {
+        req: String,
+        path: String,
+        data: String,
+        append: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<Via>,
+    },
     #[serde(rename = "shell.exec")]
-    ShellExec { req: String, cwd: String, command: String, timeout_ms: u64 },
+    ShellExec {
+        req: String,
+        cwd: String,
+        command: String,
+        timeout_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<Via>,
+    },
     #[serde(rename = "mesh.policy.set")]
     MeshPolicySet { scope: Scope, approve: Approve },
     /// 整体替换 config.toml 的 name / tags / roots / [[agents]]。
     #[serde(rename = "device.config.set")]
     DeviceConfigSet { name: String, tags: Vec<String>, roots: Vec<String>, agents: Vec<AgentOverride> },
+    /// 手机签发的设备名单（`crypto::verify_roster` 的输入）。
+    #[serde(rename = "mesh.roster")]
+    MeshRoster { roster: String },
+    #[serde(rename = "mesh.approval.decide")]
+    MeshApprovalDecide { approval: String, allow: bool },
+    /// `result` 是手机 settings 工具返回的 JSON 对象原样。
+    #[serde(rename = "settings.result")]
+    SettingsResult { req: String, result: serde_json::Value },
+
+    // ---- device -> device（§7.6）----
+    /// `worker` 为空开新 Worker，否则往它续一轮。
+    #[serde(rename = "agent.ask")]
+    AgentAsk {
+        req: String,
+        agent: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        prompt: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker: Option<String>,
+        via: Via,
+    },
+    #[serde(rename = "agent.ask_result")]
+    AgentAskResult { req: String, worker: String, state: WorkerState, text: String },
 
     // ---- device -> user ----
     #[serde(rename = "device.info")]
@@ -479,6 +560,9 @@ pub enum Msg {
         detail: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
+        /// 经 `agent.ask` 开的 Worker 才有（§7.6）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<Origin>,
         at: i64,
     },
     #[serde(rename = "worker.event")]
@@ -537,6 +621,21 @@ pub enum Msg {
     },
     #[serde(rename = "op.error")]
     OpError { req: String, code: OpErrorCode, message: String },
+    /// `op` 是原请求去掉 `req`、`via`（`fs.write` 的 `data` 换成 `size`）。
+    #[serde(rename = "mesh.approval")]
+    MeshApproval { approval: String, from: String, via: Via, op: serde_json::Value, at: i64 },
+    #[serde(rename = "settings.request")]
+    SettingsRequest {
+        req: String,
+        action: SettingsAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        via: Via,
+    },
 }
 
 /// 当前 Unix 毫秒。
@@ -609,5 +708,28 @@ mod tests {
         }))
         .unwrap();
         assert!(matches!(old, Msg::DeviceInfo { policy, ref agent_overrides, .. } if policy == Policy::default() && agent_overrides.is_empty()));
+
+        // 手机发出的 fs.* 不带 via；设备间请求带。
+        let r: Msg = serde_json::from_value(serde_json::json!({"type":"fs.list","req":"r_1","path":"~"})).unwrap();
+        assert!(matches!(r, Msg::FsList { via: None, .. }));
+        let via = Via { worker: "w_1".into(), agent: "omp".into(), title: "t".into() };
+        let ask = Msg::AgentAsk {
+            req: "r_3".into(),
+            agent: "opencode".into(),
+            cwd: None,
+            prompt: "p".into(),
+            title: "t".into(),
+            worker: None,
+            via: via.clone(),
+        };
+        assert_eq!(
+            serde_json::to_value(&ask).unwrap(),
+            serde_json::json!({"type":"agent.ask","req":"r_3","agent":"opencode","prompt":"p","title":"t","via":{"worker":"w_1","agent":"omp","title":"t"}})
+        );
+        let s = Msg::SettingsRequest { req: "r_4".into(), action: SettingsAction::List, id: None, value: None, reason: None, via };
+        assert_eq!(
+            serde_json::to_value(&s).unwrap(),
+            serde_json::json!({"type":"settings.request","req":"r_4","action":"list","via":{"worker":"w_1","agent":"omp","title":"t"}})
+        );
     }
 }

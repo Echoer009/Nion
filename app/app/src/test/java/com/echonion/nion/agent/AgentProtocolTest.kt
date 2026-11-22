@@ -432,4 +432,82 @@ class AgentProtocolTest {
         assertEquals("r_1", root.str("req"))
         assertEquals(false, root.bool("append"))
     }
+
+    /**
+     * 新设备间消息（协议 §7.6）的线上形状：type 与字段名一错，daemon 就当作未知消息丢掉。
+     */
+    @Test
+    fun `mesh roster 审批与设置结果编码`() {
+        assertEquals(
+            mapOf("type" to "mesh.roster", "roster" to "cGF5bG9hZA.c2ln"),
+            AgentJson.parse(AgentJson.stringify(AgentProtocol.encodeMeshRoster("cGF5bG9hZA.c2ln"))),
+        )
+        assertEquals(
+            mapOf("type" to "mesh.approval.decide", "approval" to "a_1", "allow" to false),
+            AgentJson.parse(AgentJson.stringify(AgentProtocol.encodeMeshApprovalDecide("a_1", allow = false))),
+        )
+        assertEquals(
+            mapOf("type" to "settings.result", "req" to "r_1", "result" to mapOf("ok" to true)),
+            AgentJson.parse(AgentJson.stringify(AgentProtocol.encodeSettingsResult("r_1", mapOf("ok" to true)))),
+        )
+    }
+
+    /**
+     * mesh.approval 的 via / op 要原样解析，卡片标题与详情写清谁要在哪台设备做什么。
+     */
+    @Test
+    fun `解析 mesh approval 并生成卡片文案`() {
+        val msg = AgentJson.parse(
+            """
+            {"type":"mesh.approval","approval":"a_1","from":"d_a",
+             "via":{"worker":"w_1","agent":"omp","title":"改配置"},
+             "op":{"type":"shell.exec","cwd":"/srv","command":"tail -100 nginx.log","timeout_ms":60000},
+             "at":1763750000000}
+            """.trimIndent(),
+        ) as Map<String, Any?>
+        val approval = AgentProtocol.parseMeshApproval(msg)!!
+        assertEquals("a_1", approval.approval)
+        assertEquals("d_a", approval.from)
+        assertEquals(MeshVia(worker = "w_1", agent = "omp", title = "改配置"), approval.via)
+        assertEquals(1763750000000L, approval.at)
+        assertEquals(
+            "MacBook 上的 omp 想在 VPS 执行命令",
+            AgentProtocol.meshApprovalTitle("MacBook", approval.via, "VPS", approval.op),
+        )
+        assertEquals("tail -100 nginx.log\n\n工作目录：/srv", AgentProtocol.meshApprovalDetail(approval.op))
+
+        // fs.write 的 op 只带解码后的字节数，卡片上要写出来
+        val write = AgentJson.parse(
+            """{"type":"fs.write","path":"/srv/nginx.conf","size":1520}""",
+        ) as Map<String, Any?>
+        assertEquals("MacBook 上的 omp 想在 VPS 写文件", AgentProtocol.meshApprovalTitle("MacBook", approval.via, "VPS", write))
+        assertEquals("/srv/nginx.conf（1520 字节）", AgentProtocol.meshApprovalDetail(write))
+    }
+
+    /**
+     * settings.request 的 action / id / value / via，以及 worker.state.origin 的发起者。
+     */
+    @Test
+    fun `解析 settings request 与 worker origin`() {
+        val msg = AgentJson.parse(
+            """
+            {"type":"settings.request","req":"r_1","action":"set","id":"device.d_b.scope","value":"all",
+             "reason":"要读日志","via":{"worker":"w_1","agent":"omp","title":"t"}}
+            """.trimIndent(),
+        ) as Map<String, Any?>
+        val request = AgentProtocol.parseSettingsRequest("d_a", msg)!!
+        assertEquals("r_1", request.req)
+        assertEquals("set", request.action)
+        assertEquals("device.d_b.scope", request.id)
+        assertEquals("all", request.value)
+        assertEquals("要读日志", request.reason)
+        assertEquals("w_1", request.via.worker)
+
+        val running = AgentJson.parse("""{"worker":"w_1","state":"running"}""") as Map<String, Any?>
+        assertNull(AgentProtocol.parseWorkerRequester(running.obj("origin")))
+        assertEquals(
+            WorkerRequester(deviceId = "d_a", workerId = "w_1"),
+            AgentProtocol.parseWorkerRequester(mapOf("device" to "d_a", "worker" to "w_1")),
+        )
+    }
 }

@@ -14,8 +14,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use nion_agent_protocol::{
-    DirEntry, EntryKind, Msg, OpErrorCode, Scope, EXEC_OUTPUT_MAX, EXEC_TIMEOUT_MAX_MS, FS_CHUNK_MAX,
-    FS_LIST_MAX,
+    Approve, DirEntry, EntryKind, Msg, OpErrorCode, Policy, Scope, EXEC_OUTPUT_MAX, EXEC_TIMEOUT_MAX_MS,
+    FS_CHUNK_MAX, FS_LIST_MAX,
 };
 use tokio::io::AsyncReadExt;
 use tokio::process::Child;
@@ -24,17 +24,60 @@ use crate::config::home_dir;
 use crate::hub::Ctx;
 use crate::process;
 
-/// 处理一条 `fs.*` / `shell.exec` 请求，并把结果（或 `op.error`）放进发件箱。
+/// 处理一条手机发来的 `fs.*` / `shell.exec` 请求，把结果（或 `op.error`）放进发件箱。
 pub async fn handle(ctx: Arc<Ctx>, msg: Msg) {
-    let reply = match msg {
-        Msg::FsList { req, path } => list(&ctx, req, path),
-        Msg::FsRead { req, path, offset, limit } => read(&ctx, req, path, offset, limit),
-        Msg::FsWrite { req, path, data, append } => write(&ctx, req, path, data, append),
-        Msg::ShellExec { req, cwd, command, timeout_ms } => exec(&ctx, req, cwd, command, timeout_ms).await,
-        // Hub 只会把这四种请求交给这里。
-        _ => return,
-    };
+    let reply = run(&ctx, msg).await;
     ctx.emit(&reply);
+}
+
+/// 处理一条名单里设备发来的请求（§7.6）：先按 `approve` 请手机批准，再执行，结果回给那台设备。
+pub async fn handle_device(ctx: Arc<Ctx>, from: String, msg: Msg) {
+    let req = crate::peer::req_of(&msg).expect("§7.4 请求带 req").to_string();
+    let policy = match ctx.store.policy() {
+        Ok(policy) => policy,
+        Err(e) => {
+            let reply = error_msg(req, fail(OpErrorCode::Io, format!("读设备策略失败：{e:#}")));
+            ctx.emit_to(&from, &reply);
+            return;
+        }
+    };
+    if needs_approval(&policy, &msg) {
+        let Some(via) = crate::peer::via_of(&msg).cloned() else {
+            let reply = error_msg(req, fail(OpErrorCode::BadRequest, "设备间请求必须带 via"));
+            ctx.emit_to(&from, &reply);
+            return;
+        };
+        let op = match crate::peer::approval_op(&msg) {
+            Ok(op) => op,
+            Err((code, message)) => {
+                ctx.emit_to(&from, &error_msg(req, fail(code, message)));
+                return;
+            }
+        };
+        let approval = crate::peer::new_id("a_");
+        if !crate::peer::ask_approval(&ctx, &approval, &from, &via, op).await {
+            ctx.emit_to(&from, &error_msg(req, fail(OpErrorCode::Denied, "手机没有允许这次请求")));
+            return;
+        }
+    }
+    let reply = run(&ctx, msg).await;
+    ctx.emit_to(&from, &reply);
+}
+
+/// 算出一条 §7.4 请求的结果（不落发件箱）：本机 MCP 直接用它，Relay 路径包一层发件箱。
+pub async fn run(ctx: &Ctx, msg: Msg) -> Msg {
+    match msg {
+        Msg::FsList { req, path, .. } => list(ctx, req, path),
+        Msg::FsRead { req, path, offset, limit, .. } => read(ctx, req, path, offset, limit),
+        Msg::FsWrite { req, path, data, append, .. } => write(ctx, req, path, data, append),
+        Msg::ShellExec { req, cwd, command, timeout_ms, .. } => exec(ctx, req, cwd, command, timeout_ms).await,
+        _ => unreachable!("只处理 §7.4 的四种请求"),
+    }
+}
+
+/// 这条请求在 `approve="ask"` 时是否需要先请手机批准：写文件、执行命令要，读不要（§7.6）。
+fn needs_approval(policy: &Policy, msg: &Msg) -> bool {
+    policy.approve == Approve::Ask && matches!(msg, Msg::FsWrite { .. } | Msg::ShellExec { .. })
 }
 
 /// 一次请求的失败，对应协议 §7.4 的 `op.error`。
@@ -107,6 +150,16 @@ fn canonical_allow_missing(path: &str) -> std::io::Result<PathBuf> {
             Err(e) => return Err(e),
         }
     }
+}
+
+/// 把请求里的目录解析成规范化绝对路径并按策略检查：不存在是 `not_found`，越界是 `out_of_scope`。
+pub fn check_dir(ctx: &Ctx, path: &str) -> Result<PathBuf, (OpErrorCode, String)> {
+    let dir = canonical(path).map_err(|e| (io_code(&e), format!("工作目录：{e}")))?;
+    if !dir.is_dir() {
+        return Err((OpErrorCode::NotFound, format!("工作目录不存在：{}", dir.display())));
+    }
+    check_scope(ctx, &dir).map_err(|f| (f.code, f.message))?;
+    Ok(dir)
 }
 
 /// 按设备策略检查规范化后的路径：`roots` 时必须落在某个 root 之下，`all` 不检查。
@@ -417,7 +470,7 @@ mod tests {
     use std::time::Instant;
 
     use nion_agent_protocol::crypto::{Identity, Role};
-    use nion_agent_protocol::{Approve, Policy};
+    use nion_agent_protocol::{Approve, Policy, Via};
     use tokio::sync::mpsc;
 
     use crate::store::{Store, Trust};
@@ -454,8 +507,40 @@ mod tests {
     /// 发件箱里的最后一条业务消息（JSON 便于断言）。
     fn last_msg(ctx: &Ctx) -> serde_json::Value {
         let pending = ctx.store.pending_out(0, 1000).unwrap();
-        let (_, payload) = pending.last().expect("必须回一条结果");
+        let (_, _, payload) = pending.last().expect("必须回一条结果");
         serde_json::from_str(payload).unwrap()
+    }
+
+    /// 发件箱里的（收件人, 业务消息）。
+    fn outbox(ctx: &Ctx) -> Vec<(Option<String>, serde_json::Value)> {
+        ctx.store
+            .pending_out(0, 1000)
+            .unwrap()
+            .into_iter()
+            .map(|(_, to, payload)| (to, serde_json::from_str(&payload).unwrap()))
+            .collect()
+    }
+
+    /// 等到发件箱里出现满足条件的消息（最多 10 秒）。
+    async fn wait_outbox(
+        ctx: &Ctx,
+        what: &str,
+        pred: impl Fn(Option<&str>, &serde_json::Value) -> bool,
+    ) -> (Option<String>, serde_json::Value) {
+        for _ in 0..500 {
+            for (to, msg) in outbox(ctx) {
+                if pred(to.as_deref(), &msg) {
+                    return (to, msg);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("等待「{what}」超时，发件箱：{:#?}", outbox(ctx));
+    }
+
+    /// 设备间请求的 `via`。
+    fn via() -> Via {
+        Via { worker: "w_caller".into(), agent: "omp".into(), title: "发起方".into() }
     }
 
     /// roots 内放行；字符串前缀相同但其实是兄弟目录的拒绝；`..` 逃逸拒绝。
@@ -479,6 +564,7 @@ mod tests {
                 path: root.join("in.txt").to_string_lossy().into_owned(),
                 offset: 0,
                 limit: 10,
+                via: None,
             },
         )
         .await;
@@ -492,6 +578,7 @@ mod tests {
                 path: sibling.join("in.txt").to_string_lossy().into_owned(),
                 offset: 0,
                 limit: 10,
+                via: None,
             },
         )
         .await;
@@ -502,7 +589,7 @@ mod tests {
         // `..` 绕过 root 目录本身，规范化后就跑到 root 外面了。
         let escape = format!("{}/../outside/in.txt", root.display());
         std::fs::write(outside.join("in.txt"), b"hi").unwrap();
-        handle(ctx.clone(), Msg::FsRead { req: "r_dots".into(), path: escape, offset: 0, limit: 10 }).await;
+        handle(ctx.clone(), Msg::FsRead { req: "r_dots".into(), path: escape, offset: 0, limit: 10, via: None }).await;
         let msg = last_msg(&ctx);
         assert_eq!(msg["type"], "op.error");
         assert_eq!(msg["code"], "out_of_scope", "{msg}");
@@ -528,6 +615,7 @@ mod tests {
                 path: root.join("link").to_string_lossy().into_owned(),
                 offset: 0,
                 limit: 10,
+                via: None,
             },
         )
         .await;
@@ -553,6 +641,7 @@ mod tests {
                 path: dir.path().join("out.txt").to_string_lossy().into_owned(),
                 offset: 0,
                 limit: 100,
+                via: None,
             },
         )
         .await;
@@ -570,7 +659,7 @@ mod tests {
 
         handle(
             ctx.clone(),
-            Msg::FsWrite { req: "r_w1".into(), path: path.clone(), data: STANDARD.encode(head), append: false },
+            Msg::FsWrite { req: "r_w1".into(), path: path.clone(), data: STANDARD.encode(head), append: false, via: None },
         )
         .await;
         let msg = last_msg(&ctx);
@@ -579,14 +668,14 @@ mod tests {
 
         handle(
             ctx.clone(),
-            Msg::FsWrite { req: "r_w2".into(), path: path.clone(), data: STANDARD.encode(tail), append: true },
+            Msg::FsWrite { req: "r_w2".into(), path: path.clone(), data: STANDARD.encode(tail), append: true, via: None },
         )
         .await;
         let msg = last_msg(&ctx);
         assert_eq!(msg["type"], "fs.write_result", "{msg}");
         assert_eq!(msg["size"], 200_000);
 
-        handle(ctx.clone(), Msg::FsRead { req: "r_r1".into(), path: path.clone(), offset: 0, limit: 120_000 }).await;
+        handle(ctx.clone(), Msg::FsRead { req: "r_r1".into(), path: path.clone(), offset: 0, limit: 120_000, via: None }).await;
         let first = last_msg(&ctx);
         assert_eq!(first["type"], "fs.read_result", "{first}");
         assert_eq!(first["size"], 200_000);
@@ -594,7 +683,7 @@ mod tests {
         assert_eq!(first["eof"], false, "第一块之后还没到文件尾");
         let first_bytes = STANDARD.decode(first["data"].as_str().unwrap()).unwrap();
 
-        handle(ctx.clone(), Msg::FsRead { req: "r_r2".into(), path, offset: 120_000, limit: 500_000 }).await;
+        handle(ctx.clone(), Msg::FsRead { req: "r_r2".into(), path, offset: 120_000, limit: 500_000, via: None }).await;
         let second = last_msg(&ctx);
         assert_eq!(second["type"], "fs.read_result", "{second}");
         assert_eq!(second["eof"], true, "读到文件尾必须报 eof");
@@ -616,7 +705,7 @@ mod tests {
 
         handle(
             ctx.clone(),
-            Msg::FsWrite { req: "r_big".into(), path: path.to_string_lossy().into_owned(), data, append: false },
+            Msg::FsWrite { req: "r_big".into(), path: path.to_string_lossy().into_owned(), data, append: false, via: None },
         )
         .await;
         let msg = last_msg(&ctx);
@@ -641,6 +730,7 @@ mod tests {
                 cwd: dir.path().to_string_lossy().into_owned(),
                 command: command.into(),
                 timeout_ms: 60_000,
+                via: None,
             },
         )
         .await;
@@ -667,6 +757,7 @@ mod tests {
                 cwd: dir.path().to_string_lossy().into_owned(),
                 command: "sleep 5".into(),
                 timeout_ms: 300,
+                via: None,
             },
         )
         .await;
@@ -676,5 +767,123 @@ mod tests {
         assert_eq!(msg["timed_out"], true, "{msg}");
         assert!(msg["exit_code"].is_null(), "{msg}");
         assert!(elapsed < Duration::from_secs(3), "超时后必须马上返回，实际 {elapsed:?}");
+    }
+
+    /// `approve=ask` 时别的设备 `shell.exec` 先出 `mesh.approval`（`op` 带原命令、不带 req/via），
+    /// 手机同意后才执行，结果回给发起的设备。
+    #[tokio::test]
+    async fn peer_exec_needs_approval_then_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_in(dir.path(), vec![dir.path().to_string_lossy().into_owned()]);
+        let marker = dir.path().join("ran");
+        let command = format!("touch {}", marker.display());
+        let msg = Msg::ShellExec {
+            req: "r_exec".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            command: command.clone(),
+            timeout_ms: 5_000,
+            via: Some(via()),
+        };
+
+        let task = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { handle_device(ctx, "d_peer".into(), msg).await }
+        });
+        let (to, card) = wait_outbox(&ctx, "审批卡片", |_, m| m["type"] == "mesh.approval").await;
+        assert_eq!(to.as_deref(), Some("u_test"), "审批卡片发给手机");
+        assert_eq!(card["from"], "d_peer");
+        assert_eq!(card["via"]["worker"], "w_caller");
+        assert_eq!(card["op"]["type"], "shell.exec");
+        assert_eq!(card["op"]["command"], command.as_str());
+        assert!(card["op"].get("req").is_none(), "op 里不能带 req：{card}");
+        assert!(card["op"].get("via").is_none(), "op 里不能带 via：{card}");
+        assert!(!marker.exists(), "手机同意之前不能执行");
+        assert!(!task.is_finished());
+
+        assert!(ctx.approvals.decide(card["approval"].as_str().unwrap(), true));
+        task.await.unwrap();
+        let (to, result) = wait_outbox(&ctx, "执行结果", |_, m| m["type"] == "shell.exec_result").await;
+        assert_eq!(to.as_deref(), Some("d_peer"), "结果回给发起的设备");
+        assert_eq!(result["exit_code"], 0, "{result}");
+        assert!(marker.exists(), "同意之后必须真的执行");
+    }
+
+    /// 手机拒绝 → `op.error denied`，命令不能执行。
+    #[tokio::test]
+    async fn peer_exec_denied_is_op_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_in(dir.path(), vec![dir.path().to_string_lossy().into_owned()]);
+        let marker = dir.path().join("ran");
+        let msg = Msg::ShellExec {
+            req: "r_deny".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            command: format!("touch {}", marker.display()),
+            timeout_ms: 5_000,
+            via: Some(via()),
+        };
+        let task = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { handle_device(ctx, "d_peer".into(), msg).await }
+        });
+        let (_, card) = wait_outbox(&ctx, "审批卡片", |_, m| m["type"] == "mesh.approval").await;
+        ctx.approvals.decide(card["approval"].as_str().unwrap(), false);
+        task.await.unwrap();
+
+        let (to, error) = wait_outbox(&ctx, "拒绝", |_, m| m["type"] == "op.error").await;
+        assert_eq!(to.as_deref(), Some("d_peer"));
+        assert_eq!(error["code"], "denied", "{error}");
+        assert!(!marker.exists(), "拒绝之后不能执行");
+    }
+
+    /// 读文件不审批、直接回结果；写文件的审批卡片里 `data` 换成解码后的 `size`。
+    #[tokio::test]
+    async fn peer_read_needs_no_approval_and_write_card_has_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_in(dir.path(), vec![dir.path().to_string_lossy().into_owned()]);
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        handle_device(
+            ctx.clone(),
+            "d_peer".into(),
+            Msg::FsRead {
+                req: "r_read".into(),
+                path: file.to_string_lossy().into_owned(),
+                offset: 0,
+                limit: 100,
+                via: Some(via()),
+            },
+        )
+        .await;
+        let (to, result) = wait_outbox(&ctx, "读结果", |_, m| m["type"] == "fs.read_result").await;
+        assert_eq!(to.as_deref(), Some("d_peer"));
+        assert_eq!(result["req"], "r_read");
+        assert!(
+            !outbox(&ctx).iter().any(|(_, m)| m["type"] == "mesh.approval"),
+            "读文件不需要审批"
+        );
+
+        // 写文件：卡片里是 size，没有 data；同意后落盘。
+        let data = STANDARD.encode("内容".as_bytes());
+        let task = tokio::spawn({
+            let ctx = ctx.clone();
+            let path = dir.path().join("b.txt").to_string_lossy().into_owned();
+            async move {
+                handle_device(
+                    ctx,
+                    "d_peer".into(),
+                    Msg::FsWrite { req: "r_write".into(), path, data, append: false, via: Some(via()) },
+                )
+                .await
+            }
+        });
+        let (_, card) = wait_outbox(&ctx, "写审批", |_, m| m["type"] == "mesh.approval").await;
+        assert_eq!(card["op"]["type"], "fs.write");
+        assert_eq!(card["op"]["size"], 6, "size 是解码后的字节数：{card}");
+        assert!(card["op"].get("data").is_none(), "卡片里不能带 data：{card}");
+        assert!(!dir.path().join("b.txt").exists());
+        ctx.approvals.decide(card["approval"].as_str().unwrap(), true);
+        task.await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("b.txt")).unwrap(), "内容");
     }
 }

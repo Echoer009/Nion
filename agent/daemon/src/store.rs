@@ -8,7 +8,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
-use nion_agent_protocol::{Policy, WorkerState};
+use nion_agent_protocol::crypto::RosterPayload;
+use nion_agent_protocol::{Origin, Policy, WorkerState};
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// 信任状态：设备只认这一个 user（协议 §5）。
@@ -51,6 +52,8 @@ pub struct WorkerRow {
     pub needs_reload: bool,
     /// 上次状态变更的说明（failed 时给手机看原因）。
     pub detail: Option<String>,
+    /// 经 `agent.ask` 开的 Worker 才有：来源设备与来源 Worker（§7.6）。
+    pub origin: Option<Origin>,
 }
 
 /// 数据库句柄；所有方法都在调用线程同步执行。
@@ -71,6 +74,7 @@ impl Store {
              PRAGMA busy_timeout=5000;
              CREATE TABLE IF NOT EXISTS outbox (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 to_id TEXT,
                  payload TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -90,10 +94,23 @@ impl Store {
                  next_k INTEGER NOT NULL DEFAULT 0,
                  queue TEXT NOT NULL DEFAULT '[]',
                  needs_reload INTEGER NOT NULL DEFAULT 0,
-                 detail TEXT
+                 detail TEXT,
+                 origin TEXT
              );",
         )
         .context("初始化数据库失败")?;
+        // 旧库升级：`outbox` 后来才有收件人、`workers` 后来才有 origin。SQLite 的 ADD COLUMN
+        // 不能重复执行，重跑时报的正是 duplicate column name。
+        for ddl in [
+            "ALTER TABLE outbox ADD COLUMN to_id TEXT",
+            "ALTER TABLE workers ADD COLUMN origin TEXT",
+        ] {
+            if let Err(e) = conn.execute(ddl, []) {
+                if !e.to_string().contains("duplicate column name") {
+                    return Err(e).context("升级数据库表结构失败");
+                }
+            }
+        }
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -107,10 +124,11 @@ impl Store {
         .context("读取信任状态失败")
     }
 
-    /// 写入信任状态（重新配对直接替换）。
+    /// 写入信任状态（重新配对直接替换）。名单是上一个手机签的，一并清掉（§7.6）。
     pub fn set_trust(&self, trust: &Trust) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM trust", []).context("清除旧信任状态失败")?;
+        conn.execute("DELETE FROM meta WHERE k = 'roster'", []).context("清除设备名单失败")?;
         conn.execute(
             "INSERT INTO trust (slot, user_id, user_box_pub) VALUES (1, ?1, ?2)",
             params![trust.user_id, trust.user_box_pub],
@@ -123,7 +141,8 @@ impl Store {
     pub fn clear_trust(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM trust", []).context("清除信任状态失败")?;
-        conn.execute("DELETE FROM meta WHERE k = 'policy'", []).context("清除设备策略失败")?;
+        conn.execute("DELETE FROM meta WHERE k IN ('policy', 'roster')", [])
+            .context("清除设备策略与名单失败")?;
         Ok(())
     }
 
@@ -139,6 +158,18 @@ impl Store {
     pub fn set_policy(&self, p: &Policy) -> Result<()> {
         let text = serde_json::to_string(p).context("序列化设备策略失败")?;
         self.set_meta("policy", &text)
+    }
+
+    /// 读现在的设备名单（§7.6）；还没收到过就是 None。
+    pub fn roster(&self) -> Result<Option<RosterPayload>> {
+        let Some(text) = self.meta("roster")? else { return Ok(None) };
+        serde_json::from_str(&text).map(Some).context("解析设备名单失败")
+    }
+
+    /// 整体替换设备名单（调用方已验过签名与签发时间）。
+    pub fn set_roster(&self, roster: &RosterPayload) -> Result<()> {
+        let text = serde_json::to_string(roster).context("序列化设备名单失败")?;
+        self.set_meta("roster", &text)
     }
 
     /// 读当前待配对的 offer。
@@ -183,11 +214,11 @@ impl Store {
         self.set_meta("beat", &at.to_string())
     }
 
-    /// 把一条要发给信任 user 的业务消息写进发件箱，返回它的 `id`。
-    pub fn enqueue_out(&self, msg: &serde_json::Value) -> Result<u64> {
+    /// 把一条发给 `to`（信任的 user 或名单里的设备）的业务消息写进发件箱，返回它的 `id`。
+    pub fn enqueue_out(&self, to: &str, msg: &serde_json::Value) -> Result<u64> {
         let payload = serde_json::to_string(msg).context("序列化业务消息失败")?;
         let conn = self.conn.lock().unwrap();
-        conn.execute("INSERT INTO outbox (payload) VALUES (?1)", params![payload])
+        conn.execute("INSERT INTO outbox (to_id, payload) VALUES (?1, ?2)", params![to, payload])
             .context("写发件箱失败")?;
         Ok(conn.last_insert_rowid() as u64)
     }
@@ -212,35 +243,40 @@ impl Store {
             return Ok(());
         }
         let tx = conn.transaction().context("开启事务失败")?;
-        let payloads: Vec<String> = {
-            let mut stmt = tx.prepare("SELECT payload FROM outbox ORDER BY id").context("查询发件箱失败")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).context("读取发件箱失败")?;
+        let rows: Vec<(Option<String>, String)> = {
+            let mut stmt = tx.prepare("SELECT to_id, payload FROM outbox ORDER BY id").context("查询发件箱失败")?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)))
+                .context("读取发件箱失败")?;
             rows.collect::<rusqlite::Result<_>>().context("读取发件箱行失败")?
         };
         tx.execute("DELETE FROM outbox", []).context("清空发件箱失败")?;
-        for (i, payload) in payloads.iter().enumerate() {
-            tx.execute("INSERT INTO outbox (id, payload) VALUES (?1, ?2)", params![last_id as i64 + 1 + i as i64, payload])
-                .context("重写发件箱失败")?;
+        for (i, (to, payload)) in rows.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO outbox (id, to_id, payload) VALUES (?1, ?2, ?3)",
+                params![last_id as i64 + 1 + i as i64, to, payload],
+            )
+            .context("重写发件箱失败")?;
         }
         tx.execute("DELETE FROM sqlite_sequence WHERE name = 'outbox'", []).context("重置发件箱计数失败")?;
         tx.execute(
             "INSERT INTO sqlite_sequence (name, seq) VALUES ('outbox', ?1)",
-            params![last_id as i64 + payloads.len() as i64],
+            params![last_id as i64 + rows.len() as i64],
         )
         .context("推进发件箱计数失败")?;
         tx.commit().context("提交发件箱重编号失败")?;
         Ok(())
     }
 
-    /// 取 `id > after_id` 的未确认帧，按 id 升序。
-    pub fn pending_out(&self, after_id: u64, limit: usize) -> Result<Vec<(u64, String)>> {
+    /// 取 `id > after_id` 的未确认帧，按 id 升序；`None` 收件人是旧版本留下的“发给 user”。
+    pub fn pending_out(&self, after_id: u64, limit: usize) -> Result<Vec<(u64, Option<String>, String)>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
-            .prepare("SELECT id, payload FROM outbox WHERE id > ?1 ORDER BY id LIMIT ?2")
+            .prepare("SELECT id, to_id, payload FROM outbox WHERE id > ?1 ORDER BY id LIMIT ?2")
             .context("查询发件箱失败")?;
         let rows = stmt
             .query_map(params![after_id as i64, limit as i64], |r| {
-                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))
+                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?))
             })
             .context("读取发件箱失败")?;
         let mut out = Vec::new();
@@ -283,15 +319,20 @@ impl Store {
         let state = serde_json::to_value(w.state).context("序列化 Worker 状态失败")?;
         let state = state.as_str().unwrap_or("failed").to_string();
         let queue = serde_json::to_string(&w.queue).context("序列化待发消息失败")?;
+        // origin 没有时存 NULL，读回来直接是 None（不用再解析 "null"）。
+        let origin = match &w.origin {
+            Some(origin) => Some(serde_json::to_string(origin).context("序列化 Worker 来源失败")?),
+            None => None,
+        };
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO workers (id, agent, cwd, title, state, session_id, queue, needs_reload, detail)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO workers (id, agent, cwd, title, state, session_id, queue, needs_reload, detail, origin)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET
                  agent = excluded.agent, cwd = excluded.cwd, title = excluded.title,
                  state = excluded.state, session_id = excluded.session_id,
                  queue = excluded.queue, needs_reload = excluded.needs_reload,
-                 detail = excluded.detail",
+                 detail = excluded.detail, origin = excluded.origin",
             params![
                 w.id,
                 w.agent,
@@ -301,7 +342,8 @@ impl Store {
                 w.session_id,
                 queue,
                 if w.needs_reload { 1i64 } else { 0i64 },
-                w.detail
+                w.detail,
+                origin
             ],
         )
         .context("保存 Worker 失败")?;
@@ -313,7 +355,7 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT id, agent, cwd, title, state, session_id, queue, needs_reload, detail
+                "SELECT id, agent, cwd, title, state, session_id, queue, needs_reload, detail, origin
                  FROM workers ORDER BY id",
             )
             .context("查询 Worker 失败")?;
@@ -331,6 +373,7 @@ impl Store {
                     queue: serde_json::from_str(&queue).unwrap_or_default(),
                     needs_reload: r.get::<_, i64>(7)? != 0,
                     detail: r.get(8)?,
+                    origin: r.get::<_, Option<String>>(9)?.and_then(|text| serde_json::from_str(&text).ok()),
                 })
             })
             .context("读取 Worker 失败")?;
@@ -413,8 +456,8 @@ mod tests {
         let path = dir.path().join("daemon.db");
         {
             let store = Store::open(&path).unwrap();
-            let a = store.enqueue_out(&serde_json::json!({"type":"device.info"})).unwrap();
-            let b = store.enqueue_out(&serde_json::json!({"type":"worker.state"})).unwrap();
+            let a = store.enqueue_out("u_test", &serde_json::json!({"type":"device.info"})).unwrap();
+            let b = store.enqueue_out("u_test", &serde_json::json!({"type":"worker.state"})).unwrap();
             assert_eq!((a, b), (1, 2));
             store.remove_out(a).unwrap();
             let pending = store.pending_out(0, 10).unwrap();
@@ -429,7 +472,7 @@ mod tests {
         }
         // 重开数据库：id 不回到 1，max_seq 还在。
         let store = Store::open(&path).unwrap();
-        let c = store.enqueue_out(&serde_json::json!({"type":"device.info"})).unwrap();
+        let c = store.enqueue_out("u_test", &serde_json::json!({"type":"device.info"})).unwrap();
         assert_eq!(c, 3);
         assert_eq!(store.max_seq().unwrap(), 12);
     }
@@ -439,16 +482,16 @@ mod tests {
     fn rebase_moves_outbox_past_relay_last_id() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("daemon.db")).unwrap();
-        store.enqueue_out(&serde_json::json!({"type":"a"})).unwrap();
-        store.enqueue_out(&serde_json::json!({"type":"b"})).unwrap();
+        store.enqueue_out("u_test", &serde_json::json!({"type":"a"})).unwrap();
+        store.enqueue_out("u_test", &serde_json::json!({"type":"b"})).unwrap();
         store.rebase_outbox(2).unwrap();
         assert_eq!(store.pending_out(0, 10).unwrap().iter().map(|r| r.0).collect::<Vec<_>>(), vec![1, 2]);
 
         store.rebase_outbox(40).unwrap();
         let pending = store.pending_out(0, 10).unwrap();
         assert_eq!(pending.iter().map(|r| r.0).collect::<Vec<_>>(), vec![41, 42]);
-        assert!(pending[0].1.contains("\"a\""));
-        assert_eq!(store.enqueue_out(&serde_json::json!({"type":"c"})).unwrap(), 43);
+        assert!(pending[0].2.contains("\"a\""));
+        assert_eq!(store.enqueue_out("u_test", &serde_json::json!({"type":"c"})).unwrap(), 43);
     }
 
     /// 信任状态只有一份：重新配对直接替换，清掉后回到未配对；要跨重启保留。
@@ -513,10 +556,10 @@ mod tests {
     fn clear_outbox_keeps_ids_monotonic() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("daemon.db")).unwrap();
-        store.enqueue_out(&serde_json::json!({"type":"a"})).unwrap();
+        store.enqueue_out("u_test", &serde_json::json!({"type":"a"})).unwrap();
         store.clear_outbox().unwrap();
         assert!(store.pending_out(0, 10).unwrap().is_empty());
-        assert_eq!(store.enqueue_out(&serde_json::json!({"type":"b"})).unwrap(), 2);
+        assert_eq!(store.enqueue_out("u_test", &serde_json::json!({"type":"b"})).unwrap(), 2);
     }
 
     /// Worker 行、事件序号与块序号都要跨重启保留。
@@ -534,6 +577,7 @@ mod tests {
             queue: vec!["排队的一句".into()],
             needs_reload: false,
             detail: Some("上次失败的原因".into()),
+            origin: Some(Origin { device: "d_peer".into(), worker: "w_peer".into() }),
         };
         {
             let store = Store::open(&path).unwrap();
@@ -548,7 +592,73 @@ mod tests {
         assert_eq!(loaded.session_id.as_deref(), Some("s1"));
         assert_eq!(loaded.queue, vec!["排队的一句".to_string()]);
         assert_eq!(loaded.detail.as_deref(), Some("上次失败的原因"));
+        assert_eq!(loaded.origin, Some(Origin { device: "d_peer".into(), worker: "w_peer".into() }));
         assert_eq!(store.next_event_n("w_1").unwrap(), 3);
         assert_eq!(store.next_block_k("w_1").unwrap(), 2);
+    }
+
+    /// 设备名单整份替换、跨重启保留；重新配对（写信任）与解除配对都要清掉它。
+    #[test]
+    fn roster_survives_reopen_and_is_cleared_with_trust() {
+        use nion_agent_protocol::crypto::{Identity, Role, RosterDevice, RosterPayload};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.db");
+        let user = Identity::generate(Role::User);
+        let device = Identity::generate(Role::Device);
+        let roster = RosterPayload {
+            v: 1,
+            user: user.id(),
+            user_sign_pub: user.sign_pub(),
+            issued_at: 1_000,
+            devices: vec![RosterDevice {
+                id: device.id(),
+                name: "mac".into(),
+                os: "macos".into(),
+                sign_pub: device.sign_pub(),
+                box_pub: device.box_pub(),
+                box_sig: device.box_sig(),
+            }],
+        };
+        {
+            let store = Store::open(&path).unwrap();
+            assert!(store.roster().unwrap().is_none());
+            store.set_roster(&roster).unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.roster().unwrap().unwrap(), roster);
+        store
+            .set_trust(&Trust { user_id: user.id(), user_box_pub: user.box_pub() })
+            .unwrap();
+        assert!(store.roster().unwrap().is_none(), "重新配对必须清掉上一个手机签的名单");
+        store.set_roster(&roster).unwrap();
+        store.clear_trust().unwrap();
+        assert!(store.roster().unwrap().is_none(), "解除配对必须清掉名单");
+    }
+
+    /// 旧版本的库（outbox 没有收件人、workers 没有 origin）打开后要能用：旧帧按发给 user 处理。
+    #[test]
+    fn old_database_gains_recipient_and_origin_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL);
+                 CREATE TABLE workers (
+                     id TEXT PRIMARY KEY, agent TEXT NOT NULL, cwd TEXT NOT NULL, title TEXT NOT NULL,
+                     state TEXT NOT NULL, session_id TEXT, next_n INTEGER NOT NULL DEFAULT 0,
+                     next_k INTEGER NOT NULL DEFAULT 0, queue TEXT NOT NULL DEFAULT '[]',
+                     needs_reload INTEGER NOT NULL DEFAULT 0, detail TEXT);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.enqueue_out("u_test", &serde_json::json!({ "type": "device.info" })).unwrap(),
+            1
+        );
+        let pending = store.pending_out(0, 10).unwrap();
+        assert_eq!(pending[0].1.as_deref(), Some("u_test"));
     }
 }

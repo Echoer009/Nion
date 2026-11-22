@@ -1,26 +1,46 @@
 //! Hub：把 relay 收到的业务消息分派给 Worker，并把 Worker / 设备信息写进发件箱。
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use anyhow::Result;
 use nion_agent_protocol::crypto::Identity;
-use nion_agent_protocol::{now_ms, AgentInfo, EventKind, Msg, Policy, WorkerState};
+use nion_agent_protocol::{
+    now_ms, AgentInfo, Approve, EventKind, Msg, OpErrorCode, Origin, Policy, Via, WorkerState,
+};
 use tokio::sync::mpsc;
 
 use crate::agents::{probe_all, AgentProbe, AgentSpec, Installed};
 use crate::config::{home_dir, host_name, os_name, AgentOverride, Config};
+use crate::mcp::Bridge;
+use crate::peer;
 use crate::process;
 use crate::registry;
 use crate::store::{Store, WorkerRow};
 use crate::worker::{Worker, WorkerCmd};
 
-/// 共享上下文：配置、持久化、身份、外发唤醒。
+/// 一次还没回报的 `agent.ask`：结果回到哪台设备、用哪个 `req`。
+struct AskWaiter {
+    /// 发起方的 `req`，结果原样带回。
+    req: String,
+    /// 收件人：发起方的设备 id（本机发起时就是自己）。
+    to: String,
+}
+
+/// 共享上下文：配置、持久化、身份、设备间等待表、外发唤醒。
 pub struct Ctx {
     /// 手机可以整体改设备配置（`device.config.set`），所以要能写；读一律用 [`Ctx::cfg`]。
     pub cfg: RwLock<Config>,
     pub store: Arc<Store>,
     pub identity: Arc<Identity>,
+    /// 设备间请求的等待表（§7.6）。
+    pub pending: peer::Pending,
+    /// 等手机拍板的审批（§7.6）。
+    pub approvals: peer::Approvals,
+    /// 经 `agent.ask` 开的 Worker 已经在跑的那一轮：worker id → 待回报的请求（先进先出）。
+    asks: Mutex<HashMap<String, VecDeque<AskWaiter>>>,
+    /// 本机 MCP 桥（§8.4）；测试里也可以不设。
+    mcp: OnceLock<Bridge>,
     /// 只是“有新消息待发”的唤醒信号；真正的内容在 SQLite 发件箱里。
     wake: mpsc::UnboundedSender<()>,
 }
@@ -28,7 +48,16 @@ pub struct Ctx {
 impl Ctx {
     /// 新建上下文。
     pub fn new(cfg: Config, store: Arc<Store>, identity: Arc<Identity>, wake: mpsc::UnboundedSender<()>) -> Self {
-        Self { cfg: RwLock::new(cfg), store, identity, wake }
+        Self {
+            cfg: RwLock::new(cfg),
+            store,
+            identity,
+            pending: peer::Pending::new(),
+            approvals: peer::Approvals::new(),
+            asks: Mutex::new(HashMap::new()),
+            mcp: OnceLock::new(),
+            wake,
+        }
     }
 
     /// 当前配置的快照：后台任务拿一份就走，不跨 await 持有读锁。
@@ -36,10 +65,27 @@ impl Ctx {
         self.cfg.read().unwrap().clone()
     }
 
-    /// 把一个业务消息落进发件箱，并叫醒 relay 任务。
+    /// 记下 MCP 桥（daemon 启动时调一次）。
+    pub fn set_mcp(&self, bridge: Bridge) {
+        let _ = self.mcp.set(bridge);
+    }
+
+    /// 本机 MCP 桥；没起桥（测试）时没有。
+    pub fn mcp(&self) -> Option<&Bridge> {
+        self.mcp.get()
+    }
+
+    /// 把一条发给信任手机的消息落进发件箱，并叫醒 relay 任务。
+    pub fn emit(&self, msg: &Msg) {
+        let Ok(Some(trust)) = self.store.trust() else { return };
+        self.emit_to(&trust.user_id, msg);
+    }
+
+    /// 把一条发给 `to`（信任的 user 或名单里的设备）的消息落进发件箱。
     ///
     /// 还没配对时直接丢掉：没有信任的 user 就没有收件人，攒着只会把发件箱塞满永远发不出去的帧。
-    pub fn emit(&self, msg: &Msg) {
+    /// 收件人是否还在名单里由 relay 发送时检查（名单会被手机换掉）。
+    pub fn emit_to(&self, to: &str, msg: &Msg) {
         match self.store.trust() {
             Ok(Some(_)) => {}
             Ok(None) => return,
@@ -49,12 +95,78 @@ impl Ctx {
             }
         }
         let value = serde_json::to_value(msg).expect("业务消息必须可序列化");
-        if let Err(e) = self.store.enqueue_out(&value) {
+        if let Err(e) = self.store.enqueue_out(to, &value) {
             eprintln!("[daemon] 写发件箱失败：{e:#}");
             return;
         }
         let _ = self.wake.send(());
     }
+
+    /// 登记一次 `agent.ask`：`worker` 的这一轮结束后把结果回给 `to`。
+    pub fn add_ask(&self, worker: &str, req: String, to: String) {
+        self.asks
+            .lock()
+            .unwrap()
+            .entry(worker.to_string())
+            .or_default()
+            .push_back(AskWaiter { req, to });
+    }
+
+    /// 回报一次 `agent.ask` 的结果：本机发起的直接交给等待表，别的设备走发件箱。
+    ///
+    /// `req` 是这一轮对应的那个请求（只有它该拿到结果）。没有等着的请求时什么都不做。
+    pub fn report_ask(&self, worker: &str, req: &str, state: WorkerState, text: String) {
+        if let Some(waiter) = self.take_ask(worker, Some(req)) {
+            self.deliver_ask(worker, waiter, state, text);
+        }
+    }
+
+    /// Worker 停了 / 失败了：还没跑完的 `agent.ask` 全部回这个状态，
+    /// 不然发起方只能白白等到超时。
+    pub fn fail_asks(&self, worker: &str, state: WorkerState) {
+        while let Some(waiter) = self.take_ask(worker, None) {
+            self.deliver_ask(worker, waiter, state, String::new());
+        }
+    }
+
+    /// 取这个 Worker 的一次还没回报的 `agent.ask`：给了 `req` 就精确找它，否则取最早的。
+    fn take_ask(&self, worker: &str, req: Option<&str>) -> Option<AskWaiter> {
+        let mut asks = self.asks.lock().unwrap();
+        let queue = asks.get_mut(worker)?;
+        match req {
+            Some(req) => queue.iter().position(|waiter| waiter.req == req).and_then(|i| queue.remove(i)),
+            None => queue.pop_front(),
+        }
+    }
+
+    /// 把一次 `agent.ask` 的结果交给发起方。
+    fn deliver_ask(&self, worker: &str, waiter: AskWaiter, state: WorkerState, text: String) {
+        let msg = Msg::AgentAskResult { req: waiter.req, worker: worker.to_string(), state, text };
+        if waiter.to == self.identity.id() {
+            self.pending.resolve(&msg);
+        } else {
+            self.emit_to(&waiter.to, &msg);
+        }
+    }
+
+}
+
+/// 启动一个 Worker 需要的全部参数。
+struct NewWorker {
+    /// 手机或 `agent.ask` 生成的 `w_<uuid>`。
+    worker: String,
+    /// agent 标识。
+    agent: String,
+    /// 工作目录（启动前已校验在 roots 之下）。
+    cwd: String,
+    /// 标题。
+    title: String,
+    /// 首条 prompt。
+    prompt: String,
+    /// 经 `agent.ask` 开的时候才有：这一轮的输出回给这个 `req`。
+    ask_req: Option<String>,
+    /// 经 `agent.ask` 开的时候才有：来源设备与来源 Worker。
+    origin: Option<Origin>,
 }
 
 /// daemon 的运行时中枢。
@@ -172,7 +284,7 @@ impl Hub {
         }
     }
 
-    /// 处理一条 user 发来的业务消息。
+    /// 处理一条信任手机发来的业务消息。
     pub async fn handle(self: &Arc<Self>, msg: Msg) {
         match msg {
             Msg::DeviceRefresh => {
@@ -184,7 +296,7 @@ impl Hub {
                 tokio::spawn(async move { hub.report_device(true).await });
             }
             Msg::WorkerSpawn { worker, agent, cwd, title, prompt } => {
-                self.spawn(worker, agent, cwd, title, prompt).await;
+                self.spawn(NewWorker { worker, agent, cwd, title, prompt, ask_req: None, origin: None }).await;
             }
             Msg::WorkerSend { worker, text } => {
                 self.dispatch(&worker, WorkerCmd::Send(text)).await;
@@ -233,14 +345,170 @@ impl Hub {
                 let hub = self.clone();
                 tokio::spawn(async move { hub.report_device(agents_changed).await });
             }
+            Msg::MeshRoster { roster } => {
+                peer::accept_roster(&self.ctx, &roster);
+            }
+            Msg::MeshApprovalDecide { approval, allow } => {
+                if !self.ctx.approvals.decide(&approval, allow) {
+                    eprintln!("[daemon] 审批 {approval} 已经失效，忽略这次决定");
+                }
+            }
+            Msg::SettingsResult { req, result } => {
+                let msg = Msg::SettingsResult { req, result };
+                if !self.ctx.pending.resolve(&msg) {
+                    eprintln!("[daemon] 设置结果没有等着的请求，丢弃");
+                }
+            }
             // device → user 的类型不该从 user 来；未知类型前面已经被忽略。
             _ => {}
         }
     }
 
+    /// 处理一条名单里设备发来的业务消息（§7.6）：只认请求、`agent.ask` 与它们的结果。
+    pub async fn handle_device(self: &Arc<Self>, from: String, msg: Msg) {
+        match msg {
+            // 文件与命令可能很慢，不能挡住 relay 的读循环；审批的等待也在那个任务里。
+            Msg::FsList { .. } | Msg::FsRead { .. } | Msg::FsWrite { .. } | Msg::ShellExec { .. } => {
+                tokio::spawn(crate::mesh::handle_device(self.ctx.clone(), from, msg));
+            }
+            ask @ Msg::AgentAsk { .. } => {
+                let hub = self.clone();
+                tokio::spawn(async move { hub.peer_ask(from, ask).await });
+            }
+            Msg::FsListResult { .. }
+            | Msg::FsReadResult { .. }
+            | Msg::FsWriteResult { .. }
+            | Msg::ShellExecResult { .. }
+            | Msg::OpError { .. }
+            | Msg::AgentAskResult { .. } => {
+                if !self.ctx.pending.resolve(&msg) {
+                    eprintln!("[daemon] 来自 {from} 的结果没有等着的请求，丢弃");
+                }
+            }
+            // 设备只能发上表里的类型，其余（含 device → user 的消息）一律丢。
+            other => eprintln!("[daemon] 忽略设备 {from} 发来的 {} 消息", type_of(&other)),
+        }
+    }
+
+    /// 目标设备这一侧处理 `agent.ask`：`approve="ask"` 时先请手机批准，再开 Worker 或续一轮。
+    async fn peer_ask(self: &Arc<Self>, from: String, ask: Msg) {
+        let req = peer::req_of(&ask).expect("agent.ask 带 req").to_string();
+        let Some(via) = peer::via_of(&ask).cloned() else {
+            self.ctx.emit_to(
+                &from,
+                &Msg::OpError {
+                    req,
+                    code: OpErrorCode::BadRequest,
+                    message: "设备间请求必须带 via".to_string(),
+                },
+            );
+            return;
+        };
+        let policy = match self.ctx.store.policy() {
+            Ok(policy) => policy,
+            Err(e) => {
+                self.ctx.emit_to(
+                    &from,
+                    &Msg::OpError { req, code: OpErrorCode::Io, message: format!("读设备策略失败：{e:#}") },
+                );
+                return;
+            }
+        };
+        if policy.approve == Approve::Ask {
+            let approval = peer::new_id("a_");
+            let op = match peer::approval_op(&ask) {
+                Ok(op) => op,
+                Err((code, message)) => {
+                    self.ctx.emit_to(&from, &Msg::OpError { req, code, message });
+                    return;
+                }
+            };
+            if !peer::ask_approval(&self.ctx, &approval, &from, &via, op).await {
+                self.ctx.emit_to(
+                    &from,
+                    &Msg::OpError { req, code: OpErrorCode::Denied, message: "手机没有允许这次请求".to_string() },
+                );
+                return;
+            }
+        }
+        let Msg::AgentAsk { agent, cwd, prompt, title, worker, .. } = ask else { return };
+        let error_req = req.clone();
+        if let Err((code, message)) = self.run_ask(req, from.clone(), agent, cwd, prompt, title, worker, via).await {
+            self.ctx.emit_to(&from, &Msg::OpError { req: error_req, code, message });
+        }
+    }
+
+    /// 本机 Worker 经 MCP 的 `nion_ask`：开新 Worker 或续一轮，结果同样回给本机等待表（§8.4）。
+    pub async fn local_ask(self: &Arc<Self>, ask: Msg) -> Result<(), (OpErrorCode, String)> {
+        let Msg::AgentAsk { req, agent, cwd, prompt, title, worker, via, .. } = ask else {
+            unreachable!("local_ask 只接受 agent.ask")
+        };
+        let me = self.ctx.identity.id();
+        self.run_ask(req, me, agent, cwd, prompt, title, worker, via).await
+    }
+
+    /// `agent.ask` 的共用部分：校验 → 登记结果回调 → 开新 Worker / 续一轮。
+    ///
+    /// `from` 是发起方的设备 id；本机发起时就是自己。登记必须先于启动，否则一轮结束得比登记早，
+    /// 结果就丢了。
+    #[allow(clippy::too_many_arguments)]
+    async fn run_ask(
+        self: &Arc<Self>,
+        req: String,
+        from: String,
+        agent: String,
+        cwd: Option<String>,
+        prompt: String,
+        title: String,
+        worker: Option<String>,
+        via: Via,
+    ) -> Result<(), (OpErrorCode, String)> {
+        let Some(worker) = worker else {
+            let cwd = match cwd {
+                Some(cwd) => cwd,
+                None => self
+                    .ctx
+                    .cfg()
+                    .roots
+                    .first()
+                    .cloned()
+                    .ok_or((OpErrorCode::BadRequest, "本机没有配置 roots".to_string()))?,
+            };
+            let target = crate::mesh::check_dir(&self.ctx, &cwd)?;
+            let cwd = crate::process::validate_cwd(&target.to_string_lossy(), &self.ctx.cfg().roots)
+                .map_err(|e| (OpErrorCode::OutOfScope, format!("{e:#}")))?;
+            if !self.specs().await.iter().any(|spec| spec.id == agent) {
+                return Err((OpErrorCode::BadRequest, format!("未知 agent：{agent}")));
+            }
+            let worker = peer::new_id("w_");
+            self.ctx.add_ask(&worker, req.clone(), from.clone());
+            self.spawn(NewWorker {
+                worker,
+                agent,
+                cwd: cwd.to_string_lossy().into_owned(),
+                title,
+                prompt,
+                ask_req: Some(req),
+                origin: Some(Origin { device: from, worker: via.worker }),
+            })
+            .await;
+            return Ok(());
+        };
+        // 续一轮：只能是本机经 `agent.ask` 开出来的 Worker（手机开的、不存在的都算参数错误）。
+        let row = match self.ctx.store.load_worker(&worker) {
+            Ok(Some(row)) if row.origin.is_some() => row,
+            Ok(_) => return Err((OpErrorCode::BadRequest, format!("{worker} 不是 agent.ask 开的 Worker"))),
+            Err(e) => return Err((OpErrorCode::Io, format!("读 Worker 失败：{e:#}"))),
+        };
+        self.ctx.add_ask(&row.id, req.clone(), from);
+        self.dispatch(&row.id, WorkerCmd::Ask { req, text: prompt }).await;
+        Ok(())
+    }
+
     /// 启动一个 Worker：先做不依赖探测的校验（agent 在不在表里、cwd 边界）并落盘，
     /// 再交给后台任务等探测结果、拉起进程。这样 relay 读取任务不会被探测卡住。
-    async fn spawn(self: &Arc<Self>, worker: String, agent: String, cwd: String, title: String, prompt: String) {
+    async fn spawn(self: &Arc<Self>, new: NewWorker) {
+        let NewWorker { worker, agent, cwd, title, prompt, ask_req, origin } = new;
         // 幂等：relay 可能重投同一帧。
         let known = self.workers.lock().unwrap().contains_key(&worker)
             || self.ctx.store.load_worker(&worker).ok().flatten().is_some();
@@ -248,13 +516,13 @@ impl Hub {
             return;
         }
         let Some(spec) = self.specs().await.into_iter().find(|s| s.id == agent) else {
-            self.failed_row(worker, agent.clone(), cwd, title, format!("未知 agent：{agent}"));
+            self.failed_row(worker, agent.clone(), cwd, title, format!("未知 agent：{agent}"), origin);
             return;
         };
         let cwd_path = match process::validate_cwd(&cwd, &self.ctx.cfg().roots) {
             Ok(path) => path,
             Err(e) => {
-                self.failed_row(worker, agent, cwd, title, format!("{e:#}"));
+                self.failed_row(worker, agent, cwd, title, format!("{e:#}"), origin);
                 return;
             }
         };
@@ -269,17 +537,24 @@ impl Hub {
             queue: Vec::new(),
             needs_reload: false,
             detail: None,
+            origin,
         };
         if let Err(e) = self.ctx.store.save_worker(&row) {
             eprintln!("[daemon] 保存 Worker 失败：{e:#}");
             return;
         }
         let hub = self.clone();
-        tokio::spawn(async move { hub.start_worker(row, spec, prompt).await });
+        tokio::spawn(async move { hub.start_worker(row, spec, prompt, ask_req).await });
     }
 
     /// 探测完 agent、确认可用后真正拉起 Worker，并把首条 prompt 交给它。
-    async fn start_worker(self: Arc<Self>, mut row: WorkerRow, spec: AgentSpec, prompt: String) {
+    async fn start_worker(
+        self: Arc<Self>,
+        mut row: WorkerRow,
+        spec: AgentSpec,
+        prompt: String,
+        ask_req: Option<String>,
+    ) {
         if self.probes.lock().unwrap().is_empty() {
             self.probe_all_agents(false).await;
         }
@@ -299,7 +574,11 @@ impl Hub {
         let cap = self.load_session(&row.agent);
         tokio::spawn(Worker::new(self.ctx.clone(), row, spec, cap).run(rx));
         // 首条 prompt 走和 worker.send 一样的路径：本轮结束后若还有排队则继续。
-        let _ = tx.send(WorkerCmd::Send(prompt));
+        let first = match ask_req {
+            Some(req) => WorkerCmd::Ask { req, text: prompt },
+            None => WorkerCmd::Send(prompt),
+        };
+        let _ = tx.send(first);
     }
 
     /// 把指令交给对应 Worker；没有活着的运行时（daemon 重启过）就按磁盘状态重建。
@@ -356,47 +635,39 @@ impl Hub {
         if let Err(e) = self.ctx.store.save_worker(&row) {
             eprintln!("[daemon] 保存 Worker 失败：{e:#}");
         }
-        self.ctx.emit(&Msg::WorkerStateMsg {
-            worker: row.id,
-            state: WorkerState::Stopped,
-            agent: row.agent,
-            cwd: row.cwd,
-            title: row.title,
-            session_id: row.session_id,
-            detail: None,
-            summary: None,
-            at: now_ms(),
-        });
+        self.ctx.emit(&state_msg(&row, WorkerState::Stopped, None, None));
+        self.ctx.fail_asks(&row.id, WorkerState::Stopped);
     }
 
     /// 给一个不存在的 / 已结束的 Worker 回 failed。
     fn failed_unknown(&self, worker: &str) {
-        let row = self.ctx.store.load_worker(worker).ok().flatten();
-        let (detail, agent, cwd, title) = match row {
-            Some(r) => {
-                let detail = match r.state {
-                    WorkerState::Stopped => "Worker 已停止".to_string(),
-                    WorkerState::Failed => r
-                        .detail
-                        .clone()
-                        .unwrap_or_else(|| "Worker 已失败，请重新 spawn".to_string()),
-                    _ => "未知 worker".to_string(),
-                };
-                (detail, r.agent, r.cwd, r.title)
-            }
-            None => ("未知 worker".to_string(), String::new(), String::new(), String::new()),
+        let loaded = self.ctx.store.load_worker(worker).ok().flatten();
+        let detail = match &loaded {
+            Some(row) => match row.state {
+                WorkerState::Stopped => "Worker 已停止".to_string(),
+                WorkerState::Failed => row
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| "Worker 已失败，请重新 spawn".to_string()),
+                _ => "未知 worker".to_string(),
+            },
+            None => "未知 worker".to_string(),
         };
-        self.ctx.emit(&Msg::WorkerStateMsg {
-            worker: worker.to_string(),
+        let mut row = loaded.unwrap_or_else(|| WorkerRow {
+            id: worker.to_string(),
+            agent: String::new(),
+            cwd: String::new(),
+            title: String::new(),
             state: WorkerState::Failed,
-            agent,
-            cwd,
-            title,
             session_id: None,
-            detail: Some(detail),
-            summary: None,
-            at: now_ms(),
+            queue: Vec::new(),
+            needs_reload: false,
+            detail: None,
+            origin: None,
         });
+        row.state = WorkerState::Failed;
+        self.ctx.emit(&state_msg(&row, WorkerState::Failed, Some(detail), None));
+        self.ctx.fail_asks(worker, WorkerState::Failed);
     }
 
     /// 把一个已有 Worker 行标成 failed 并通知手机。
@@ -407,34 +678,15 @@ impl Hub {
         if let Err(e) = self.ctx.store.save_worker(row) {
             eprintln!("[daemon] 保存 Worker 失败：{e:#}");
         }
-        self.ctx.emit(&Msg::WorkerStateMsg {
-            worker: row.id.clone(),
-            state: WorkerState::Failed,
-            agent: row.agent.clone(),
-            cwd: row.cwd.clone(),
-            title: row.title.clone(),
-            session_id: row.session_id.clone(),
-            detail: Some(detail),
-            summary: None,
-            at: now_ms(),
-        });
+        self.ctx.emit(&state_msg(row, WorkerState::Failed, Some(detail), None));
+        self.ctx.fail_asks(&row.id, WorkerState::Failed);
     }
 
     /// 为每个已知 Worker 发一次 `worker.state`（连上 relay / device.refresh 时）。
     fn emit_worker_states(&self) {
         let Ok(rows) = self.ctx.store.load_workers() else { return };
         for row in rows {
-            self.ctx.emit(&Msg::WorkerStateMsg {
-                worker: row.id,
-                state: row.state,
-                agent: row.agent,
-                cwd: row.cwd,
-                title: row.title,
-                session_id: row.session_id,
-                detail: row.detail,
-                summary: None,
-                at: now_ms(),
-            });
+            self.ctx.emit(&state_msg(&row, row.state, row.detail.clone(), None));
         }
     }
 
@@ -457,7 +709,15 @@ impl Hub {
     }
 
     /// 建一条 failed 状态的 Worker 记录并通知手机（启动前的校验失败都走这里）。
-    fn failed_row(&self, worker: String, agent: String, cwd: String, title: String, detail: String) {
+    fn failed_row(
+        &self,
+        worker: String,
+        agent: String,
+        cwd: String,
+        title: String,
+        detail: String,
+        origin: Option<Origin>,
+    ) {
         let mut row = WorkerRow {
             id: worker,
             agent,
@@ -468,6 +728,7 @@ impl Hub {
             queue: Vec::new(),
             needs_reload: false,
             detail: None,
+            origin,
         };
         self.fail_row(&mut row, detail);
     }
@@ -525,6 +786,30 @@ impl Hub {
     }
 }
 
+/// 一条 `worker.state`；`origin` 让手机知道这个 Worker 是别的哪台设备上的哪个 Worker 开的（§7.6）。
+fn state_msg(row: &WorkerRow, state: WorkerState, detail: Option<String>, summary: Option<String>) -> Msg {
+    Msg::WorkerStateMsg {
+        worker: row.id.clone(),
+        state,
+        agent: row.agent.clone(),
+        cwd: row.cwd.clone(),
+        title: row.title.clone(),
+        session_id: row.session_id.clone(),
+        detail,
+        summary,
+        origin: row.origin.clone(),
+        at: now_ms(),
+    }
+}
+
+/// 业务消息的 `type`（日志用）。
+fn type_of(msg: &Msg) -> String {
+    serde_json::to_value(msg)
+        .ok()
+        .and_then(|value| value.get("type").and_then(|t| t.as_str()).map(str::to_string))
+        .unwrap_or_default()
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -532,7 +817,8 @@ mod tests {
 
     use crate::config::{os_name, AgentOverride, Config};
     use crate::store::Trust;
-    use nion_agent_protocol::{Approve, Scope};
+    use nion_agent_protocol::crypto::{Identity as PeerIdentity, Role, RosterDevice, RosterPayload};
+    use nion_agent_protocol::{Approve, Scope, Via};
 
     /// 假 agent 脚本的绝对路径。
     fn fake_script() -> String {
@@ -601,7 +887,7 @@ mod tests {
             .pending_out(0, 10_000)
             .unwrap()
             .into_iter()
-            .map(|(_, payload)| serde_json::from_str(&payload).unwrap())
+            .map(|(_, _, payload)| serde_json::from_str(&payload).unwrap())
             .collect()
     }
 
@@ -677,6 +963,7 @@ mod tests {
                 queue: Vec::new(),
                 needs_reload: false,
                 detail: None,
+                origin: None,
             })
             .unwrap();
 
@@ -730,6 +1017,7 @@ mod tests {
                 queue: Vec::new(),
                 needs_reload: true,
                 detail: None,
+                origin: None,
             })
             .unwrap();
     }
@@ -936,5 +1224,155 @@ mod tests {
         assert_eq!(roots, vec![new_root.to_string_lossy().into_owned()]);
         assert_eq!(agent_overrides.len(), 1);
         assert_eq!(agent_overrides[0].id, "fake");
+    }
+
+    /// 发件箱里的（收件人, 业务消息）。
+    fn outbox(hub: &Hub) -> Vec<(Option<String>, serde_json::Value)> {
+        hub.ctx
+            .store
+            .pending_out(0, 10_000)
+            .unwrap()
+            .into_iter()
+            .map(|(_, to, payload)| (to, serde_json::from_str(&payload).unwrap()))
+            .collect()
+    }
+
+    /// 等到发件箱里出现满足条件的消息（最多 10 秒），返回它的收件人与内容。
+    async fn wait_outbox(
+        hub: &Hub,
+        what: &str,
+        pred: impl Fn(Option<&str>, &serde_json::Value) -> bool,
+    ) -> (Option<String>, serde_json::Value) {
+        for _ in 0..500 {
+            for (to, msg) in outbox(hub) {
+                if pred(to.as_deref(), &msg) {
+                    return (to, msg);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("等待「{what}」超时，发件箱：{:#?}", outbox(hub));
+    }
+
+    /// 名单只认信任手机签的、而且 `issued_at` 必须比已存的更新；重新配对清空名单。
+    #[tokio::test]
+    async fn roster_takes_only_newer_from_the_trusted_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let hub = hub_with_fake(dir.path(), &root);
+        let user = PeerIdentity::generate(Role::User);
+        let peer = PeerIdentity::generate(Role::Device);
+        hub.ctx
+            .store
+            .set_trust(&Trust { user_id: user.id(), user_box_pub: user.box_pub() })
+            .unwrap();
+        let payload = |signer: &PeerIdentity, issued_at: i64| RosterPayload {
+            v: 1,
+            user: signer.id(),
+            user_sign_pub: signer.sign_pub(),
+            issued_at,
+            devices: vec![RosterDevice {
+                id: peer.id(),
+                name: "vps".into(),
+                os: "linux".into(),
+                sign_pub: peer.sign_pub(),
+                box_pub: peer.box_pub(),
+                box_sig: peer.box_sig(),
+            }],
+        };
+        let stored_at = |hub: &Hub| hub.ctx.store.roster().unwrap().unwrap().issued_at;
+
+        hub.handle(Msg::MeshRoster { roster: user.sign_roster(&payload(&user, 2_000)) }).await;
+        assert_eq!(stored_at(&hub), 2_000);
+
+        // 旧名单（比如重放）不能把新名单顶掉。
+        hub.handle(Msg::MeshRoster { roster: user.sign_roster(&payload(&user, 1_000)) }).await;
+        assert_eq!(stored_at(&hub), 2_000);
+
+        // 别的 user 签的名单整份丢弃。
+        let other = PeerIdentity::generate(Role::User);
+        hub.handle(Msg::MeshRoster { roster: other.sign_roster(&payload(&other, 3_000)) }).await;
+        assert_eq!(stored_at(&hub), 2_000);
+
+        // 重新配对（替换信任）清空上一个手机签的名单。
+        hub.ctx
+            .store
+            .set_trust(&Trust { user_id: other.id(), user_box_pub: other.box_pub() })
+            .unwrap();
+        assert!(hub.ctx.store.roster().unwrap().is_none());
+    }
+
+    /// 别的设备 `agent.ask`：开出的 Worker 带 origin 上报手机，结果回给发起方；`worker` 续一轮；
+    /// 不是 `agent.ask` 开的 Worker 续聊是 `bad_request`。
+    #[tokio::test]
+    async fn peer_ask_spawns_worker_with_origin_and_returns_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let hub = hub_with_fake(dir.path(), &root);
+        hub.ctx
+            .store
+            .set_policy(&Policy { scope: Scope::All, approve: Approve::Auto })
+            .unwrap();
+        let via = Via { worker: "w_caller".into(), agent: "fake".into(), title: "调用方".into() };
+        let ask = |req: &str, worker: Option<String>, prompt: &str| Msg::AgentAsk {
+            req: req.into(),
+            agent: "fake".into(),
+            cwd: None,
+            prompt: prompt.into(),
+            title: "远程".into(),
+            worker,
+            via: via.clone(),
+        };
+
+        hub.handle_device("d_peer".into(), ask("r_1", None, "你好")).await;
+        let (to, result) = wait_outbox(&hub, "第一条 ask_result", |_, m| {
+            m["type"] == "agent.ask_result" && m["req"] == "r_1"
+        })
+        .await;
+        assert_eq!(to.as_deref(), Some("d_peer"), "结果必须回给发起的设备");
+        assert_eq!(result["state"], "idle");
+        assert!(result["text"].as_str().unwrap().contains("假 agent"), "{result}");
+        let worker = result["worker"].as_str().unwrap().to_string();
+        assert!(worker.starts_with("w_"), "{worker}");
+
+        let (_, state) = wait_outbox(&hub, "带 origin 的 worker.state", |to, m| {
+            to == Some("u_test") && m["type"] == "worker.state" && m["worker"] == worker.as_str()
+        })
+        .await;
+        assert_eq!(state["origin"]["device"], "d_peer");
+        assert_eq!(state["origin"]["worker"], "w_caller");
+
+        // 续一轮：同一个 Worker，结果按新的 req 回给发起方。
+        hub.handle_device("d_peer".into(), ask("r_2", Some(worker.clone()), "再说一句")).await;
+        let (_, second) = wait_outbox(&hub, "第二条 ask_result", |_, m| {
+            m["type"] == "agent.ask_result" && m["req"] == "r_2"
+        })
+        .await;
+        assert_eq!(second["worker"], worker.as_str());
+        assert_eq!(second["state"], "idle");
+
+        // 手机开的 Worker（没有 origin）不能经 agent.ask 续聊。
+        hub.ctx
+            .store
+            .save_worker(&WorkerRow {
+                id: "w_phone".into(),
+                agent: "fake".into(),
+                cwd: root.to_string_lossy().into_owned(),
+                title: "手机开的".into(),
+                state: WorkerState::Idle,
+                session_id: None,
+                queue: Vec::new(),
+                needs_reload: false,
+                detail: None,
+                origin: None,
+            })
+            .unwrap();
+        hub.handle_device("d_peer".into(), ask("r_3", Some("w_phone".into()), "接着聊")).await;
+        let (to, error) = wait_outbox(&hub, "bad_request", |_, m| {
+            m["type"] == "op.error" && m["req"] == "r_3"
+        })
+        .await;
+        assert_eq!(to.as_deref(), Some("d_peer"));
+        assert_eq!(error["code"], "bad_request", "{error}");
     }
 }

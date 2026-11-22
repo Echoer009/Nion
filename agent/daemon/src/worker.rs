@@ -4,13 +4,14 @@
 //! `worker.send` → ensure_ready（initialize / session-new / session-load）→ `session/prompt`
 //! → 期间收 `session/update`（可能夹权限请求）→ prompt 响应 → `turn_end` + `idle`。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use nion_agent_protocol::{
     now_ms, AskAnswer, AskQuestion, BlockOp, EventKind, Msg, PermissionOption, PlanEntry, WorkerState,
+    ASK_TEXT_MAX,
 };
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -35,6 +36,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub enum WorkerCmd {
     /// 发一句话；正在跑一轮时排队。
     Send(String),
+    /// `agent.ask` 要的一轮：这一轮结束把输出回给这个 `req` 的发起方。
+    Ask { req: String, text: String },
     /// 回答一次权限请求。
     Decide { request_id: String, option_id: String },
     /// 回答一次提问（`None` 表示拒绝回答 → decline）。
@@ -102,12 +105,18 @@ pub struct Worker {
     fail_detail: Option<String>,
     /// toolCallId → 最近一次看到的标题。ACP 的 tool_call_update 常常只带 status，整块替换时要沿用之前的标题。
     tool_titles: HashMap<String, String>,
+    /// 正在跑的这一轮对应的 `agent.ask`（不是 ask 来的轮次就是 None）。
+    turn_ask: Option<String>,
+    /// 和 `row.queue` 对齐的排队标记：哪一条排队消息是 `agent.ask` 的。
+    queued_asks: VecDeque<Option<String>>,
 }
 
 impl Worker {
     /// 从持久化行恢复/新建一个 Worker。
     pub fn new(ctx: Arc<Ctx>, row: WorkerRow, spec: AgentSpec, load_session_cap: bool) -> Self {
         let state = row.state;
+        // 上次留下的排队消息没有 `agent.ask` 标记（请求只活在发起方的内存里）。
+        let queued_asks = row.queue.iter().map(|_| None).collect();
         Self {
             ctx,
             row,
@@ -126,6 +135,8 @@ impl Worker {
             last_agent: String::new(),
             fail_detail: None,
             tool_titles: HashMap::new(),
+            turn_ask: None,
+            queued_asks,
         }
     }
 
@@ -163,7 +174,8 @@ impl Worker {
     /// 处理一条指令；返回 false 表示主循环该退出了。
     async fn handle_cmd(&mut self, cmd: WorkerCmd) -> bool {
         match cmd {
-            WorkerCmd::Send(text) => self.on_send(text).await,
+            WorkerCmd::Send(text) => self.on_send(text, None).await,
+            WorkerCmd::Ask { req, text } => self.on_send(text, Some(req)).await,
             WorkerCmd::Decide { request_id, option_id } => {
                 self.on_decide(&request_id, &option_id).await
             }
@@ -177,24 +189,28 @@ impl Worker {
         true
     }
 
-    /// `worker.send`：空闲就开一轮，跑着就排队。
-    async fn on_send(&mut self, text: String) {
+    /// `worker.send` / `agent.ask`：空闲就开一轮，跑着就排队（`ask_req` 跟着那一条排队消息走）。
+    async fn on_send(&mut self, text: String, ask_req: Option<String>) {
         if let Some(detail) = self.fail_detail.clone() {
             self.emit_state(WorkerState::Failed, Some(detail), None);
+            // 已经失败的 Worker 不会再跑这一轮：等着的 `agent.ask` 立刻回失败，别让它干等。
+            self.ctx.fail_asks(&self.row.id, WorkerState::Failed);
             return;
         }
         if self.running {
             self.row.queue.push(text);
+            self.queued_asks.push_back(ask_req);
             self.persist();
             return;
         }
-        if let Err(e) = self.begin_turn(text).await {
+        if let Err(e) = self.begin_turn(text, ask_req).await {
             self.fail(format!("{e:#}"));
         }
     }
 
     /// 开始一轮：确保 agent 就绪 → 记 user 块 → 发 `session/prompt`。
-    async fn begin_turn(&mut self, text: String) -> Result<()> {
+    async fn begin_turn(&mut self, text: String, ask_req: Option<String>) -> Result<()> {
+        self.turn_ask = ask_req;
         self.ensure_ready().await?;
         self.flush_buf();
         self.agent_block = None;
@@ -238,11 +254,12 @@ impl Worker {
                 bail!("agent 不支持恢复会话");
             }
             let id = self.next_req_id();
+            let servers = self.mcp_servers();
             let conn = self.conn.as_mut().expect("刚放进连接");
             conn.request(
                 id,
                 "session/load",
-                json!({"sessionId": session, "cwd": cwd, "mcpServers": []}),
+                json!({"sessionId": session, "cwd": cwd, "mcpServers": servers}),
             )
             .await?;
             conn.await_response(id, REQUEST_TIMEOUT).await?;
@@ -260,8 +277,9 @@ impl Worker {
             );
         } else {
             let id = self.next_req_id();
+            let servers = self.mcp_servers();
             let conn = self.conn.as_mut().expect("刚放进连接");
-            conn.request(id, "session/new", json!({"cwd": cwd, "mcpServers": []})).await?;
+            conn.request(id, "session/new", json!({"cwd": cwd, "mcpServers": servers})).await?;
             let result = conn.await_response(id, REQUEST_TIMEOUT).await?;
             let session = result
                 .get("sessionId")
@@ -272,6 +290,23 @@ impl Worker {
             self.persist();
         }
         Ok(())
+    }
+
+    /// `session/new` / `session/load` 的 `mcpServers`：挂上本机桥，agent 由此拿到 `nion_*` 工具（§8.4）。
+    fn mcp_servers(&self) -> Value {
+        let Some(bridge) = self.ctx.mcp() else { return json!([]) };
+        // 拿不到自己的可执行文件路径（例如二进制被删）时不挂 MCP，agent 照常可用。
+        let Ok(exe) = std::env::current_exe() else { return json!([]) };
+        json!([{
+            "name": "nion",
+            "command": exe.to_string_lossy(),
+            "args": ["mcp"],
+            "env": [
+                {"name": "NION_MCP_URL", "value": bridge.url},
+                {"name": "NION_MCP_TOKEN", "value": bridge.token},
+                {"name": "NION_MCP_WORKER", "value": self.row.id},
+            ],
+        }])
     }
 
     /// `worker.decide`：把选项回给 agent。
@@ -365,6 +400,9 @@ impl Worker {
         self.row.queue.clear();
         self.close_conn();
         self.emit_state(WorkerState::Stopped, None, None);
+        // 被停掉的这一轮没有完整输出，结果里的 text 留空。
+        self.turn_ask = None;
+        self.ctx.fail_asks(&self.row.id, WorkerState::Stopped);
     }
 
     /// 处理 agent 发来的一条消息（请求 / 通知 / 响应）。
@@ -414,8 +452,13 @@ impl Worker {
         self.event(EventKind::TurnEnd, block, BlockOp::Set, Some(reason), None, None, None);
         let summary = self.summary();
         self.emit_state(WorkerState::Idle, None, summary);
-        if let Some(next) = self.take_queued() {
-            if let Err(e) = self.begin_turn(next).await {
+        // 这一轮是 `agent.ask` 要的：把输出回给它（超过上限保留结尾）。
+        let text = tail_bytes(&self.last_agent);
+        if let Some(req) = self.turn_ask.take() {
+            self.ctx.report_ask(&self.row.id, &req, WorkerState::Idle, text);
+        }
+        if let Some((next, ask_req)) = self.take_queued() {
+            if let Err(e) = self.begin_turn(next, ask_req).await {
                 self.fail(format!("{e:#}"));
             }
         }
@@ -666,6 +709,9 @@ impl Worker {
         if self.fail_detail.is_some() {
             return;
         }
+        // 这一轮跑到一半才失败：已经产出的文本仍然要交给 `agent.ask` 的发起方。
+        let turn_text = if self.running { tail_bytes(&self.last_agent) } else { String::new() };
+        let turn_ask = self.turn_ask.take();
         self.flush_buf();
         self.running = false;
         self.fail_detail = Some(detail.clone());
@@ -678,6 +724,10 @@ impl Worker {
         self.close_conn();
         self.row.queue.clear();
         self.emit_state(WorkerState::Failed, Some(detail), None);
+        if let Some(req) = turn_ask {
+            self.ctx.report_ask(&self.row.id, &req, WorkerState::Failed, turn_text);
+        }
+        self.ctx.fail_asks(&self.row.id, WorkerState::Failed);
     }
 
     /// 主循环退出时收尾：杀进程。
@@ -693,14 +743,15 @@ impl Worker {
         }
     }
 
-    /// 从队列取下一条待发消息。
-    fn take_queued(&mut self) -> Option<String> {
+    /// 从队列取下一条待发消息，连同它的 `agent.ask` 标记。
+    fn take_queued(&mut self) -> Option<(String, Option<String>)> {
         if self.row.queue.is_empty() {
             return None;
         }
         let next = self.row.queue.remove(0);
+        let ask_req = self.queued_asks.pop_front().flatten();
         self.persist();
-        Some(next)
+        Some((next, ask_req))
     }
 
     /// 最后一条 agent 消息的末尾（≤600 字）。
@@ -776,6 +827,7 @@ impl Worker {
             session_id: self.row.session_id.clone(),
             detail,
             summary,
+            origin: self.row.origin.clone(),
             at: now_ms(),
         });
     }
@@ -803,6 +855,18 @@ impl Worker {
             eprintln!("[daemon] 保存 Worker 状态失败：{e:#}");
         }
     }
+}
+
+/// `agent.ask_result.text` 的上限处理：超过 `ASK_TEXT_MAX` 字节时保留结尾，且不切断 UTF-8 字符。
+fn tail_bytes(text: &str) -> String {
+    if text.len() <= ASK_TEXT_MAX {
+        return text.to_string();
+    }
+    let mut start = text.len() - ASK_TEXT_MAX;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_string()
 }
 
 /// 取 ACP content 里的文本（只处理 `type: text`）。
@@ -848,6 +912,7 @@ mod tests {
         /// 持有临时目录，drop 时清理。
         _dir: tempfile::TempDir,
         store: Arc<Store>,
+        ctx: Arc<Ctx>,
         tx: mpsc::UnboundedSender<WorkerCmd>,
     }
 
@@ -855,6 +920,11 @@ mod tests {
         /// 发一条指令。
         fn send(&self, cmd: WorkerCmd) {
             self.tx.send(cmd).unwrap();
+        }
+
+        /// 登记一次 `agent.ask`：结果会回到发件箱里的 `u_test`。
+        fn expect_ask(&self, req: &str) {
+            self.ctx.add_ask("w_test", req.to_string(), "u_test".to_string());
         }
     }
 
@@ -895,10 +965,11 @@ mod tests {
             queue: Vec::new(),
             needs_reload: false,
             detail: None,
+            origin: None,
         };
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(Worker::new(ctx, row, spec, false).run(rx));
-        Fixture { _dir: dir, store, tx }
+        tokio::spawn(Worker::new(ctx.clone(), row, spec, false).run(rx));
+        Fixture { _dir: dir, store, ctx, tx }
     }
 
     /// 发件箱里的全部业务消息（测试里没有 relay，所以不会有人删）。
@@ -907,7 +978,7 @@ mod tests {
             .pending_out(0, 10_000)
             .unwrap()
             .into_iter()
-            .map(|(_, payload)| serde_json::from_str(&payload).unwrap())
+            .map(|(_, _, payload)| serde_json::from_str(&payload).unwrap())
             .collect()
     }
 
@@ -1133,6 +1204,7 @@ mod tests {
             queue: Vec::new(),
             needs_reload: false,
             detail: None,
+            origin: None,
         };
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(Worker::new(ctx, row, spec, false).run(rx));
@@ -1303,6 +1375,7 @@ mod tests {
             queue: Vec::new(),
             needs_reload: false,
             detail: None,
+            origin: None,
         };
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(Worker::new(ctx, row, spec, false).run(rx));
@@ -1328,5 +1401,53 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("等待「{what}」超时，已收到：{:#?}", messages(store));
+    }
+
+    /// `agent.ask` 的 Worker：这一轮结束把输出回给发起方，`req` 原样带回。
+    #[tokio::test]
+    async fn ask_result_reports_turn_text() {
+        let f = start("ok").await;
+        f.expect_ask("r_ask");
+        f.send(WorkerCmd::Ask { req: "r_ask".into(), text: "帮我看一下".into() });
+        let msgs = wait_until(&f.store, "ask_result", |m| {
+            m.iter().any(|x| x["type"] == "agent.ask_result" && x["req"] == "r_ask")
+        })
+        .await;
+        let result = msgs.iter().find(|m| m["type"] == "agent.ask_result").unwrap();
+        assert_eq!(result["worker"], "w_test");
+        assert_eq!(result["state"], "idle");
+        assert!(result["text"].as_str().unwrap().contains("假 agent"), "{result}");
+    }
+
+    /// `agent.ask_result.text` 超过上限时保留结尾，并且不能切断 UTF-8 字符。
+    #[test]
+    fn ask_text_keeps_a_valid_utf8_tail() {
+        let long = "一".repeat(ASK_TEXT_MAX);
+        let tail = tail_bytes(&long);
+        assert!(tail.len() <= ASK_TEXT_MAX);
+        assert!(tail.ends_with('一'), "必须保留结尾");
+        assert_eq!(tail.len() % 3, 0, "不能切断 3 字节的中文");
+
+        // 切点正好落在 3 字节字符中间：要往后让，不能切出半个字符。
+        let text = format!("{}{}", "x".repeat(4), "二".repeat(ASK_TEXT_MAX / 3 + 2));
+        let tail = tail_bytes(&text);
+        assert!(tail.len() <= ASK_TEXT_MAX);
+        assert_eq!(tail.len() % 3, 0, "不能切断 3 字节的中文");
+        assert!(tail.ends_with('二'), "必须保留结尾");
+
+        assert_eq!(tail_bytes("短文本"), "短文本");
+    }
+
+    /// 手机自己发的话不会消耗挂着的 `agent.ask`：结果只回给对应那一轮。
+    #[tokio::test]
+    async fn phone_turn_does_not_answer_pending_ask() {
+        let f = start("ok").await;
+        f.expect_ask("r_ask");
+        f.send(WorkerCmd::Send("手机的话".into()));
+        let msgs = wait_until(&f.store, "idle", |m| has_state(m, "idle")).await;
+        assert!(
+            !msgs.iter().any(|m| m["type"] == "agent.ask_result"),
+            "手机那一轮不能替 agent.ask 回结果：{msgs:#?}"
+        );
     }
 }

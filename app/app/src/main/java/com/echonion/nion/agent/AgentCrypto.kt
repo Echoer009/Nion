@@ -49,6 +49,42 @@ data class AssertionPayload(
     val exp: Long,
 )
 
+/**
+ * 名单里的一台设备（协议 §7.6）—— 字段顺序即签名字节顺序。
+ *
+ * @property id `d_…` 设备 id
+ * @property name 设备名（手机从 `device.info` 得知，未上报时用 id）
+ * @property os `macos` / `windows` / `linux`，未上报时为空串
+ * @property signPub 设备 sign 公钥（b64）
+ * @property boxPub 设备 box 公钥（b64）
+ * @property boxSig sign 公钥对 box 公钥的背书（b64）
+ */
+data class RosterDevice(
+    val id: String,
+    val name: String,
+    val os: String,
+    val signPub: String,
+    val boxPub: String,
+    val boxSig: String,
+)
+
+/**
+ * 手机签发的设备名单载荷（协议 §7.6）。
+ *
+ * @property v 版本，固定 1
+ * @property user 签发者 user id
+ * @property userSignPub 签发者 sign 公钥（b64）
+ * @property issuedAt 签发时间（Unix 毫秒），设备只接受比已存更新的
+ * @property devices 名单里的全部设备
+ */
+data class RosterPayload(
+    val v: Long,
+    val user: String,
+    val userSignPub: String,
+    val issuedAt: Long,
+    val devices: List<RosterDevice>,
+)
+
 /** 登录断言校验结果，与 `/v2/login/redeem` 的错误码一一对应。 */
 sealed interface AssertionResult {
     /** 签名有效且未过期 */
@@ -81,6 +117,9 @@ object AgentCrypto {
 
     /** 登录断言签名对象的前缀 */
     private val ASSERTION_DOMAIN = "nion-auth-assertion-v1\n".toByteArray()
+
+    /** 设备名单签名对象的前缀 */
+    private val ROSTER_DOMAIN = "nion-roster-v1\n".toByteArray()
 
     /** RFC 4648 base32 字母表（principal id 用，编码后转小写） */
     private const val BASE32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
@@ -241,6 +280,39 @@ object AgentCrypto {
             ),
         ).toByteArray()
         val sig = sign(issuerSeed, ASSERTION_DOMAIN + json)
+        return "${b64(json)}.${b64(sig)}"
+    }
+
+    /**
+     * 用手机的公钥签发设备名单（协议 §7.6）：`b64(payload_json).b64(sig)`。
+     *
+     * 载荷 JSON 紧排、字段顺序固定（v, user, user_sign_pub, issued_at, devices），
+     * 与 Rust `serde_json::to_vec` 的输出逐字节一致 —— 签名对象就是这串字节。
+     *
+     * @param identity 手机身份（只有 user 角色会签发名单）
+     * @param payload 名单载荷
+     * @return `b64(payload_json).b64(sig)`
+     */
+    fun signRoster(identity: Identity, payload: RosterPayload): String {
+        val json = AgentJson.stringify(
+            mapOf(
+                "v" to payload.v,
+                "user" to payload.user,
+                "user_sign_pub" to payload.userSignPub,
+                "issued_at" to payload.issuedAt,
+                "devices" to payload.devices.map {
+                    mapOf(
+                        "id" to it.id,
+                        "name" to it.name,
+                        "os" to it.os,
+                        "sign_pub" to it.signPub,
+                        "box_pub" to it.boxPub,
+                        "box_sig" to it.boxSig,
+                    )
+                },
+            ),
+        ).toByteArray()
+        val sig = sign(identity.signSeedBytes, ROSTER_DOMAIN + json)
         return "${b64(json)}.${b64(sig)}"
     }
 

@@ -175,6 +175,7 @@ fun AgentScreen(
     val workers by hub.workers.collectAsState()
     val permissions by hub.permissions.collectAsState()
     val asks by hub.asks.collectAsState()
+    val meshApprovals by hub.meshApprovals.collectAsState()
 
     // 新建 Worker 表单是否展开
     var showNewWorker by remember { mutableStateOf(false) }
@@ -202,7 +203,10 @@ fun AgentScreen(
     }
     val visibleAsks = if (deviceFilter == null) asks
     else asks.filter { ask -> workers.firstOrNull { it.id == ask.workerId }?.deviceId == deviceFilter }
-    val pendingCount = visiblePermissions.size + visibleAsks.size
+    // 设备间审批：发起方或被操作方是当前设备都算
+    val visibleMesh = if (deviceFilter == null) meshApprovals
+    else meshApprovals.filter { it.fromDeviceId == deviceFilter || it.targetDeviceId == deviceFilter }
+    val pendingCount = visiblePermissions.size + visibleAsks.size + visibleMesh.size
 
     val activeWorkers = visibleWorkers.filter {
         it.state == WorkerState.STARTING || it.state == WorkerState.RUNNING ||
@@ -294,10 +298,19 @@ fun AgentScreen(
                                 .padding(horizontal = 16.dp),
                             contentPadding = PaddingValues(top = 8.dp, bottom = 96.dp),
                         ) {
-                            // ── 待你拍板（权限请求 + 提问）：永远置顶 ──
+                            // ── 待你拍板（设备间请求 + 权限请求 + 提问）：永远置顶 ──
                             if (pendingCount > 0) {
                                 item(key = "perm_header") {
                                     SectionHeader("待你拍板", pendingCount)
+                                }
+                                items(visibleMesh, key = { "mesh_${it.id}" }) { approval ->
+                                    Box(Modifier.padding(vertical = 4.dp)) {
+                                        MeshApprovalCard(
+                                            approval = approval,
+                                            fromDeviceName = deviceNames[approval.fromDeviceId] ?: approval.fromDeviceId,
+                                            onDecide = { decision -> runAction { hub.decideMesh(approval.id, decision) } },
+                                        )
+                                    }
                                 }
                                 items(visibleAsks, key = { "ask_${it.workerId}_${it.requestId}" }) { ask ->
                                     val worker = workers.firstOrNull { it.id == ask.workerId }
@@ -344,6 +357,7 @@ fun AgentScreen(
                                             WorkerCard(
                                                 worker = worker,
                                                 deviceName = deviceNames[worker.deviceId] ?: worker.deviceId,
+                                                requesterName = worker.requestedBy?.let { deviceNames[it.deviceId] ?: it.deviceId },
                                                 onClick = { onOpenWorker(worker.id) },
                                                 onForget = if (label == "已结束") {
                                                     { runAction { hub.forget(worker.id) } }
@@ -452,6 +466,7 @@ private fun AgentTopBar(
  *
  * @param worker Worker 数据
  * @param deviceName 设备展示名
+ * @param requesterName 别的设备上的 agent 经 agent.ask 开的 Worker：发起设备的展示名；否则 null
  * @param onClick 点击卡片进入详情
  * @param onForget 已结束卡片右侧「移除」回调；null 表示不显示
  */
@@ -459,6 +474,7 @@ private fun AgentTopBar(
 private fun WorkerCard(
     worker: AgentWorker,
     deviceName: String,
+    requesterName: String?,
     onClick: () -> Unit,
     onForget: (() -> Unit)? = null,
 ) {
@@ -522,6 +538,7 @@ private fun WorkerCard(
                         val time = relativeTime(worker.updatedAt)
                         if (time.isNotEmpty()) append(" · ").append(time)
                         if (worker.origin == WorkerOrigin.ROUTER) append(" · 伙伴派的")
+                        if (requesterName != null) append(" · ").append(requesterName).append(" 派的")
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.tertiary.copy(alpha = NionAlpha.TEXT_MEDIUM),

@@ -1,7 +1,10 @@
 package com.echonion.nion.ui.companion.tools
 
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -68,5 +71,18 @@ class SettingsRegistryTest {
         assertNotNull(
             SettingsRegistry.validate(agents, "[{\"command\":[\"omp\"]}]"),
         )
+    }
+
+    /**
+     * 设备上的 agent 只能看 / 改 `device.` 前缀的设置项：手机自己的项（伙伴名字、主题等）
+     * 一旦漏进设备侧，等于把手机设置开放给别的设备的模型。
+     */
+    @Test
+    fun `设备来源只认 device 前缀的设置项`() {
+        assertTrue(SettingsRegistry.isDeviceSetting("device.d1.scope"))
+        assertEquals("d1", SettingsRegistry.deviceIdOf("device.d1.scope"))
+        assertFalse(SettingsRegistry.isDeviceSetting("companion.name"))
+        assertFalse(SettingsRegistry.isDeviceSetting("devicex.d1.scope"))
+        assertNull(SettingsRegistry.deviceIdOf("companion.name"))
     }
 }

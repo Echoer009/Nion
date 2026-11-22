@@ -1,5 +1,8 @@
 package com.echonion.nion.ui.companion.tools
 
+import com.echonion.nion.agent.AgentHubRegistry
+import com.echonion.nion.agent.AgentJson
+import com.echonion.nion.agent.DeviceSettingsRequest
 import com.echonion.nion.ui.theme.CustomThemeEntry
 import com.echonion.nion.ui.theme.NionColorTheme
 import com.echonion.nion.ui.theme.ThemeDerivation
@@ -185,14 +188,16 @@ update_colors / rename_theme / delete_theme / reset_theme）：传种子色即�
     }
 
     /**
-     * 列出全部设置项：id、名字、类型、级别、当前值，ENUM 带可选值，有说明的带 hint。
+     * 把一组设置项编成 list 结果里的数组。
      *
      * @param core 读设置
-     * @return `{"items":[...]}` JSON 字符串
+     * @param filter 只保留满足条件的项
+     * @return 每项含 id、名字、类型、级别、当前值，ENUM 带可选值，有说明的带 hint
      */
-    private fun executeList(core: uniffi.nion_core.NionCore): String {
+    private fun itemsJson(core: uniffi.nion_core.NionCore, filter: (SettingItem) -> Boolean): JSONArray {
         val items = JSONArray()
         for (item in SettingsRegistry.items(core)) {
+            if (!filter(item)) continue
             items.put(JSONObject().apply {
                 put("id", item.id)
                 put("title", item.title)
@@ -203,45 +208,87 @@ update_colors / rename_theme / delete_theme / reset_theme）：传种子色即�
                 item.hint?.let { put("hint", it) }
             })
         }
-        return JSONObject().put("items", items).toString()
+        return items
     }
+
+    /**
+     * 列出全部设置项。
+     *
+     * @param core 读设置
+     * @return `{"items":[...]}` JSON 字符串
+     */
+    private fun executeList(core: uniffi.nion_core.NionCore): String =
+        JSONObject().put("items", itemsJson(core) { true }).toString()
 
     /**
      * 读一项设置的当前值。
      *
-     * @param params 带 id 的参数
      * @param core 读设置
+     * @param id 设置项 id
      * @return `{"id","value"}`；没有这个设置项时返回 error
      */
-    private fun executeGetItem(params: JSONObject, core: uniffi.nion_core.NionCore): String {
-        val id = params.optString("id").trim()
+    private fun itemJson(core: uniffi.nion_core.NionCore, id: String): JSONObject {
         val item = SettingsRegistry.items(core).firstOrNull { it.id == id }
-            ?: return unknownSetting(id)
+            ?: return errorObject("没有这个设置：$id，先 list")
         return JSONObject().apply {
             put("id", item.id)
             put("value", SettingsRegistry.get(core, item.id) ?: JSONObject.NULL)
-        }.toString()
+        }
     }
 
     /**
-     * 改一项设置：校验 → 确认项弹卡片 → 落地 → 记日志。
+     * 读一项设置（伙伴 settings 工具的 get）。
      *
-     * 用户拒绝时只返回 `{"denied":true,"note":...}`，不改任何东西。
+     * @param params 带 id 的参数
+     * @param core 读设置
+     * @return [itemJson] 的字符串形式
+     */
+    private fun executeGetItem(params: JSONObject, core: uniffi.nion_core.NionCore): String =
+        itemJson(core, params.optString("id").trim()).toString()
+
+    /**
+     * 改一项设置（伙伴 settings 工具的 set）。
      *
      * @param params 带 id / value / reason 的参数
-     * @param core 读写设置、弹确认
-     * @return 成功 `{"ok":true,"id","old","new"}`，失败/拒绝见上
+     * @param core 读写设置
+     * @return [setItem] 的字符串形式
      */
-    private suspend fun executeSetItem(params: JSONObject, core: uniffi.nion_core.NionCore): String {
-        val id = params.optString("id").trim()
-        val item = SettingsRegistry.items(core).firstOrNull { it.id == id }
-            ?: return unknownSetting(id)
+    private suspend fun executeSetItem(params: JSONObject, core: uniffi.nion_core.NionCore): String = setItem(
+        core = core,
+        id = params.optString("id").trim(),
+        value = params.optString("value"),
+        reason = params.optString("reason").takeIf { it.isNotBlank() },
+        origin = SettingsOrigin.Partner,
+    ).toString()
+
+    /**
+     * 改一项设置：校验 → 确认项请用户拍板 → 落地 → 记日志。伙伴与设备上的 agent 共用这一段。
+     *
+     * @param core 读写设置
+     * @param id 设置项 id
+     * @param value 新值
+     * @param reason 发起方的理由（显示在确认卡片上）
+     * @param origin 发起方：决定确认走哪条路、日志里算谁提的
+     * @param deviceOnly true 表示只允许改 `device.` 开头的设备类设置项（设备上的 agent 用）
+     * @return 成功 `{"ok":true,"id","old","new"}`，失败/拒绝见 [ConfirmGate.Decision]
+     */
+    private suspend fun setItem(
+        core: uniffi.nion_core.NionCore,
+        id: String,
+        value: String,
+        reason: String?,
+        origin: SettingsOrigin,
+        deviceOnly: Boolean = false,
+    ): JSONObject {
+        if (deviceOnly && !SettingsRegistry.isDeviceSetting(id)) {
+            return errorObject("设备上的 agent 只能改 device. 开头的设置项：$id")
+        }
+        val item = SettingsRegistry.items(core).firstOrNull { it.id == id } ?: return unknownSetting(id)
         if (item.level == SettingLevel.READONLY) {
-            return """{"error":"「${item.title}」只能看不能改"}"""
+            return errorObject("「${item.title}」只能看不能改")
         }
 
-        val value = params.optString("value")
-        SettingsRegistry.validate(item, value)?.let { return errorJson(it) }
+        SettingsRegistry.validate(item, value)?.let { return errorObject(it) }
 
         val old = SettingsRegistry.get(core, id)
         val new = if (item.type == SettingType.ACTION) null else value
@@ -251,13 +298,12 @@ update_colors / rename_theme / delete_theme / reset_theme）：传种子色即�
             } else {
                 "把「${item.title}」从 ${shorten(old)} 改成 ${shorten(new)}"
             }
-            val reason = params.optString("reason").takeIf { it.isNotBlank() }
-            val decision = ConfirmGate.confirm(core, ConfirmKind.SETTING, title, reason)
+            val decision = origin.confirm(core, title, reason)
             if (!decision.allowed) {
                 return JSONObject().apply {
                     put("denied", true)
                     put("note", decision.note ?: JSONObject.NULL)
-                }.toString()
+                }
             }
         }
 
@@ -270,7 +316,7 @@ update_colors / rename_theme / delete_theme / reset_theme）：传种子色即�
                 title = item.title,
                 old = old,
                 new = new,
-                by = "伙伴",
+                by = origin.actor,
                 confirmed = item.level == SettingLevel.CONFIRM,
             ),
         )
@@ -279,25 +325,88 @@ update_colors / rename_theme / delete_theme / reset_theme）：传种子色即�
             put("id", id)
             put("old", old ?: JSONObject.NULL)
             put("new", new ?: JSONObject.NULL)
-        }.toString()
+        }
+    }
+
+    /**
+     * 执行设备上的 agent 发来的设置请求（协议 §7.6）。
+     *
+     * 与伙伴 settings 工具同一套注册表、校验与确认规则，但只认 `device.` 开头的设置项；
+     * 确认走手机上的设备间审批卡，日志里的发起方是「<设备名> 上的 <agent>」。
+     *
+     * @param core 读写设置
+     * @param request 设备提出的请求
+     * @return 伙伴 settings 工具同形的结果对象
+     */
+    suspend fun handleDeviceRequest(
+        core: uniffi.nion_core.NionCore,
+        request: DeviceSettingsRequest,
+    ): JSONObject {
+        val id = request.id.orEmpty()
+        return try {
+            when (request.action) {
+                "list" -> JSONObject().put(
+                    "items",
+                    itemsJson(core) { SettingsRegistry.isDeviceSetting(it.id) },
+                )
+                "get" -> if (SettingsRegistry.isDeviceSetting(id)) {
+                    itemJson(core, id)
+                } else {
+                    errorObject("设备上的 agent 只能看 device. 开头的设置项：$id")
+                }
+                "set" -> {
+                    val targetDeviceId = SettingsRegistry.deviceIdOf(id) ?: request.deviceId
+                    val deviceName = AgentHubRegistry.api.devices.value
+                        .firstOrNull { it.id == request.deviceId }?.info?.name ?: request.deviceId
+                    setItem(
+                        core = core,
+                        id = id,
+                        value = settingsValueText(request.value),
+                        reason = request.reason,
+                        origin = SettingsOrigin.Device(
+                            deviceId = request.deviceId,
+                            targetDeviceId = targetDeviceId,
+                            via = request.via,
+                            actor = "$deviceName 上的 ${request.via.agent}",
+                        ),
+                        deviceOnly = true,
+                    )
+                }
+                else -> errorObject("未知的 action: ${request.action}")
+            }
+        } catch (e: Exception) {
+            // 结果必须回给等着的设备，异常也要变成 error JSON
+            errorObject(e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    /**
+     * 设备请求里的 value 是 JSON 值：字符串原样用，其他按紧凑 JSON 文本交给校验。
+     *
+     * @param value `settings.request.value`
+     * @return settings 工具口径的字符串值
+     */
+    private fun settingsValueText(value: Any?): String = when (value) {
+        null -> ""
+        is String -> value
+        else -> AgentJson.stringify(value)
     }
 
     /**
      * 生成「没有这个设置项」的错误，提醒模型先 list。
      *
      * @param id 模型给的设置项 id
-     * @return 错误 JSON 字符串
+     * @return 错误对象
      */
-    private fun unknownSetting(id: String): String = errorJson("没有这个设置：$id，先 list")
+    private fun unknownSetting(id: String): JSONObject = errorObject("没有这个设置：$id，先 list")
 
     /**
-     * 生成错误 JSON。
+     * 生成错误 JSON 对象。
      *
      * @param message 中文错误说明
-     * @return `{"error":...}` 字符串
+     * @return `{"error":...}`
      */
-    private fun errorJson(message: String): String =
-        JSONObject().put("error", message).toString()
+    private fun errorObject(message: String): JSONObject = JSONObject().put("error", message)
 
     /**
      * 确认卡片里显示的值：太长就截断（日志里仍存完整值）。

@@ -538,6 +538,37 @@ async fn ws_send_to_unbound_recipient_is_rejected() {
     assert_eq!(rejected["error"].as_str(), Some("unknown_recipient"));
 }
 
+/// 同一 user 名下的设备可以互发；别人的设备、自己发给自己都拒。
+#[tokio::test]
+async fn devices_of_same_owner_can_message_each_other() {
+    let relay = TestRelay::start(None, 20_000).await;
+    let user = relay.peer(Identity::generate(Role::User));
+    let other_user = relay.peer(Identity::generate(Role::User));
+    let a = relay.peer(Identity::generate(Role::Device));
+    let b = relay.peer(Identity::generate(Role::Device));
+    let foreign = relay.peer(Identity::generate(Role::Device));
+    pair(&user, &a).await;
+    pair(&user, &b).await;
+    pair(&other_user, &foreign).await;
+
+    let mut a_ws = a.ws().await;
+    assert_eq!(read_json(&mut a_ws).await["t"], "hello");
+    let mut b_ws = b.ws().await;
+    assert_eq!(read_json(&mut b_ws).await["t"], "hello");
+
+    send(&mut a_ws, json!({"t":"send","id":1,"to":b.id(),"ciphertext":"AAAA"})).await;
+    assert_eq!(read_json(&mut a_ws).await["t"], "accepted");
+    let got = read_json(&mut b_ws).await;
+    assert_eq!(got["t"], "deliver");
+    assert_eq!(got["from"].as_str(), Some(a.id().as_str()));
+
+    for (id, to) in [(2, foreign.id()), (3, a.id())] {
+        send(&mut a_ws, json!({"t":"send","id":id,"to":to,"ciphertext":"AAAA"})).await;
+        let rejected = read_json(&mut a_ws).await;
+        assert_eq!(rejected["error"].as_str(), Some("unknown_recipient"), "to {to}");
+    }
+}
+
 /// 设备先连上 WS 再被认领（daemon 的常态）：同一条连接上就能发给新 user，断开时 user 收到离线。
 #[tokio::test]
 async fn device_connected_before_claim_can_send_to_new_owner() {

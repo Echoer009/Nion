@@ -1,7 +1,10 @@
 package com.echonion.nion.ui.companion.tools
 
+import com.echonion.nion.agent.AgentHubRegistry
 import com.echonion.nion.agent.AskOption
 import com.echonion.nion.agent.AskQuestion
+import com.echonion.nion.agent.MeshDecision
+import com.echonion.nion.agent.MeshVia
 import uniffi.nion_core.NionCore
 
 /** 需要用户点头的操作类别；「本次会话都允许」按类别分别记。 */
@@ -11,6 +14,75 @@ enum class ConfirmKind {
 
     /** 在设备上写文件、执行命令（设备策略 approve=ask 时） */
     DEVICE_OP,
+}
+
+/**
+ * 一次设置修改的发起方 —— 决定确认卡片走哪条路、日志里算谁提的。
+ *
+ * 伙伴改设置复用对话里的提问区；设备上的 agent 改设置走手机上的设备间审批卡（协议 §7.6）。
+ * 两边共用同一套「校验 → 确认 → 落地 → 记日志」逻辑（[SettingsTool]）。
+ */
+sealed interface SettingsOrigin {
+
+    /** 设置修改日志里的发起方 */
+    val actor: String
+
+    /**
+     * 请用户确认这次修改，挂起直到回答。
+     *
+     * @param core 读放行开关
+     * @param title 一句话说明要改什么
+     * @param detail 理由等补充说明
+     * @return 是否放行
+     */
+    suspend fun confirm(core: NionCore, title: String, detail: String?): ConfirmGate.Decision
+
+    /** 伙伴通过 settings 工具改：走对话里的确认提问。 */
+    object Partner : SettingsOrigin {
+
+        override val actor = "伙伴"
+
+        /**
+         * 弹对话里的确认卡片。
+         *
+         * @param core 读放行开关与当前对话
+         * @param title 一句话说明要改什么
+         * @param detail 理由
+         * @return 是否放行
+         */
+        override suspend fun confirm(core: NionCore, title: String, detail: String?): ConfirmGate.Decision =
+            ConfirmGate.confirm(core, ConfirmKind.SETTING, title, detail)
+    }
+
+    /**
+     * 某台设备上的 agent 要改设置：走设备间审批卡（协议 §7.6）。
+     *
+     * @property deviceId 发起请求的设备
+     * @property targetDeviceId 设置项所属设备
+     * @property via 发起方 Worker
+     * @property actor 日志里的发起方，形如「MacBook 上的 omp」
+     */
+    class Device(
+        private val deviceId: String,
+        private val targetDeviceId: String,
+        private val via: MeshVia,
+        override val actor: String,
+    ) : SettingsOrigin {
+
+        /**
+         * 先看全局「模型改设置无需确认」，否则生成一张 SETTING 审批卡等用户拍板。
+         *
+         * @param core 读全局放行开关
+         * @param title 一句话说明要改什么
+         * @param detail 理由
+         * @return 是否放行
+         */
+        override suspend fun confirm(core: NionCore, title: String, detail: String?): ConfirmGate.Decision {
+            if (core.getSetting(ConfirmGate.KEY_AUTO_APPROVE) == "true") return ConfirmGate.Decision(true)
+            val decision = AgentHubRegistry.api.confirmForDevice(deviceId, via, targetDeviceId, title, detail)
+            return ConfirmGate.Decision(decision != MeshDecision.DENY)
+        }
+    }
 }
 
 /**
