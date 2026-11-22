@@ -1071,7 +1071,7 @@ class AgentStore(context: Context) :
 
     private companion object {
         const val DB_NAME = "nion_agent.db"
-        const val VERSION = 3
+        const val VERSION = 4
         const val KEY_SERVER_URL = "server_url"
     }
 }
