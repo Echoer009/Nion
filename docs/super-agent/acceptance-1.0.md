@@ -42,8 +42,7 @@
 
 ## 等你的事
 
-1. **Chrome 浏览器中继扩展没连上**（工具栏图标不是 on），所以这几件没做：
-   - Discord 后台加回调 `https://echonion.org/auth/discord/callback`；
+1. Discord 后台已加回调 `https://echonion.org/auth/discord/callback`（原有 4 条没动，刷新后确认已保存）。还没做：
    - Resend 用 GitHub 注册、验证 `send.echonion.org`、生成 API key；
    - Cloudflare 加 `send` 子域的 SPF/DKIM/MX（你还要先登录 Cloudflare）。
 2. **点头后我再做**：部署 v2 relay + nion-auth 到 echonion（删 v1 容器和库）；推分支；打 `daemon-v*` tag 触发 Release；推 ghcr。
