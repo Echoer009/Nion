@@ -643,6 +643,21 @@ async def pc_page():
     return FileResponse(STATIC_DIR / "pc.html", media_type="text/html; charset=utf-8")
 
 
+@app.get("/pc/download/{os_name}")
+async def pc_download(os_name: str):
+    """双击安装包：跳到 GitHub 上最新 daemon 发布里对应的文件（latest/download 不认我们的 tag 前缀，所以查一次 API）。"""
+    asset = {"windows": "Nion-Windows.exe", "macos": "Nion-macOS.zip"}.get(os_name)
+    if asset is None:
+        return Response(status_code=404)
+    async with httpx.AsyncClient(timeout=10) as http:
+        r = await http.get("https://api.github.com/repos/Echoer009/Nion/releases?per_page=50",
+                           headers={"User-Agent": "nion-auth"})
+    tag = next((rel["tag_name"] for rel in r.json() if rel["tag_name"].startswith("daemon-v")), None)
+    if tag is None:
+        return page("还没有发布", "<h1>还没有发布</h1><p>电脑端还没有发布版本，请稍后再来。</p>", 404)
+    return RedirectResponse(f"https://github.com/Echoer009/Nion/releases/download/{tag}/{asset}", status_code=302)
+
+
 @app.get("/pc/{name}")
 async def pc_script(name: str):
     """安装脚本；必须带 charset=utf-8，否则 Windows PowerShell 5.1 的 irm 会把中文解成乱码。"""

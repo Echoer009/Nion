@@ -180,24 +180,41 @@ fun ConnectComputerOverlay(hub: AgentHubApi, nav: AgentNav, onPaired: (String) -
 }
 
 /**
- * 安装引导：选系统 → 一行命令（点一下复制）→ 提示扫码。
- * 自部署服务器时命令里带上 NION_RELAY，电脑和手机自动连同一台服务器。
+ * 安装引导：电脑浏览器打开 echonion.org/pc → 下载双击 → 扫弹出的二维码。
+ * 双击包只连 echonion；自部署服务器时改为显示一行安装命令（带 NION_RELAY，电脑和手机连同一台服务器）。
  *
  * @param serverUrl 当前服务器地址
  */
 @Composable
 private fun InstallGuide(serverUrl: String) {
     val context = LocalContext.current
+    if (serverUrl == DEFAULT_SERVER_URL) {
+        Text(
+            "1. 在电脑浏览器里打开",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        CopyableLine("echonion.org/pc", monospace = false) { copyText(context, "https://echonion.org/pc") }
+        Text(
+            "下载 Nion，双击打开。",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            "2. 电脑上会弹出一个二维码，点「扫码」扫它。",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        return
+    }
     var os by remember { mutableStateOf("unix") }
-    val custom = serverUrl != DEFAULT_SERVER_URL
-    val command = when {
-        os == "windows" && custom -> "\$env:NION_RELAY='$serverUrl'; irm https://echonion.org/pc/install.ps1 | iex"
-        os == "windows" -> "irm https://echonion.org/pc/install.ps1 | iex"
-        custom -> "curl -fsSL https://echonion.org/pc/install.sh | NION_RELAY=$serverUrl sh"
-        else -> "curl -fsSL https://echonion.org/pc/install.sh | sh"
+    val command = if (os == "windows") {
+        "\$env:NION_RELAY='$serverUrl'; irm https://echonion.org/pc/install.ps1 | iex"
+    } else {
+        "curl -fsSL https://echonion.org/pc/install.sh | NION_RELAY=$serverUrl sh"
     }
     Text(
-        "1. 在电脑上运行这行命令，装好 Nion 电脑端：",
+        "1. 你用的是自己的服务器，在电脑上运行这行命令装好 Nion 电脑端：",
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
@@ -206,19 +223,9 @@ private fun InstallGuide(serverUrl: String) {
         selectedId = os,
         onSelect = { os = it },
     )
+    CopyableLine(command, monospace = true) { copyText(context, command) }
     Text(
-        command,
-        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-        color = MaterialTheme.colorScheme.onSurface,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-            .clickable { copyText(context, command) }
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-    )
-    Text(
-        "点命令可复制。也可以在电脑浏览器打开 echonion.org/pc 照着做。",
+        "点命令可复制。",
         style = MaterialTheme.typography.labelSmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_SECONDARY),
     )
@@ -226,6 +233,29 @@ private fun InstallGuide(serverUrl: String) {
         "2. 电脑上会弹出一个二维码，点「扫码」扫它。",
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+/**
+ * 一行可点击复制的文字（网址或命令），圆角浅底。
+ *
+ * @param text 显示的文字
+ * @param monospace 命令用等宽字体
+ * @param onCopy 点击回调
+ */
+@Composable
+private fun CopyableLine(text: String, monospace: Boolean, onCopy: () -> Unit) {
+    val base = MaterialTheme.typography.bodySmall
+    Text(
+        text,
+        style = if (monospace) base.copy(fontFamily = FontFamily.Monospace) else MaterialTheme.typography.titleMedium,
+        color = MaterialTheme.colorScheme.onSurface,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+            .clickable(onClick = onCopy)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
     )
 }
 

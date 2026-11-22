@@ -44,8 +44,29 @@ jobs:
           name: ${{ matrix.asset }}
           path: out/${{ matrix.asset }}
 
-  release:
+  # 双击安装用的 Nion.app：两个 mac 架构合成通用二进制再打包
+  macos-app:
     needs: build
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: nion-daemon-macos-*
+          path: mac
+          merge-multiple: true
+      - name: 打包 Nion.app
+        run: |
+          lipo -create mac/nion-daemon-macos-arm64 mac/nion-daemon-macos-x64 -output nion-daemon-universal
+          version="${GITHUB_REF_NAME#daemon-v}"
+          mkdir -p out && sh agent/daemon/dist/macos-app.sh nion-daemon-universal "${version:-0.0.0}" out/Nion-macOS.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nion-macOS.zip
+          path: out/Nion-macOS.zip
+
+  release:
+    needs: [build, macos-app]
     if: startsWith(github.ref, 'refs/tags/daemon-v')
     runs-on: ubuntu-24.04
     steps:
@@ -53,9 +74,11 @@ jobs:
         with:
           path: out
           merge-multiple: true
+      - name: 双击安装用的 Windows 包（同一个 exe，换个好认的名字）
+        run: cp out/nion-daemon-windows-x64.exe out/Nion-Windows.exe
       - name: 生成校验和
         working-directory: out
-        run: sha256sum nion-daemon-* > SHA256SUMS
+        run: sha256sum nion-daemon-* Nion-* > SHA256SUMS
       - name: 发布
         env:
           GH_TOKEN: ${{ github.token }}
@@ -63,4 +86,4 @@ jobs:
           gh release create "$GITHUB_REF_NAME" out/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "nion-daemon ${GITHUB_REF_NAME#daemon-v}" \
-            --notes "电脑端安装：macOS / Linux \`curl -fsSL https://echonion.org/pc/install.sh | sh\`；Windows \`irm https://echonion.org/pc/install.ps1 | iex\`"
+            --notes "电脑端安装：浏览器打开 https://echonion.org/pc 下载后双击；Linux / 服务器 \`curl -fsSL https://echonion.org/pc/install.sh | sh\`"

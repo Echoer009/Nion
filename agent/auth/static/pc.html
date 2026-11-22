@@ -5,58 +5,58 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Nion 电脑端</title>
 <link rel="stylesheet" href="/auth/static/nion.css">
+<style>
+  .download { display: block; text-align: center; padding: 16px; font-size: 17px; margin: 24px 0 8px; text-decoration: none; }
+  .center { text-align: center; }
+  details { margin-top: 28px; border-top: 1px solid var(--outline); padding-top: 16px; }
+  summary { cursor: pointer; color: var(--muted); font-size: 14px; }
+</style>
 </head>
 <body>
 <main class="card">
   <div class="brand"><span class="brand-dot"></span>Nion</div>
   <h1>连接你的电脑</h1>
-  <p>在电脑上装好 Nion 电脑端，用手机扫一下屏幕上的二维码，就能在手机上指挥电脑里的 omp、Claude Code、Gemini CLI 等编程 agent。</p>
+  <p>下载后双击打开，用手机 Nion 扫一下弹出的二维码，就能在手机上指挥这台电脑里的 omp、Claude Code、opencode 等编程 agent。</p>
 
-  <div class="tabs" role="tablist">
-    <button class="tab" role="tab" data-os="unix" aria-selected="true">macOS / Linux</button>
-    <button class="tab" role="tab" data-os="windows" aria-selected="false">Windows</button>
-  </div>
+  <a class="btn download" id="download" href="/pc/download/windows">下载 Nion</a>
+  <p class="hint center" id="note"></p>
 
-  <div class="cmd">
-    <code id="cmd"></code>
-    <button class="btn small tonal" id="copy">复制</button>
-  </div>
-  <p class="hint" id="where"></p>
-
-  <h2>接下来</h2>
-  <ol>
-    <li>命令跑完会在浏览器里打开一个二维码页面（终端里也有一份）。</li>
-    <li>打开手机上的 Nion → Agent → 连接电脑 → 扫码。</li>
-    <li>电脑上装了哪些 agent，手机上会自动列出来。</li>
-  </ol>
-
-  <h2>直接下载</h2>
-  <div class="links">
-    <a href="https://github.com/Echoer009/Nion/releases">GitHub Releases</a>
-    <span class="hint">（找 nion-daemon 开头的版本；macOS 版本未签名，用上面的命令安装可以省掉手动放行）</span>
-  </div>
+  <details>
+    <summary>其他系统 / 服务器 / 命令行安装</summary>
+    <div class="links" style="margin-top: 12px">
+      <a href="/pc/download/windows">Windows</a>
+      <a href="/pc/download/macos">macOS</a>
+    </div>
+    <p class="hint">Linux 和服务器在终端里运行：</p>
+    <div class="cmd"><code id="cmd-unix">curl -fsSL https://echonion.org/pc/install.sh | sh</code></div>
+    <p class="hint">Windows 也可以在 PowerShell 里运行：</p>
+    <div class="cmd"><code>irm https://echonion.org/pc/install.ps1 | iex</code></div>
+  </details>
 </main>
 <script>
-// 两种系统的一行安装命令。
-const COMMANDS = {
-  unix: { cmd: "curl -fsSL https://echonion.org/pc/install.sh | sh", where: "在「终端」里运行。" },
-  windows: { cmd: "irm https://echonion.org/pc/install.ps1 | iex", where: "在 PowerShell 里运行（开始菜单搜索 PowerShell）。" },
-};
-
-// 切换显示某个系统的命令。
-function show(os) {
-  document.getElementById("cmd").textContent = COMMANDS[os].cmd;
-  document.getElementById("where").textContent = COMMANDS[os].where;
-  document.querySelectorAll(".tab").forEach((t) => t.setAttribute("aria-selected", String(t.dataset.os === os)));
+// 按访问者的系统决定大按钮下载哪个包，以及下面的提示。
+function pick() {
+  const ua = navigator.userAgent;
+  if (/Windows/i.test(ua)) {
+    return { os: "windows", label: "下载 Nion（Windows）", note: "如果弹出「Windows 已保护你的电脑」，点「更多信息」→「仍要运行」。" };
+  }
+  if (/Macintosh|Mac OS X/i.test(ua)) {
+    return { os: "macos", label: "下载 Nion（macOS）", note: "解压后双击 Nion。第一次被拦住时，右键 Nion →「打开」。" };
+  }
+  return null;
 }
-
-document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => show(t.dataset.os)));
-document.getElementById("copy").addEventListener("click", async (e) => {
-  await navigator.clipboard.writeText(document.getElementById("cmd").textContent);
-  e.target.textContent = "已复制";
-  setTimeout(() => (e.target.textContent = "复制"), 1500);
-});
-show(/Windows/i.test(navigator.userAgent) ? "windows" : "unix");
+const choice = pick();
+const button = document.getElementById("download");
+if (choice) {
+  button.href = "/pc/download/" + choice.os;
+  button.textContent = choice.label;
+  document.getElementById("note").textContent = choice.note;
+} else {
+  // 手机或 Linux：没有可双击的包，提示去电脑上打开，并展开命令行安装。
+  button.hidden = true;
+  document.getElementById("note").textContent = "请在电脑浏览器里打开 echonion.org/pc。Linux 用下面的命令安装。";
+  document.querySelector("details").open = true;
+}
 </script>
 </body>
 </html>

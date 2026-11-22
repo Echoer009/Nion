@@ -81,7 +81,7 @@ pub fn build_command(
     }
     #[cfg(windows)]
     {
-        // 不弹控制台窗口（daemon 可能由计划任务拉起）。
+        // 不弹控制台窗口（daemon 本身没有控制台）。
         cmd.creation_flags(0x0800_0000);
     }
     #[cfg(unix)]

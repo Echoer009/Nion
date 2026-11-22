@@ -25,6 +25,8 @@ pub const BEAT_STALE_MS: i64 = 60_000;
 const PAIR_WINDOW_MS: i64 = 30 * 60 * 1000;
 /// 轮询信任状态的间隔。
 const POLL: Duration = Duration::from_millis(500);
+/// 配对前最多等常驻服务连上 relay 这么久。
+const SERVICE_WAIT_MS: i64 = 60_000;
 
 /// `nion-daemon pair`：`if_unpaired` 时已配对就直接返回，否则一直刷新二维码等手机扫码。
 pub async fn run(if_unpaired: bool) -> Result<()> {
@@ -37,28 +39,50 @@ pub async fn run(if_unpaired: bool) -> Result<()> {
         }
     }
 
-    // pair.confirm 要从 relay 转到常驻服务手里，所以它必须在跑。
-    let beat = store.beat()?;
-    if beat == 0 || now_ms() - beat > BEAT_STALE_MS {
-        bail!(
-            "常驻服务没在运行（或 {} 秒内没连上 relay）。先运行 nion-daemon install 注册开机自启，或直接 nion-daemon run。",
-            BEAT_STALE_MS / 1000
-        );
-    }
-
-    let identity = Arc::new(identity::load_or_create()?);
-    let api = Api::new(&cfg.base_url(), identity.clone())?;
-    // 先登记 box 公钥：`POST /v2/pair/offer` 在没登记时会回 409 no_box_key。
-    api.put_me().await?;
-
-    let page = pairpage::shared(String::new(), String::new(), 0);
+    let page = pairpage::shared();
     let (port, server) = pairpage::serve(page.clone()).await?;
     let url = format!("http://127.0.0.1:{port}/");
     println!("配对页：{url}");
 
-    let outcome = pairing_loop(&api, &store, &identity, &page, &cfg, &url).await;
+    let outcome = pair_with_page(&cfg, &store, &page, || open_browser(&url)).await;
     server.abort();
     outcome
+}
+
+/// 等常驻服务连上 relay，再循环出二维码直到配对成功；进度写进 `page`。
+///
+/// `on_qr` 在第一张二维码就绪时调用一次（`pair` 用它打开浏览器）。
+pub async fn pair_with_page(
+    cfg: &Config,
+    store: &Store,
+    page: &pairpage::Shared,
+    on_qr: impl FnOnce(),
+) -> Result<()> {
+    // pair.confirm 要从 relay 转到常驻服务手里，所以它必须在跑；刚装好时它还在连，等一等。
+    wait_service(store).await?;
+    let identity = Arc::new(identity::load_or_create()?);
+    let api = Api::new(&cfg.base_url(), identity.clone())?;
+    // 先登记 box 公钥：`POST /v2/pair/offer` 在没登记时会回 409 no_box_key。
+    api.put_me().await?;
+    pairing_loop(&api, store, &identity, page, cfg, on_qr).await
+}
+
+/// 等常驻服务的心跳变新鲜（连上了 relay），最多 [`SERVICE_WAIT_MS`]。
+async fn wait_service(store: &Store) -> Result<()> {
+    let deadline = now_ms() + SERVICE_WAIT_MS;
+    loop {
+        let beat = store.beat()?;
+        if beat != 0 && now_ms() - beat <= BEAT_STALE_MS {
+            return Ok(());
+        }
+        if now_ms() >= deadline {
+            bail!(
+                "常驻服务 {} 秒内没连上 echonion：检查网络后重试。没装过的话先运行 nion-daemon install。",
+                SERVICE_WAIT_MS / 1000
+            );
+        }
+        tokio::time::sleep(POLL).await;
+    }
 }
 
 /// `nion-daemon unpair`：让 relay 解绑，清掉本地信任状态。
@@ -82,10 +106,10 @@ async fn pairing_loop(
     identity: &Identity,
     page: &pairpage::Shared,
     cfg: &Config,
-    page_url: &str,
+    on_qr: impl FnOnce(),
 ) -> Result<()> {
     let deadline = now_ms() + PAIR_WINDOW_MS;
-    let mut opened = false;
+    let mut on_qr = Some(on_qr);
     loop {
         let offer = api.pair_offer().await?;
         let secret = crypto::b64(&crypto::random32());
@@ -96,10 +120,9 @@ async fn pairing_loop(
         })?;
         let link = pair_link(&cfg.base_url(), &offer.pair_id, &identity.sign_pub(), &secret);
         pairpage::update(page, link.clone(), offer.pair_id.clone(), offer.expires_at);
-        if !opened {
-            // 等二维码进了页面再开浏览器，免得用户看到一张空图。
-            open_browser(page_url);
-            opened = true;
+        // 等二维码进了页面再开浏览器，免得用户看到一张空图。
+        if let Some(on_qr) = on_qr.take() {
+            on_qr();
         }
         print_qr(&link);
 
@@ -107,6 +130,7 @@ async fn pairing_loop(
             // 常驻服务接受配对时会清掉 offer，这就是成功的信号（重新配对同一个手机也一样）。
             if store.pending_pair()?.is_none() {
                 if let Some(trust) = store.trust()? {
+                    pairpage::set_phase(page, pairpage::Phase::Paired);
                     println!();
                     println!("配对成功：{}（这台电脑：{}）", trust.user_id, cfg.name);
                     println!("配置：{}", Config::path().display());

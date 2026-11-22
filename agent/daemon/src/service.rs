@@ -10,12 +10,14 @@ use std::process::Command;
 use anyhow::{Context, Result};
 
 use crate::agents::{self, Installed};
-use crate::config::{home_dir, Config};
+#[cfg(unix)]
+use crate::config::home_dir;
+use crate::config::Config;
 use crate::identity;
 use crate::registry;
 use crate::store::Store;
 
-/// systemd 的单元名 / 计划任务名。
+/// systemd 的单元名 / Run 注册表项名。
 #[cfg(any(target_os = "linux", windows))]
 const SERVICE_NAME: &str = "nion-daemon";
 /// macOS 的 label（反域名）。
@@ -41,25 +43,25 @@ pub fn uninstall() -> Result<()> {
 
 #[cfg(target_os = "macos")]
 /// macOS 的注册实现。
-fn install_platform(exe: &Path) -> Result<()> {
+pub fn install_platform(exe: &Path) -> Result<()> {
     install_macos(exe)
 }
 
 #[cfg(target_os = "linux")]
 /// Linux 的注册实现。
-fn install_platform(exe: &Path) -> Result<()> {
+pub fn install_platform(exe: &Path) -> Result<()> {
     install_linux(exe)
 }
 
 #[cfg(windows)]
 /// Windows 的注册实现。
-fn install_platform(exe: &Path) -> Result<()> {
+pub fn install_platform(exe: &Path) -> Result<()> {
     install_windows(exe)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 /// 其它平台不支持自启注册。
-fn install_platform(_exe: &Path) -> Result<()> {
+pub fn install_platform(_exe: &Path) -> Result<()> {
     anyhow::bail!("当前平台不支持自动注册开机自启")
 }
 
@@ -151,6 +153,26 @@ fn xml_escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+/// 用户登录 shell 里的 PATH。双击启动的进程只有系统默认 PATH，找不到装在
+/// `~/.bun/bin`、`/opt/homebrew/bin` 这类目录里的 omp / claude / opencode。
+#[cfg(target_os = "macos")]
+fn login_path() -> String {
+    // SAFETY: getpwuid 返回进程内静态缓冲区，这里只读一次 pw_shell 并立刻复制。
+    let shell = unsafe {
+        let pw = libc::getpwuid(libc::getuid());
+        std::ffi::CStr::from_ptr((*pw).pw_shell).to_string_lossy().into_owned()
+    };
+    // -i 让 .zshrc / .bashrc 也生效（多数安装器把 PATH 写在那里）；前缀标记跳过 rc 文件自己的输出。
+    let out = Command::new(&shell)
+        .args(["-ilc", "printf '__NION_PATH__%s' \"$PATH\""])
+        .stdin(std::process::Stdio::null())
+        .output();
+    out.ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).rsplit_once("__NION_PATH__").map(|(_, p)| p.trim().to_string()))
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default())
+}
+
 #[cfg(target_os = "macos")]
 /// macOS：写 LaunchAgent plist，并（重新）加载它。
 fn install_macos(exe: &Path) -> Result<()> {
@@ -160,7 +182,7 @@ fn install_macos(exe: &Path) -> Result<()> {
     if let Some(dir) = plist.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string());
+    let path_env = login_path();
     let home = home_dir();
     let body = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -280,40 +302,68 @@ fn systemd_unit_path() -> std::path::PathBuf {
 }
 
 #[cfg(windows)]
-/// Windows：注册登录时运行的计划任务（不需要管理员权限），重复执行即覆盖并重启。
+/// 开机自启写在这个注册表键里（当前用户，不需要管理员权限）。
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+#[cfg(windows)]
+/// Windows：写当前用户的 Run 注册表项（登录时启动），再停掉旧进程、拉起新的。
+///
+/// 不用计划任务：普通权限的进程建「登录时运行」任务会被拒绝访问，只有管理员终端里才成功。
 fn install_windows(exe: &Path) -> Result<()> {
-    let task = format!("\"{}\" run", exe.display());
-    let out = Command::new("schtasks")
-        .args(["/Create", "/SC", "ONLOGON", "/TN", SERVICE_NAME, "/TR"])
-        .arg(&task)
-        .args(["/RL", "LIMITED", "/F"])
+    use std::os::windows::process::CommandExt;
+
+    let value = format!("\"{}\" run", exe.display());
+    let out = Command::new("reg")
+        .args(["add", RUN_KEY, "/v", SERVICE_NAME, "/t", "REG_SZ", "/d"])
+        .arg(&value)
+        .arg("/f")
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .context("调用 schtasks 失败")?;
+        .context("调用 reg 失败")?;
     if !out.status.success() {
-        anyhow::bail!("schtasks 失败：{}", String::from_utf8_lossy(&out.stderr).trim());
+        anyhow::bail!("写开机自启失败：{}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    // 升级场景：先停掉旧进程再拉起新的。
-    let _ = Command::new("schtasks").args(["/End", "/TN", SERVICE_NAME]).output();
-    let out = Command::new("schtasks").args(["/Run", "/TN", SERVICE_NAME]).output()?;
-    if out.status.success() {
-        println!("已注册并启动计划任务：{SERVICE_NAME}（登录时运行 {task}）");
-    } else {
-        eprintln!("[daemon] 启动计划任务失败：{}", String::from_utf8_lossy(&out.stderr).trim());
-    }
+    // 升级场景：停掉旧的常驻进程（排除自己：从命令行 install 时自己也叫 nion-daemon.exe）。
+    let _ = Command::new("taskkill")
+        .args(["/F", "/IM", "nion-daemon.exe", "/FI"])
+        .arg(format!("PID ne {}", std::process::id()))
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    Command::new(exe)
+        .arg("run")
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .spawn()
+        .with_context(|| format!("启动常驻服务失败：{}", exe.display()))?;
+    println!("已注册开机自启并启动：{value}");
     Ok(())
 }
 
 #[cfg(windows)]
-/// Windows：删除计划任务。
+/// 子进程不建控制台窗口。
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+/// 子进程不继承父进程的控制台（关掉终端不会连带杀掉常驻服务）。
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+#[cfg(windows)]
+/// Windows：删掉 Run 注册表项并停掉常驻进程。
 fn uninstall_windows() -> Result<()> {
-    let out = Command::new("schtasks")
-        .args(["/Delete", "/TN", SERVICE_NAME, "/F"])
+    use std::os::windows::process::CommandExt;
+
+    let out = Command::new("reg")
+        .args(["delete", RUN_KEY, "/v", SERVICE_NAME, "/f"])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .context("调用 schtasks 失败")?;
+        .context("调用 reg 失败")?;
+    let _ = Command::new("taskkill")
+        .args(["/F", "/IM", "nion-daemon.exe", "/FI"])
+        .arg(format!("PID ne {}", std::process::id()))
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
     if out.status.success() {
-        println!("已删除计划任务：{SERVICE_NAME}");
+        println!("已取消开机自启并停掉常驻服务");
     } else {
-        println!("没有可删除的计划任务（{}）", String::from_utf8_lossy(&out.stderr).trim());
+        println!("没有注册过开机自启");
     }
     Ok(())
 }

@@ -1,13 +1,17 @@
 //! `nion-daemon`：手机上的伙伴当 Router，本机 agent 当 Worker。
 //!
 //! 子命令：`pair`（扫码配对）/ `unpair`（解绑）/ `run`（常驻）/ `install` / `uninstall`（开机自启）/
-//! `status`（自检）。
+//! `status`（自检）；不带子命令时在 Windows / macOS 上是双击安装（见 `desktop`）。
+
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod acp;
 mod agents;
 mod api;
 mod ask;
 mod config;
+#[cfg(any(windows, target_os = "macos"))]
+mod desktop;
 mod hub;
 mod identity;
 mod mcp;
@@ -37,8 +41,9 @@ use crate::store::Store;
 #[derive(Parser, Debug)]
 #[command(name = "nion-daemon", version, about = "Nion Super Agent 本机 daemon")]
 struct Cli {
+    /// 不带子命令：Windows / macOS 上是双击安装（装好 + 弹配对窗口），Linux 上打印帮助
     #[command(subcommand)]
-    command: Cmd,
+    command: Option<Cmd>,
 }
 
 /// 子命令。
@@ -70,11 +75,29 @@ enum Cmd {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Windows 上是 GUI 子系统（双击和开机自启都不弹黑框）；用户在终端里敲的命令接回父进程的控制台，
+    // 常驻的 run 和走管道的 mcp 不接。
+    #[cfg(windows)]
+    if matches!(cli.command, Some(Cmd::Pair { .. } | Cmd::Unpair | Cmd::Install { .. } | Cmd::Uninstall | Cmd::Status)) {
+        unsafe {
+            windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
+        }
+    }
+    let Some(command) = cli.command else {
+        #[cfg(any(windows, target_os = "macos"))]
+        return desktop::run();
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            use clap::CommandFactory;
+            Cli::command().print_help()?;
+            return Ok(());
+        }
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async move {
-        match cli.command {
+        match command {
             Cmd::Pair { if_unpaired } => pair::run(if_unpaired).await,
             Cmd::Unpair => pair::unpair().await,
             Cmd::Run => run_daemon().await,

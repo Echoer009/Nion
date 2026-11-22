@@ -13,12 +13,27 @@ use tokio::task::JoinHandle;
 
 use crate::qr;
 
-/// 配对页当前的二维码内容。
+/// 配对页当前处在哪一步。
+#[derive(Clone, Debug, PartialEq)]
+pub enum Phase {
+    /// 正在安装 / 等常驻服务连上 relay，还没有二维码。
+    Preparing,
+    /// 二维码已就绪，等手机扫。
+    Qr,
+    /// 已配对（刚扫完，或打开时就已经配对过）。
+    Paired,
+    /// 出错了，附一句给用户看的原因。
+    Failed(String),
+}
+
+/// 配对页当前的状态。
 #[derive(Clone)]
 pub struct PageState {
+    /// 当前步骤。
+    pub phase: Phase,
     /// 二维码内容（`nion://pair?...`）。
     pub link: String,
-    /// 当前 offer 的 pair_id；变了说明刷新过二维码，页面要重载。
+    /// 当前 offer 的 pair_id；变了说明刷新过二维码，页面要换图。
     pub pair_id: String,
     /// Unix 毫秒。
     pub expires_at: i64,
@@ -27,14 +42,24 @@ pub struct PageState {
 /// 配对命令与页面服务共享的状态。
 pub type Shared = Arc<Mutex<PageState>>;
 
-/// 建一份共享状态。
-pub fn shared(link: String, pair_id: String, expires_at: i64) -> Shared {
-    Arc::new(Mutex::new(PageState { link, pair_id, expires_at }))
+/// 建一份共享状态，从「正在准备」开始。
+pub fn shared() -> Shared {
+    Arc::new(Mutex::new(PageState {
+        phase: Phase::Preparing,
+        link: String::new(),
+        pair_id: String::new(),
+        expires_at: 0,
+    }))
 }
 
-/// 更新成新的二维码（配对命令重新 offer 时调用）。
+/// 换成新的二维码（重新 offer 时调用），页面进入「扫码」。
 pub fn update(state: &Shared, link: String, pair_id: String, expires_at: i64) {
-    *state.lock().unwrap() = PageState { link, pair_id, expires_at };
+    *state.lock().unwrap() = PageState { phase: Phase::Qr, link, pair_id, expires_at };
+}
+
+/// 只改步骤（已配对 / 出错）。
+pub fn set_phase(state: &Shared, phase: Phase) {
+    state.lock().unwrap().phase = phase;
 }
 
 /// 在 127.0.0.1 的随机端口起只读页面，返回端口与监听任务。
@@ -70,7 +95,7 @@ async fn handle(stream: TcpStream, state: Shared) {
     }
 
     let (content_type, body) = match path.split('?').next().unwrap_or("/") {
-        "/" => ("text/html; charset=utf-8", page(&state)),
+        "/" => ("text/html; charset=utf-8", PAGE.to_string()),
         "/qr.svg" => ("image/svg+xml", qr::svg(&state.lock().unwrap().link).unwrap_or_default()),
         "/state" => ("application/json", state_json(&state)),
         _ => ("text/plain; charset=utf-8", String::new()),
@@ -87,134 +112,177 @@ async fn handle(stream: TcpStream, state: Shared) {
     tokio::time::sleep(Duration::from_millis(5)).await;
 }
 
-/// `/state`：页面用来看是否刷新过二维码、还剩多少时间。
+/// `/state`：页面每秒拉一次，按 phase 切换显示，pair_id 变了就换二维码。
 fn state_json(state: &Shared) -> String {
     let state = state.lock().unwrap();
+    let (phase, message) = match &state.phase {
+        Phase::Preparing => ("preparing", ""),
+        Phase::Qr => ("qr", ""),
+        Phase::Paired => ("paired", ""),
+        Phase::Failed(message) => ("failed", message.as_str()),
+    };
     serde_json::json!({
+        "phase": phase,
+        "message": message,
         "pair_id": state.pair_id,
         "expires_at": state.expires_at,
     })
     .to_string()
 }
 
-/// 配对页 HTML。
-fn page(state: &Shared) -> String {
-    let state = state.lock().unwrap();
-    let link = state.link.replace('&', "&amp;");
-    format!(
-        r#"<!doctype html>
+/// 配对页模板（双击安装的小窗口和 `pair` 打开的浏览器页共用）：内容全由 `/state` 驱动，
+/// 配色取自 App 默认主题「珊瑚」（与 echonion.org 的 nion.css 一致）。
+const PAGE: &str = r#"<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>连接电脑 · Nion</title>
+<title>Nion</title>
 <style>
-  :root {{
-    --bg: #f5f6f8; --card: #ffffff; --fg: #17181a; --muted: #6b7280; --line: #e5e7eb; --accent: #3b6cf6;
-  }}
-  @media (prefers-color-scheme: dark) {{
-    :root {{ --bg: #101114; --card: #1a1b1f; --fg: #f2f3f5; --muted: #9aa0aa; --line: #2a2c31; --accent: #6c8cff; }}
-  }}
-  * {{ box-sizing: border-box; }}
-  body {{
-    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
-    background: var(--bg); color: var(--fg);
+  :root {
+    --primary: #e07a4f; --primary-container: #ffdbc7; --on-primary-container: #8b4a25;
+    --bg: #f5f0e8; --surface: #ffffff; --on-bg: #1c1b18; --muted: #49453f; --outline: #cbc5bd; --error: #ba1a1a;
+    color-scheme: light dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --primary: #f0956e; --primary-container: #6b3518; --on-primary-container: #ffdbc7;
+      --bg: #1c1b18; --surface: #2a2724; --on-bg: #f5f0eb; --muted: #cdc5bb; --outline: #4d4741; --error: #ffb4ab;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; display: flex; align-items: center; justify-content: center; padding: 16px;
+    background: var(--bg); color: var(--on-bg); -webkit-user-select: none; user-select: none;
     font: 15px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-    padding: 24px;
-  }}
-  .card {{
-    background: var(--card); border: 1px solid var(--line); border-radius: 18px;
-    padding: 28px 28px 24px; max-width: 400px; width: 100%; text-align: center;
-  }}
-  h1 {{ font-size: 19px; margin: 0 0 6px; font-weight: 600; }}
-  p.sub {{ margin: 0 0 22px; color: var(--muted); font-size: 13.5px; }}
-  .qr {{ background: #fff; border-radius: 12px; padding: 12px; display: inline-block; line-height: 0; }}
-  .qr svg {{ width: 240px; height: 240px; }}
-  .link {{
-    display: block; margin: 20px 0 8px; font-size: 12.5px; color: var(--accent);
-    word-break: break-all; text-decoration: none;
-  }}
-  .timer {{ font-size: 13px; color: var(--muted); margin-top: 14px; }}
-  .hint {{ font-size: 12.5px; color: var(--muted); margin-top: 18px; border-top: 1px solid var(--line); padding-top: 16px; }}
-  code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }}
+  }
+  .card {
+    background: var(--surface); border-radius: 24px; padding: 28px 24px 24px;
+    width: 100%; max-width: 360px; text-align: center;
+  }
+  .brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; color: var(--primary); margin-bottom: 14px; }
+  .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--primary); }
+  h1 { font-size: 20px; margin: 0 0 6px; font-weight: 600; }
+  p.sub { margin: 0; color: var(--muted); font-size: 13.5px; }
+  .qr { background: #fff; border-radius: 16px; padding: 12px; display: inline-block; line-height: 0; margin-top: 20px; }
+  .qr img { width: 220px; height: 220px; }
+  .timer { font-size: 12.5px; color: var(--muted); margin-top: 12px; }
+  .badge {
+    width: 72px; height: 72px; border-radius: 50%; margin: 18px auto 16px; display: flex;
+    align-items: center; justify-content: center; font-size: 36px;
+    background: var(--primary-container); color: var(--on-primary-container);
+  }
+  .badge.error { color: var(--error); }
+  .spinner {
+    width: 36px; height: 36px; margin: 26px auto 18px; border-radius: 50%;
+    border: 3px solid var(--primary-container); border-top-color: var(--primary); animation: spin 0.9s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  [hidden] { display: none !important; }
 </style>
 </head>
 <body>
   <div class="card">
-    <h1>用手机 Nion 扫一扫</h1>
-    <p class="sub">配对后这台电脑上的 agent 就能被手机使用</p>
-    <div class="qr"><img src="/qr.svg" alt="配对二维码" width="240" height="240"></div>
-    <a class="link" href="{link}">{link}</a>
-    <div class="timer" id="timer">二维码有效 10 分钟</div>
-    <div class="hint">
-      手机打不开摄像头时，可以点上面的链接；也可以在本机终端里扫同样的二维码。
-      配对完成后这个页面会自动失效，可以关闭。
-    </div>
+    <div class="brand"><span class="brand-dot"></span>Nion</div>
+    <section id="preparing">
+      <div class="spinner"></div>
+      <h1>正在准备</h1>
+      <p class="sub">第一次打开要等十几秒</p>
+    </section>
+    <section id="qr" hidden>
+      <h1>用手机 Nion 扫一扫</h1>
+      <p class="sub">手机上打开 Nion → Agent → 连接你的电脑 → 扫码</p>
+      <div class="qr"><img id="qr-img" alt="配对二维码" width="220" height="220"></div>
+      <div class="timer" id="timer"></div>
+    </section>
+    <section id="paired" hidden>
+      <div class="badge">✓</div>
+      <h1>已连接</h1>
+      <p class="sub">现在可以在手机上使用这台电脑了</p>
+    </section>
+    <section id="failed" hidden>
+      <div class="badge error">!</div>
+      <h1>没连上</h1>
+      <p class="sub" id="message"></p>
+    </section>
   </div>
 <script>
-  const state = {{ pairId: "{pair_id}", expiresAt: {expires_at} }};
-  const timer = document.getElementById('timer');
-  function render() {{
-    const left = Math.max(0, state.expiresAt - Date.now());
+  let pairId = '';
+  let expiresAt = 0;
+  // 按当前步骤显示对应的一块。
+  function show(phase) {
+    for (const id of ['preparing', 'qr', 'paired', 'failed']) {
+      document.getElementById(id).hidden = id !== phase;
+    }
+  }
+  // 刷新二维码剩余时间。
+  function tick() {
+    const left = Math.max(0, expiresAt - Date.now());
     const m = Math.floor(left / 60000);
     const s = Math.floor((left % 60000) / 1000);
-    timer.textContent = left === 0 ? '二维码已过期，正在刷新…' : `二维码还有 ${{m}}:${{String(s).padStart(2, '0')}} 有效`;
-  }}
-  render();
-  setInterval(render, 1000);
-  // 刷新过二维码（pair_id 变了）就整页重载，拿到新的图片与链接。
-  setInterval(async () => {{
-    try {{
-      const next = await (await fetch('/state', {{ cache: 'no-store' }})).json();
-      if (next.pair_id !== state.pairId) location.reload();
-    }} catch (e) {{}}
-  }}, 2000);
+    document.getElementById('timer').textContent =
+      left === 0 ? '二维码过期了，正在换新的…' : `二维码还有 ${m}:${String(s).padStart(2, '0')} 有效`;
+  }
+  // 拉一次 /state，切换步骤；换了 offer 就换图。
+  async function poll() {
+    try {
+      const s = await (await fetch('/state', { cache: 'no-store' })).json();
+      if (s.pair_id && s.pair_id !== pairId) {
+        pairId = s.pair_id;
+        document.getElementById('qr-img').src = '/qr.svg?p=' + encodeURIComponent(pairId);
+      }
+      expiresAt = s.expires_at;
+      document.getElementById('message').textContent = s.message;
+      show(s.phase);
+    } catch (e) {}
+  }
+  poll();
+  setInterval(poll, 1000);
+  setInterval(tick, 1000);
 </script>
 </body>
 </html>
-"#,
-        link = link,
-        pair_id = state.pair_id,
-        expires_at = state.expires_at,
-    )
-}
+"#;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 本地页只有两个只读路径，端口绑在 127.0.0.1；页面自带二维码与链接，不引外部资源。
+    /// 本地页只有三个只读路径，端口绑在 127.0.0.1；/state 反映步骤与当前 offer。
     #[tokio::test]
     async fn serves_read_only_pairing_page() {
         let link = "nion://pair?r=https%3A%2F%2Fx&p=p_1&k=KEY&s=SECRET".to_string();
-        let state = shared(link.clone(), "p_1".into(), 1_763_750_600_000);
+        let state = shared();
         let (port, task) = serve(state.clone()).await.unwrap();
 
+        let mut state_body = String::new();
+        read_http(port, "/state", &mut state_body).await;
+        assert!(state_body.contains("\"preparing\""), "{state_body}");
+
+        update(&state, link.clone(), "p_1".into(), 1_763_750_600_000);
         let mut page = String::new();
         read_http(port, "/", &mut page).await;
         assert!(page.starts_with("HTTP/1.1 200 OK"), "{page}");
         assert!(page.contains("用手机 Nion 扫一扫"));
-        assert!(page.contains("/qr.svg"));
-        assert!(page.contains("nion://pair?r=https%3A%2F%2Fx&amp;p=p_1"), "链接要转义 &");
-        assert!(!page.contains("http://") || !page.contains("<script src"), "不能引外部资源");
+        assert!(!page.contains("<script src") && !page.contains("<link"), "不能引外部资源");
 
         let mut svg = String::new();
-        read_http(port, "/qr.svg", &mut svg).await;
+        read_http(port, "/qr.svg?p=p_1", &mut svg).await;
         assert!(svg.contains("<svg"));
 
         let mut state_body = String::new();
         read_http(port, "/state", &mut state_body).await;
-        assert!(state_body.contains("\"p_1\""));
+        assert!(state_body.contains("\"qr\"") && state_body.contains("\"p_1\""), "{state_body}");
 
         let mut missing = String::new();
         read_http(port, "/etc/passwd", &mut missing).await;
         assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
 
-        // 重新 offer 后 /state 反映新的 pair_id（页面靠它决定是否重载）。
-        update(&state, link, "p_2".into(), 1_763_750_700_000);
+        set_phase(&state, Phase::Failed("连不上".into()));
         let mut state_body = String::new();
         read_http(port, "/state", &mut state_body).await;
-        assert!(state_body.contains("\"p_2\""));
+        assert!(state_body.contains("\"failed\"") && state_body.contains("连不上"), "{state_body}");
         task.abort();
     }
 

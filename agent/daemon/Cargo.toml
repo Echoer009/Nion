@@ -26,5 +26,13 @@ toml = "0.8"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# 双击安装时弹的配对小窗口（Linux 走命令行，不引 webkit2gtk）
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+tao = "0.37"
+wry = "0.57"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+
 [dev-dependencies]
 tempfile = "3"
