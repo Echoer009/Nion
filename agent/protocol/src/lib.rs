@@ -289,6 +289,93 @@ pub struct AskAnswer {
     pub custom: Option<String>,
 }
 
+/// 设备开放范围（§7.5）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    /// 只开放 roots 下的路径
+    Roots,
+    /// 整台机器
+    All,
+}
+
+/// 写文件、执行命令是否需要用户确认（§7.5）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Approve {
+    Ask,
+    Auto,
+}
+
+/// 设备权限。新配对设备默认 `roots + ask`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Policy {
+    pub scope: Scope,
+    pub approve: Approve,
+}
+
+impl Default for Policy {
+    /// 默认最保守：只开放 roots，写和执行要确认。
+    fn default() -> Self {
+        Self { scope: Scope::Roots, approve: Approve::Ask }
+    }
+}
+
+/// `config.toml` 的一条 `[[agents]]`（`device.config.set` / `device.info.agent_overrides` 里的形状）。
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct AgentOverride {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+/// 目录项种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    File,
+    Dir,
+    Link,
+    Other,
+}
+
+/// `fs.list_result` 的一项。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DirEntry {
+    pub name: String,
+    pub kind: EntryKind,
+    /// 字节；目录为 0
+    pub size: u64,
+    /// Unix 毫秒
+    pub mtime: Option<i64>,
+}
+
+/// `op.error` 的错误码（§7.4）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpErrorCode {
+    OutOfScope,
+    NotFound,
+    NotDir,
+    IsDir,
+    TooLarge,
+    BadRequest,
+    Io,
+}
+
+/// `fs.list_result` 最多返回的条数。
+pub const FS_LIST_MAX: usize = 2000;
+/// `fs.read` / `fs.write` 单块上限（字节，解码后）。
+pub const FS_CHUNK_MAX: usize = 512 * 1024;
+/// `shell.exec` 超时上限（毫秒）。
+pub const EXEC_TIMEOUT_MAX_MS: u64 = 600_000;
+/// `shell.exec` stdout / stderr 各自保留的字节数。
+pub const EXEC_OUTPUT_MAX: usize = 256 * 1024;
+
 /// Worker 状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -346,6 +433,20 @@ pub enum Msg {
     WorkerCancel { worker: String },
     #[serde(rename = "worker.stop")]
     WorkerStop { worker: String },
+    #[serde(rename = "fs.list")]
+    FsList { req: String, path: String },
+    #[serde(rename = "fs.read")]
+    FsRead { req: String, path: String, offset: u64, limit: u64 },
+    /// `data` 标准 base64；`append=false` 创建或截断。
+    #[serde(rename = "fs.write")]
+    FsWrite { req: String, path: String, data: String, append: bool },
+    #[serde(rename = "shell.exec")]
+    ShellExec { req: String, cwd: String, command: String, timeout_ms: u64 },
+    #[serde(rename = "mesh.policy.set")]
+    MeshPolicySet { scope: Scope, approve: Approve },
+    /// 整体替换 config.toml 的 name / tags / roots / [[agents]]。
+    #[serde(rename = "device.config.set")]
+    DeviceConfigSet { name: String, tags: Vec<String>, roots: Vec<String>, agents: Vec<AgentOverride> },
 
     // ---- device -> user ----
     #[serde(rename = "device.info")]
@@ -359,6 +460,11 @@ pub enum Msg {
         roots: Vec<String>,
         tags: Vec<String>,
         agents: Vec<AgentInfo>,
+        /// 旧 daemon 不带，按默认值解析
+        #[serde(default)]
+        policy: Policy,
+        #[serde(default)]
+        agent_overrides: Vec<AgentOverride>,
     },
     #[serde(rename = "worker.state")]
     WorkerStateMsg {
@@ -413,6 +519,24 @@ pub enum Msg {
     WorkerAsk { worker: String, request_id: String, questions: Vec<AskQuestion>, at: i64 },
     #[serde(rename = "worker.ask_resolved")]
     WorkerAskResolved { worker: String, request_id: String },
+    #[serde(rename = "fs.list_result")]
+    FsListResult { req: String, path: String, entries: Vec<DirEntry>, truncated: bool },
+    #[serde(rename = "fs.read_result")]
+    FsReadResult { req: String, path: String, size: u64, offset: u64, data: String, eof: bool },
+    #[serde(rename = "fs.write_result")]
+    FsWriteResult { req: String, path: String, size: u64 },
+    /// `exit_code=None` 表示超时被杀或被信号终止。
+    #[serde(rename = "shell.exec_result")]
+    ShellExecResult {
+        req: String,
+        exit_code: Option<i32>,
+        stdout: String,
+        stderr: String,
+        truncated: bool,
+        timed_out: bool,
+    },
+    #[serde(rename = "op.error")]
+    OpError { req: String, code: OpErrorCode, message: String },
 }
 
 /// 当前 Unix 毫秒。
@@ -458,5 +582,32 @@ mod tests {
 
         let me = Me { id: "u_x".into(), role: crypto::Role::User, box_pub: None, account: None };
         assert_eq!(serde_json::to_value(&me).unwrap(), serde_json::json!({"id":"u_x","role":"user","box_pub":null,"account":null}));
+
+        let p = Msg::MeshPolicySet { scope: Scope::All, approve: Approve::Auto };
+        assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::json!({"type":"mesh.policy.set","scope":"all","approve":"auto"}));
+
+        let e = Msg::OpError { req: "r_1".into(), code: OpErrorCode::OutOfScope, message: "m".into() };
+        assert_eq!(serde_json::to_value(&e).unwrap(), serde_json::json!({"type":"op.error","req":"r_1","code":"out_of_scope","message":"m"}));
+
+        let x = Msg::ShellExecResult {
+            req: "r_2".into(),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+            timed_out: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&x).unwrap(),
+            serde_json::json!({"type":"shell.exec_result","req":"r_2","exit_code":null,"stdout":"","stderr":"","truncated":false,"timed_out":true})
+        );
+
+        // 旧 daemon 的 device.info 没有 policy / agent_overrides，按默认值解析。
+        let old: Msg = serde_json::from_value(serde_json::json!({
+            "type":"device.info","name":"M","os":"macos","arch":"aarch64","hostname":"h","daemon_version":"0.1.0",
+            "home":"/h","roots":[],"tags":[],"agents":[]
+        }))
+        .unwrap();
+        assert!(matches!(old, Msg::DeviceInfo { policy, ref agent_overrides, .. } if policy == Policy::default() && agent_overrides.is_empty()));
     }
 }

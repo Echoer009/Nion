@@ -248,18 +248,29 @@ relay → 客户端：
 | `worker.answer` | `worker, request_id, answers` | 回答一次提问。`answers=null` 表示拒绝回答 |
 | `worker.cancel` | `worker` | 取消当前这一轮（ACP `session/cancel`） |
 | `worker.stop` | `worker` | 结束 Worker，状态变 `stopped` |
+| `fs.list` | `req, path` | 列目录（§7.4） |
+| `fs.read` | `req, path, offset, limit` | 读文件一段（§7.4） |
+| `fs.write` | `req, path, data, append` | 写文件一段（§7.4） |
+| `shell.exec` | `req, cwd, command, timeout_ms` | 执行一条命令（§7.4） |
+| `mesh.policy.set` | `scope, approve` | 改这台设备的权限（§7.5） |
+| `device.config.set` | `name, tags[], roots[], agents[]` | 整体替换设备配置（§7.5） |
 
 ### 7.2 device → user
 
 | type | 字段 | 说明 |
 |---|---|---|
-| `device.info` | `name, os, arch, hostname, daemon_version, home, roots[], tags[], agents[]` | 配对成功、每次连上 relay、收到 `device.refresh` / `device.detect` 后发 |
+| `device.info` | `name, os, arch, hostname, daemon_version, home, roots[], tags[], agents[], policy, agent_overrides[]` | 配对成功、每次连上 relay、收到 `device.refresh` / `device.detect` / `mesh.policy.set` / `device.config.set` 后发 |
 | `worker.state` | `worker, state, agent, cwd, title, session_id?, detail?, summary?, at` | 同 v1 |
 | `worker.event` | `worker, n, block, kind, op, text?, title?, status?, entries?, at` | 同 v1（§9） |
 | `worker.permission` | `worker, request_id, title, detail?, options[], at` | 同 v1 |
 | `worker.permission_resolved` | `worker, request_id, option_id?` | 同 v1 |
 | `worker.ask` | `worker, request_id, questions[], at` | agent 向用户提问（§8.3），Worker 状态同时变 `waiting` |
 | `worker.ask_resolved` | `worker, request_id` | 提问已结束（已答、被取消），手机收起 |
+| `fs.list_result` | `req, path, entries[], truncated` | §7.4 |
+| `fs.read_result` | `req, path, size, offset, data, eof` | §7.4 |
+| `fs.write_result` | `req, path, size` | §7.4 |
+| `shell.exec_result` | `req, exit_code, stdout, stderr, truncated, timed_out` | §7.4 |
+| `op.error` | `req, code, message` | §7.4 的任一请求失败 |
 
 `agents[]` 元素：`{"id","name","version":str|null,"icon":url|null,"ready":true,"note":null|"…"}`。
 `ready=false` 时 `note` 写原因；手机只允许对 `ready=true` 的 agent spawn。
@@ -275,6 +286,49 @@ relay → 客户端：
 - `options` 为空表示纯文本题，只能用 `custom` 回答。
 - `recommended` 是推荐选项的下标，可为 null。
 - `selected` 是选中的 `label`；`custom` 是用户打的字（可为 null）。两者都空表示这题跳过。
+
+### 7.4 文件与命令
+
+`req` 由手机生成（`r_<uuid 去横线>`），设备对每个请求恰好回一条结果或一条 `op.error`，`req` 原样带回。
+手机等结果的超时：`fs.*` 60 秒，`shell.exec` 为 `timeout_ms` + 30 秒；超时按失败处理（设备离线时请求留在发件箱，上线后仍会执行，结果到达时若已超时直接丢弃）。
+
+**路径**：绝对路径；`~` 或 `~/…` 展开为 home；其他相对路径相对 home。设备回的 `path` 是规范化后的绝对路径。
+
+**范围检查**（按 §7.5 的 `scope`）：
+- `scope="roots"`：规范化后的路径必须等于某个 root 或在其之下（root 同样规范化后比较；Windows 不区分大小写）。`fs.write` 目标不存在时检查其父目录；`shell.exec` 检查 `cwd`。不满足 → `op.error out_of_scope`。
+- `scope="all"`：不检查。
+- `approve` 不由设备执行：来自手机的请求，手机在发出前已按 `approve` 让用户确认（`approve` 留给设备间请求，见 plan-mesh 第 2 步）。
+
+| 请求 | 结果 |
+|---|---|
+| `fs.list {req, path}` | `fs.list_result {req, path, entries:[{name, kind, size, mtime}], truncated}`。`kind`：`file`/`dir`/`link`/`other`；`size` 字节（目录为 0）；`mtime` Unix 毫秒或 null。按名字排序，最多 2000 条，超出 `truncated=true` |
+| `fs.read {req, path, offset, limit}` | `fs.read_result {req, path, size, offset, data, eof}`。`limit` 上限 524288（512 KiB），超出按上限读；`data` 是标准 base64（带 padding）；`size` 是文件总长；`eof = offset + 读到的字节数 >= size` |
+| `fs.write {req, path, data, append}` | `fs.write_result {req, path, size}`。`data` 标准 base64，解码后 ≤ 512 KiB，否则 `too_large`；`append=false` 创建或截断后写入，`append=true` 追加；父目录不存在时自动创建；`size` 为写后文件长度。大文件由手机分块：首块 `append=false`，其余 `append=true` |
+| `shell.exec {req, cwd, command, timeout_ms}` | `shell.exec_result {req, exit_code, stdout, stderr, truncated, timed_out}`。macOS / Linux 用 `$SHELL -lc <command>`（`$SHELL` 为空用 `/bin/sh`）；Windows 用 `powershell.exe -NoProfile -NonInteractive -Command <command>`。`timeout_ms` 上限 600000；超时杀掉整个进程树，`timed_out=true`、`exit_code=null`。stdout / stderr 各取前 262144 字节（UTF-8 有损解码），被截断时 `truncated=true` |
+
+`op.error.code`：
+
+| code | 含义 |
+|---|---|
+| `out_of_scope` | 不在允许范围内 |
+| `not_found` | 路径不存在（含 `shell.exec` 的 cwd） |
+| `not_dir` | `fs.list` 的目标不是目录 |
+| `is_dir` | `fs.read` / `fs.write` 的目标是目录 |
+| `too_large` | `fs.write` 一块超过 512 KiB |
+| `bad_request` | 参数非法（base64 解码失败、offset 为负等） |
+| `io` | 其他读写或启动失败，`message` 带系统错误原文 |
+
+### 7.5 设备策略与配置
+
+两者都只由手机下发（只接受已配对 user 的消息），设备处理完立即生效并重发一次 `device.info`。
+
+**策略** `mesh.policy.set {scope, approve}`：`scope` 取 `roots` / `all`，`approve` 取 `ask` / `auto`。设备存进本地数据库（不写 `config.toml`）；新配对的设备默认 `{"scope":"roots","approve":"ask"}`。
+
+**配置** `device.config.set {name, tags[], roots[], agents[]}`：整体替换 `config.toml` 中对应四项（`relay` 不变）。`agents[]` 元素即 `config.toml` 的 `[[agents]]`：`{"id","name":str|null,"command":[…],"env":{…}}`。`agents` 与原值不同时，设备随后重新识别 agent（同 `device.detect`）。roots 变化只影响之后的 Worker 和 §7.4 请求。
+
+`device.info` 新增：
+- `policy`：`{"scope":"roots","approve":"ask"}`。
+- `agent_overrides`：当前 `config.toml` 的 `[[agents]]` 原样（同上形状），手机编辑配置时以它为底。
 
 ## 8 daemon 的 ACP 行为
 

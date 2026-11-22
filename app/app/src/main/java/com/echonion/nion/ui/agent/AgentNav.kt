@@ -17,6 +17,9 @@ sealed interface AgentPage {
 
     /** 登录与 Team */
     data object Team : AgentPage
+
+    /** 某台设备的设置（权限、配置、操作、修改记录） */
+    data class Device(val id: String) : AgentPage
 }
 
 /**

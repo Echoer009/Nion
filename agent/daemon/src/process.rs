@@ -171,7 +171,7 @@ mod tests {
         let root = dir.path().to_string_lossy().into_owned();
         let inside = dir.path().join("proj");
         std::fs::create_dir(&inside).unwrap();
-        assert!(validate_cwd(&inside.to_string_lossy(), &[root.clone()]).is_ok());
+        assert!(validate_cwd(&inside.to_string_lossy(), std::slice::from_ref(&root)).is_ok());
 
         let outside = tempfile::tempdir().unwrap();
         let err = validate_cwd(&outside.path().to_string_lossy(), &[root]).unwrap_err();

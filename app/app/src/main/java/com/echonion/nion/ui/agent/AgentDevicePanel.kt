@@ -62,7 +62,7 @@ import kotlinx.coroutines.launch
  * 标题 + 条目列表（选中项 secondaryContainer 底 + 左侧主色竖条）+ 底部次要操作按钮。
  *
  * 条目：「全部」+ 每台设备（名称、在线/离线 · Worker 数 · 可用 agent）。
- * 点设备 = 主列表按设备过滤；长按 = 设备操作（重新检测 agent / 删除）。
+ * 点设备 = 主列表按设备过滤；长按 = 打开这台设备的设置页（权限、配置、重新检测、删除）。
  * 服务器连接状态作为「全部」的副文本；底部「连接电脑」，服务器开放登录时再给一个「Team」入口。
  *
  * @param hub AgentHub 实现；null 表示服务尚未注册
@@ -70,6 +70,7 @@ import kotlinx.coroutines.launch
  * @param onSelectDevice 用户点某个设备时触发，传入设备 id（null = 全部）
  * @param onConnect 点「连接电脑」
  * @param onTeam 点「Team」
+ * @param onDeviceSettings 长按某台设备，传入设备 id
  * @param onSidebarDrag 拖拽回调，转发给 DualPanelLayout
  * @param onSidebarDragStopped 拖拽结束回调，转发给 DualPanelLayout
  * @param modifier 由 DualPanelLayout 传入的宽度等约束
@@ -81,16 +82,12 @@ fun AgentDevicePanel(
     onSelectDevice: (String?) -> Unit,
     onConnect: () -> Unit,
     onTeam: () -> Unit,
+    onDeviceSettings: (String) -> Unit,
     onSidebarDrag: (Float) -> Unit,
     onSidebarDragStopped: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val scope = rememberCoroutineScope()
-    val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
-
-    // 长按后弹出操作的设备
-    var actionDevice by remember { mutableStateOf<AgentDevice?>(null) }
 
     Surface(
         modifier = modifier.draggable(
@@ -166,9 +163,9 @@ fun AgentDevicePanel(
                         isActive = device.id == selectedDeviceId,
                         onClick = { onSelectDevice(device.id) },
                         onLongClick = {
-                            // 长按要"有感觉"：先震一下再弹操作框
+                            // 长按要"有感觉"：先震一下再打开设备设置
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            actionDevice = device
+                            onDeviceSettings(device.id)
                         },
                     )
                 }
@@ -188,45 +185,6 @@ fun AgentDevicePanel(
                 }
             }
         }
-    }
-
-    if (hub == null) return
-
-    // ── 长按设备：重新检测 agent / 删除（删除按钮与「删除清单」同款）──
-    actionDevice?.let { device ->
-        AlertDialog(
-            onDismissRequest = { actionDevice = null },
-            shape = RoundedCornerShape(24.dp),
-            title = { Text(deviceLabel(device), fontWeight = FontWeight.SemiBold) },
-            text = { Text("电脑上新装了 agent 可以让它重新检测；删除后这台电脑需要重新扫码才能再连，它的 Worker 也会从列表里清掉。") },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        actionDevice = null
-                        scope.launch {
-                            hub.removeDevice(device.id).onSuccess {
-                                // 正在按这台设备过滤时，回到「全部」避免空列表
-                                if (selectedDeviceId == device.id) onSelectDevice(null)
-                            }.onFailure {
-                                Toast.makeText(context, "删除失败：${it.message ?: "未知错误"}", Toast.LENGTH_LONG).show()
-                            }
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                    shape = RoundedCornerShape(10.dp),
-                ) { Text("删除", fontWeight = FontWeight.SemiBold) }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        actionDevice = null
-                        scope.launch { hub.detectAgents(device.id) }
-                        Toast.makeText(context, "已让电脑重新检测", Toast.LENGTH_SHORT).show()
-                    },
-                    enabled = device.online,
-                ) { Text("重新检测 agent") }
-            },
-        )
     }
 }
 

@@ -843,6 +843,9 @@ class AgentStore(context: Context) :
                     "note" to it.note,
                 )
             },
+            // 与 device.info 同形，旧行读回时按缺省值处理（协议 §7.5）
+            "policy" to AgentProtocol.encodeDevicePolicy(info.policy),
+            "agent_overrides" to info.agentOverrides.map { AgentProtocol.encodeAgentOverride(it) },
         ),
     )
 
@@ -864,6 +867,8 @@ class AgentStore(context: Context) :
             roots = m.arr("roots").orEmpty().mapNotNull { it as? String },
             tags = m.arr("tags").orEmpty().mapNotNull { it as? String },
             agents = m.arr("agents").orEmpty().mapNotNull { AgentProtocol.parseAgentInfo(it) },
+            policy = AgentProtocol.parseDevicePolicy(m.obj("policy")),
+            agentOverrides = m.arr("agent_overrides").orEmpty().mapNotNull { AgentProtocol.parseAgentOverride(it) },
         )
     }
 

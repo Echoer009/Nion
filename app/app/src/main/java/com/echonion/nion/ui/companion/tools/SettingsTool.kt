@@ -9,12 +9,18 @@ import org.json.JSONObject
 import java.util.UUID
 
 /**
- * 设置管理工具 —— AI 伴伴通过此工具读取和修改应用设置。
+ * 设置管理工具 —— AI 伙伴通过此工具读取和修改应用设置。
  *
- * 当前支持的设置类型：
- * - **主题配色**：切换预设主题、用种子色创建自定义主题、精确微调任意颜色槽位
+ * 分两块能力：
+ * - **全部设置项**（见 [SettingsRegistry]）：伙伴设定、提醒、位置、联网搜索、音乐、
+ *   Agent 服务器，以及每台已配对设备的策略与配置。用 `list` / `get` / `set` 读写；
+ *   其中一部分是确认项，伙伴改之前要先由用户点头（[ConfirmGate]），改动都记进 [SettingsLog]。
+ * - **主题配色**：切换预设主题、用种子色创建自定义主题、精确微调任意颜色槽位。
  *
  * 操作类型（通过 action 参数路由）：
+ * - `list` — 列出全部设置项（id / 名字 / 类型 / 级别 / 当前值 / 可选值 / 说明）
+ * - `get` — 读一项的当前值
+ * - `set` — 改一项（确认项会弹确认卡片）
  * - `get_theme` — 获取当前主题的完整颜色配置（21 个颜色槽位 + 种子色信息）
  * - `list_themes` — 列出所有可用主题（预设 + 自定义）
  * - `create_theme` — 用种子色创建全新自定义主题并自动激活
@@ -23,6 +29,9 @@ import java.util.UUID
  * - `rename_theme` — 重命名自定义主题
  * - `delete_theme` — 删除自定义主题
  * - `reset_theme` — 重置为当前预设的默认颜色
+ *
+ * 读不到也改不了的：API Key / 密码（只说「已配置 / 未配置」）、模型与模型服务商的切换、
+ * 系统权限；「模型改设置无需确认」这个开关也不在工具里，伙伴不能自己关掉确认。
  *
  * 种子色机制：
  * - 传 7 个种子色（primary / secondary / tertiary / background /
@@ -37,25 +46,31 @@ object SettingsTool : Tool {
     override val name = "settings"
 
     override val description = """
-管理应用主题配色。支持以下操作：
+管理应用设置：先 list 看有哪些设置项，再 get 读一项、set 改一项。
 
-1. **种子色创建主题**：传 7 个核心种子色即可自动生成完整配色方案
-   - primary（主色）、secondary（辅色）、tertiary（第三色）
-   - background（背景色）
-   - priorityHigh/Medium/Low（优先级颜色）
-   系统会自动派生容器色、表面梯度等 21 个颜色槽位。
+设置项分三种级别：
+- direct：直接改，立即生效
+- confirm：需要用户确认。set 时会弹卡片让用户拍板；用户拒绝就什么都不改，回答里的 note 是用户的原话，照着调整或换个说法再征询
+- readonly：只能看不能改（模型、主题配色）
 
-2. **精确微调**：通过 color_overrides 可对任意单个槽位精确赋值（在种子派生之上覆盖）
+set 的 value 一律是字符串：开关填 "true"/"false"，时间填 "HH:MM"，列表填 JSON 字符串数组（如 ["a","b"]），
+设备自定义 agent 填 JSON 数组（每项 {id,name,command[],env{}}）。动手前先 list 看清 type / options / hint。
+每台已配对设备都有一组 device.<设备id>.* 项：开放范围、动手前确认、设备名、标签、允许的目录、自定义 agent、重新检测、解除配对。
 
-3. **预设切换**：在珊瑚/琥珀预设之间切换
+主题配色另有一套动作（get_theme / list_themes / create_theme / switch_theme /
+update_colors / rename_theme / delete_theme / reset_theme）：传种子色即可派生整套配色，改完立即生效。
 
-4. **多主题管理**：支持创建、列出、重命名、删除多个自定义主题
+不提供的东西：API Key 与各类密码（只告诉你「已配置 / 未配置」）、切换模型与服务商、
+系统权限开关、数据导入导出——这些只能请用户自己去设置页操作。
 
 颜色格式统一使用 "#RRGGBB"（如 "#D4845A"）。
-修改颜色后应用会立即刷新，用户能实时看到效果。
     """.trimIndent()
 
-    override val affectsData = setOf(DataType.SETTINGS)
+    override val affectsData = setOf(
+        DataType.SETTINGS,
+        DataType.COMPANION_SETTINGS,
+        DataType.MUSIC_DATA,
+    )
 
     override fun parametersSchema(): JSONObject {
         // 种子色描述
@@ -82,6 +97,9 @@ object SettingsTool : Tool {
                 put("action", JSONObject().apply {
                     put("type", "string")
                     put("enum", JSONArray().apply {
+                        put("list")
+                        put("get")
+                        put("set")
                         put("get_theme")
                         put("list_themes")
                         put("create_theme")
@@ -93,11 +111,24 @@ object SettingsTool : Tool {
                     })
                     put(
                         "description",
-                        "操作类型：get_theme=获取当前配色, list_themes=列出所有主题, " +
+                        "操作类型：list=列出全部设置项, get=读一项设置, set=改一项设置, " +
+                            "get_theme=获取当前配色, list_themes=列出所有主题, " +
                             "create_theme=创建自定义主题, switch_theme=切换主题, " +
                             "update_colors=修改颜色, rename_theme=重命名, " +
                             "delete_theme=删除, reset_theme=恢复预设默认"
                     )
+                })
+                put("id", JSONObject().apply {
+                    put("type", "string")
+                    put("description", "设置项 id（get / set 时必填），如 companion.name、reminder.greeting.morning.time")
+                })
+                put("value", JSONObject().apply {
+                    put("type", "string")
+                    put("description", "设置项的新值（set 时必填），一律是字符串：开关 true/false，时间 HH:MM，列表是 JSON 字符串数组")
+                })
+                put("reason", JSONObject().apply {
+                    put("type", "string")
+                    put("description", "为什么要改（set 时填，会显示在确认卡片上给用户看）")
                 })
                 put("name", JSONObject().apply {
                     put("type", "string")
@@ -138,6 +169,9 @@ object SettingsTool : Tool {
     override suspend fun execute(params: JSONObject, core: uniffi.nion_core.NionCore): String {
         val action = params.getString("action")
         return when (action) {
+            "list" -> executeList(core)
+            "get" -> executeGetItem(params, core)
+            "set" -> executeSetItem(params, core)
             "get_theme" -> executeGetTheme(core)
             "list_themes" -> executeListThemes(core)
             "create_theme" -> executeCreateTheme(params, core)
@@ -148,6 +182,143 @@ object SettingsTool : Tool {
             "reset_theme" -> executeResetTheme(core)
             else -> """{"error":"未知的 action: $action"}"""
         }
+    }
+
+    /**
+     * 列出全部设置项：id、名字、类型、级别、当前值，ENUM 带可选值，有说明的带 hint。
+     *
+     * @param core 读设置
+     * @return `{"items":[...]}` JSON 字符串
+     */
+    private fun executeList(core: uniffi.nion_core.NionCore): String {
+        val items = JSONArray()
+        for (item in SettingsRegistry.items(core)) {
+            items.put(JSONObject().apply {
+                put("id", item.id)
+                put("title", item.title)
+                put("type", item.type.name.lowercase())
+                put("level", item.level.name.lowercase())
+                put("value", SettingsRegistry.get(core, item.id) ?: JSONObject.NULL)
+                if (item.options.isNotEmpty()) put("options", stringArray(item.options))
+                item.hint?.let { put("hint", it) }
+            })
+        }
+        return JSONObject().put("items", items).toString()
+    }
+
+    /**
+     * 读一项设置的当前值。
+     *
+     * @param params 带 id 的参数
+     * @param core 读设置
+     * @return `{"id","value"}`；没有这个设置项时返回 error
+     */
+    private fun executeGetItem(params: JSONObject, core: uniffi.nion_core.NionCore): String {
+        val id = params.optString("id").trim()
+        val item = SettingsRegistry.items(core).firstOrNull { it.id == id }
+            ?: return unknownSetting(id)
+        return JSONObject().apply {
+            put("id", item.id)
+            put("value", SettingsRegistry.get(core, item.id) ?: JSONObject.NULL)
+        }.toString()
+    }
+
+    /**
+     * 改一项设置：校验 → 确认项弹卡片 → 落地 → 记日志。
+     *
+     * 用户拒绝时只返回 `{"denied":true,"note":...}`，不改任何东西。
+     *
+     * @param params 带 id / value / reason 的参数
+     * @param core 读写设置、弹确认
+     * @return 成功 `{"ok":true,"id","old","new"}`，失败/拒绝见上
+     */
+    private suspend fun executeSetItem(params: JSONObject, core: uniffi.nion_core.NionCore): String {
+        val id = params.optString("id").trim()
+        val item = SettingsRegistry.items(core).firstOrNull { it.id == id }
+            ?: return unknownSetting(id)
+        if (item.level == SettingLevel.READONLY) {
+            return """{"error":"「${item.title}」只能看不能改"}"""
+        }
+
+        val value = params.optString("value")
+        SettingsRegistry.validate(item, value)?.let { return errorJson(it) }
+
+        val old = SettingsRegistry.get(core, id)
+        val new = if (item.type == SettingType.ACTION) null else value
+        if (item.level == SettingLevel.CONFIRM) {
+            val title = if (item.type == SettingType.ACTION) {
+                "执行「${item.title}」"
+            } else {
+                "把「${item.title}」从 ${shorten(old)} 改成 ${shorten(new)}"
+            }
+            val reason = params.optString("reason").takeIf { it.isNotBlank() }
+            val decision = ConfirmGate.confirm(core, ConfirmKind.SETTING, title, reason)
+            if (!decision.allowed) {
+                return JSONObject().apply {
+                    put("denied", true)
+                    put("note", decision.note ?: JSONObject.NULL)
+                }.toString()
+            }
+        }
+
+        SettingsRegistry.apply(core, id, value)
+        SettingsLog.record(
+            core,
+            SettingsChange(
+                at = System.currentTimeMillis(),
+                id = id,
+                title = item.title,
+                old = old,
+                new = new,
+                by = "伙伴",
+                confirmed = item.level == SettingLevel.CONFIRM,
+            ),
+        )
+        return JSONObject().apply {
+            put("ok", true)
+            put("id", id)
+            put("old", old ?: JSONObject.NULL)
+            put("new", new ?: JSONObject.NULL)
+        }.toString()
+    }
+
+    /**
+     * 生成「没有这个设置项」的错误，提醒模型先 list。
+     *
+     * @param id 模型给的设置项 id
+     * @return 错误 JSON 字符串
+     */
+    private fun unknownSetting(id: String): String = errorJson("没有这个设置：$id，先 list")
+
+    /**
+     * 生成错误 JSON。
+     *
+     * @param message 中文错误说明
+     * @return `{"error":...}` 字符串
+     */
+    private fun errorJson(message: String): String =
+        JSONObject().put("error", message).toString()
+
+    /**
+     * 确认卡片里显示的值：太长就截断（日志里仍存完整值）。
+     *
+     * @param value 原始值，可能为 null（动作项）
+     * @return 不超过 60 字的展示文本
+     */
+    private fun shorten(value: String?): String = when {
+        value == null -> "（无）"
+        value.length > 60 -> value.take(60) + "…"
+        else -> value
+    }
+
+    /**
+     * 字符串列表转 JSON 数组（不依赖 org.json 的 Collection 构造函数重载）。
+     *
+     * @param items 字符串列表
+     * @return 对应的 JSON 数组
+     */
+    private fun stringArray(items: List<String>): JSONArray = JSONArray().apply {
+        for (item in items) put(item)
     }
 
     /**

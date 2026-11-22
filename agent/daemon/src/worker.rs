@@ -728,6 +728,8 @@ impl Worker {
     }
 
     /// 发一个 `worker.event`（序号持久化，手机按 (worker, n) 去重）。
+    // 参数就是 `worker.event` 的字段，拆成结构体只会让调用处更啰嗦。
+    #[allow(clippy::too_many_arguments)]
     fn event(
         &mut self,
         kind: EventKind,

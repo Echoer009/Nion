@@ -121,6 +121,31 @@ data class AgentInfo(
     val note: String?,
 )
 
+/** 设备开放范围（protocol §7.5）。 */
+enum class MeshScope { ROOTS, ALL }
+
+/** 写文件、执行命令是否要用户确认（protocol §7.5）。 */
+enum class MeshApprove { ASK, AUTO }
+
+/** 设备权限。旧 daemon 不上报时按默认值 ROOTS + ASK。 */
+data class DevicePolicy(val scope: MeshScope, val approve: MeshApprove)
+
+/** config.toml 的一条 [[agents]]：覆盖识别结果或追加自定义 agent。 */
+data class AgentOverride(
+    val id: String,
+    val name: String?,
+    val command: List<String>,
+    val env: Map<String, String>,
+)
+
+/** 手机可整体替换的设备配置（device.config.set）。 */
+data class DeviceConfig(
+    val name: String,
+    val tags: List<String>,
+    val roots: List<String>,
+    val agents: List<AgentOverride>,
+)
+
 /** daemon 申报的设备详情（device.info，密文里来的，relay 看不到）。 */
 data class DeviceInfo(
     val name: String,
@@ -133,7 +158,36 @@ data class DeviceInfo(
     val roots: List<String>,
     val tags: List<String>,
     val agents: List<AgentInfo>,
+    val policy: DevicePolicy,
+    /** 当前 config.toml 的 [[agents]] 原样，编辑配置时以它为底 */
+    val agentOverrides: List<AgentOverride>,
 )
+
+/** 目录里的一项。kind：file / dir / link / other。 */
+data class DirEntry(val name: String, val kind: String, val size: Long, val mtime: Long?)
+
+/** fs.list 的结果。path 是设备规范化后的绝对路径。 */
+data class DirListing(val path: String, val entries: List<DirEntry>, val truncated: Boolean)
+
+/** fs.read 读到的一段。size 是文件总长。 */
+class FileChunk(val path: String, val size: Long, val offset: Long, val bytes: ByteArray, val eof: Boolean)
+
+/** shell.exec 的结果。exitCode 为 null 表示超时被杀或被信号终止。 */
+data class ExecResult(
+    val exitCode: Int?,
+    val stdout: String,
+    val stderr: String,
+    val truncated: Boolean,
+    val timedOut: Boolean,
+)
+
+/**
+ * 设备文件 / 命令请求失败。
+ *
+ * @property code 协议 op.error 的 code（out_of_scope / not_found / not_dir / is_dir / too_large / bad_request / io），
+ *   或手机侧的 `timeout`（等结果超时）、`unknown_device`（没有这台设备）
+ */
+class DeviceOpException(val code: String, message: String) : Exception(message)
 
 /**
  * 一台已配对设备。info 为空表示刚配对、还没收到过 device.info（UI 显示「正在连接…」）。
@@ -249,6 +303,24 @@ interface AgentHubApi {
 
     /** 让设备重新识别本机 agent（device.detect）。 */
     suspend fun detectAgents(deviceId: String)
+
+    /** 改设备权限（mesh.policy.set）。设备生效后会重发 device.info，[devices] 随之更新。 */
+    suspend fun setPolicy(deviceId: String, policy: DevicePolicy)
+
+    /** 整体替换设备配置（device.config.set）。设备生效后会重发 device.info。 */
+    suspend fun setConfig(deviceId: String, config: DeviceConfig)
+
+    /** 列目录。失败是 [DeviceOpException]。 */
+    suspend fun listDir(deviceId: String, path: String): Result<DirListing>
+
+    /** 读文件一段，limit ≤ 512 KiB。失败是 [DeviceOpException]。 */
+    suspend fun readFile(deviceId: String, path: String, offset: Long, limit: Int): Result<FileChunk>
+
+    /** 写整个文件（内部按 512 KiB 分块，首块覆盖、其余追加），返回写后的规范路径与长度。失败是 [DeviceOpException]。 */
+    suspend fun writeFile(deviceId: String, path: String, bytes: ByteArray): Result<Pair<String, Long>>
+
+    /** 在设备上执行一条命令，timeoutMs ≤ 600000。失败（如 cwd 越界）是 [DeviceOpException]。 */
+    suspend fun exec(deviceId: String, cwd: String, command: String, timeoutMs: Long): Result<ExecResult>
 
     /** 在设备上开一个 Worker，立即返回 worker id（消息进发件箱，离线也能排队）。 */
     suspend fun spawn(deviceId: String, agent: String, cwd: String, title: String, prompt: String, origin: WorkerOrigin): String

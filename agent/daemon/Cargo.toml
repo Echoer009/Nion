@@ -7,8 +7,10 @@ description = "Nion Super Agent 本机 daemon：用 ACP 驱动本机 agent，并
 [dependencies]
 nion-agent-protocol = { path = "../protocol" }
 anyhow = "1"
+base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 dirs = "5"
+dunce = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 hostname = "0.4"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }

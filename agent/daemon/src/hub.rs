@@ -1,15 +1,15 @@
 //! Hub：把 relay 收到的业务消息分派给 Worker，并把 Worker / 设备信息写进发件箱。
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::Result;
 use nion_agent_protocol::crypto::Identity;
-use nion_agent_protocol::{now_ms, AgentInfo, EventKind, Msg, WorkerState};
+use nion_agent_protocol::{now_ms, AgentInfo, EventKind, Msg, Policy, WorkerState};
 use tokio::sync::mpsc;
 
 use crate::agents::{probe_all, AgentProbe, AgentSpec, Installed};
-use crate::config::{home_dir, host_name, os_name, Config};
+use crate::config::{home_dir, host_name, os_name, AgentOverride, Config};
 use crate::process;
 use crate::registry;
 use crate::store::{Store, WorkerRow};
@@ -17,7 +17,8 @@ use crate::worker::{Worker, WorkerCmd};
 
 /// 共享上下文：配置、持久化、身份、外发唤醒。
 pub struct Ctx {
-    pub cfg: Config,
+    /// 手机可以整体改设备配置（`device.config.set`），所以要能写；读一律用 [`Ctx::cfg`]。
+    pub cfg: RwLock<Config>,
     pub store: Arc<Store>,
     pub identity: Arc<Identity>,
     /// 只是“有新消息待发”的唤醒信号；真正的内容在 SQLite 发件箱里。
@@ -27,7 +28,12 @@ pub struct Ctx {
 impl Ctx {
     /// 新建上下文。
     pub fn new(cfg: Config, store: Arc<Store>, identity: Arc<Identity>, wake: mpsc::UnboundedSender<()>) -> Self {
-        Self { cfg, store, identity, wake }
+        Self { cfg: RwLock::new(cfg), store, identity, wake }
+    }
+
+    /// 当前配置的快照：后台任务拿一份就走，不跨 await 持有读锁。
+    pub fn cfg(&self) -> Config {
+        self.cfg.read().unwrap().clone()
     }
 
     /// 把一个业务消息落进发件箱，并叫醒 relay 任务。
@@ -83,7 +89,7 @@ impl Hub {
         }
         let installed = Installed::detect().await;
         let registry = registry::load().await;
-        let specs = crate::agents::specs(&self.ctx.cfg, &registry, &installed);
+        let specs = crate::agents::specs(&self.ctx.cfg(), &registry, &installed);
         *self.specs.lock().unwrap() = Some(specs.clone());
         specs
     }
@@ -132,7 +138,7 @@ impl Hub {
 
     /// 组装 `device.info`：已识别且可用的 agent 才上报（失败的手机用不了，不列）。
     fn device_info(&self) -> Msg {
-        let cfg = &self.ctx.cfg;
+        let cfg = self.ctx.cfg();
         let mut agents: Vec<AgentInfo> = Vec::new();
         if let Some(specs) = self.specs.lock().unwrap().clone() {
             let probes = self.probes.lock().unwrap();
@@ -144,16 +150,25 @@ impl Hub {
                 }
             }
         }
+        let policy = match self.ctx.store.policy() {
+            Ok(policy) => policy,
+            Err(e) => {
+                eprintln!("[daemon] 读设备策略失败：{e:#}");
+                Policy::default()
+            }
+        };
         Msg::DeviceInfo {
-            name: cfg.name.clone(),
+            name: cfg.name,
             os: os_name().to_string(),
             arch: std::env::consts::ARCH.to_string(),
             hostname: host_name(),
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
             home: home_dir().to_string_lossy().into_owned(),
-            roots: cfg.roots.clone(),
-            tags: cfg.tags.clone(),
+            roots: cfg.roots,
+            tags: cfg.tags,
             agents,
+            policy,
+            agent_overrides: cfg.agents.into_iter().map(Into::into).collect(),
         }
     }
 
@@ -186,6 +201,38 @@ impl Hub {
             Msg::WorkerStop { worker } => {
                 self.dispatch(&worker, WorkerCmd::Stop).await;
             }
+            // 文件与命令可能很慢（几百 MiB 的读写、几十秒的命令），不能挡住 relay 的读循环。
+            Msg::FsList { .. } | Msg::FsRead { .. } | Msg::FsWrite { .. } | Msg::ShellExec { .. } => {
+                tokio::spawn(crate::mesh::handle(self.ctx.clone(), msg));
+            }
+            Msg::MeshPolicySet { scope, approve } => {
+                let policy = Policy { scope, approve };
+                match self.ctx.store.set_policy(&policy) {
+                    Ok(()) => {
+                        let hub = self.clone();
+                        tokio::spawn(async move { hub.report_device(false).await });
+                    }
+                    Err(e) => eprintln!("[daemon] 保存设备策略失败：{e:#}"),
+                }
+            }
+            Msg::DeviceConfigSet { name, tags, roots, agents } => {
+                let agents: Vec<AgentOverride> = agents.into_iter().map(Into::into).collect();
+                let agents_changed = {
+                    let mut cfg = self.ctx.cfg.write().unwrap();
+                    let changed = cfg.agents != agents;
+                    cfg.name = name;
+                    cfg.tags = tags;
+                    cfg.roots = roots;
+                    cfg.agents = agents;
+                    if let Err(e) = cfg.save() {
+                        eprintln!("[daemon] 保存设备配置失败：{e:#}");
+                        return;
+                    }
+                    changed
+                };
+                let hub = self.clone();
+                tokio::spawn(async move { hub.report_device(agents_changed).await });
+            }
             // device → user 的类型不该从 user 来；未知类型前面已经被忽略。
             _ => {}
         }
@@ -204,7 +251,7 @@ impl Hub {
             self.failed_row(worker, agent.clone(), cwd, title, format!("未知 agent：{agent}"));
             return;
         };
-        let cwd_path = match process::validate_cwd(&cwd, &self.ctx.cfg.roots) {
+        let cwd_path = match process::validate_cwd(&cwd, &self.ctx.cfg().roots) {
             Ok(path) => path,
             Err(e) => {
                 self.failed_row(worker, agent, cwd, title, format!("{e:#}"));
@@ -483,8 +530,9 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use crate::config::{os_name, AgentOverride};
+    use crate::config::{os_name, AgentOverride, Config};
     use crate::store::Trust;
+    use nion_agent_protocol::{Approve, Scope};
 
     /// 假 agent 脚本的绝对路径。
     fn fake_script() -> String {
@@ -821,5 +869,72 @@ mod tests {
         hub.ctx.store.clear_trust().unwrap();
         hub.ctx.emit(&hub.device_info());
         assert!(messages(&hub).is_empty());
+    }
+
+    /// 手机下发 `mesh.policy.set` 后 `device.info` 立刻带新策略；解除配对后回到默认值。
+    #[tokio::test]
+    async fn policy_set_shows_up_in_device_info_until_unpair() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let hub = hub_with_fake(dir.path(), &root);
+
+        // 新配对设备的默认值：只开放 roots，写和执行要确认。
+        let Msg::DeviceInfo { policy, .. } = hub.device_info() else { panic!("必须是 device.info") };
+        assert_eq!(policy, Policy::default());
+
+        hub.handle(Msg::MeshPolicySet { scope: Scope::All, approve: Approve::Auto }).await;
+        let msgs = wait_until(&hub, "带新策略的 device.info", |msgs| {
+            msgs.iter().any(|m| m["type"] == "device.info" && m["policy"]["scope"] == "all")
+        })
+        .await;
+        let info = msgs.iter().rev().find(|m| m["type"] == "device.info").unwrap();
+        assert_eq!(info["policy"]["scope"], "all");
+        assert_eq!(info["policy"]["approve"], "auto");
+
+        // 解除配对：策略回到默认值，不能留着上一个手机放开的口子。
+        hub.ctx.store.clear_trust().unwrap();
+        let Msg::DeviceInfo { policy, .. } = hub.device_info() else { panic!("必须是 device.info") };
+        assert_eq!(policy, Policy::default());
+    }
+
+    /// 手机下发 `device.config.set`：写回 `config.toml`（relay 不变），`device.info` 立刻用新值。
+    #[tokio::test]
+    async fn config_set_writes_config_file_and_updates_device_info() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let new_root = dir.path().join("new_root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&new_root).unwrap();
+        // `Config::save` 会真的写文件：把配置目录指到临时目录。
+        crate::config::set_dir_for_test(dir.path().join("cfg"));
+        let hub = hub_with_fake(dir.path(), &root);
+        // agents 不变就不会触发重新识别（这里不联网、不起真进程）。
+        let agents: Vec<nion_agent_protocol::AgentOverride> =
+            hub.ctx.cfg().agents.into_iter().map(Into::into).collect();
+
+        hub.handle(Msg::DeviceConfigSet {
+            name: "新名字".into(),
+            tags: vec!["NDP".into()],
+            roots: vec![new_root.to_string_lossy().into_owned()],
+            agents,
+        })
+        .await;
+
+        let loaded = Config::load().unwrap();
+        assert_eq!(loaded.name, "新名字");
+        assert_eq!(loaded.tags, vec!["NDP".to_string()]);
+        assert_eq!(loaded.roots, vec![new_root.to_string_lossy().into_owned()]);
+        assert_eq!(loaded.relay, "http://127.0.0.1:9", "relay 不该被手机改掉");
+        assert_eq!(loaded.agents.len(), 1);
+        assert_eq!(loaded.agents[0].id, "fake");
+        assert_eq!(loaded.agents[0].name.as_deref(), Some("fake"));
+
+        let Msg::DeviceInfo { name, roots, agent_overrides, .. } = hub.device_info() else {
+            panic!("必须是 device.info")
+        };
+        assert_eq!(name, "新名字");
+        assert_eq!(roots, vec![new_root.to_string_lossy().into_owned()]);
+        assert_eq!(agent_overrides.len(), 1);
+        assert_eq!(agent_overrides[0].id, "fake");
     }
 }

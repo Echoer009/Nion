@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_RELAY: &str = "https://echonion.org/agent";
 
 /// `config.toml` 里的 `[[agents]]`：覆盖识别结果，或补上注册表里没有的 agent。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+///
+/// 自己有一份而不直接用协议的 `AgentOverride`：TOML 要跳过空值（`name = null` 写不出来）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AgentOverride {
     /// agent 标识，与识别结果同 id 即覆盖，否则追加。
     pub id: String,
@@ -23,6 +25,20 @@ pub struct AgentOverride {
     /// 追加的环境变量。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+}
+
+impl From<AgentOverride> for nion_agent_protocol::AgentOverride {
+    /// 配置里的 `[[agents]]` → `device.info.agent_overrides` 的形状。
+    fn from(o: AgentOverride) -> Self {
+        Self { id: o.id, name: o.name, command: o.command, env: o.env }
+    }
+}
+
+impl From<nion_agent_protocol::AgentOverride> for AgentOverride {
+    /// 手机下发的 `agents[]` → 配置里的 `[[agents]]`（空值由 TOML 序列化跳过）。
+    fn from(o: nion_agent_protocol::AgentOverride) -> Self {
+        Self { id: o.id, name: o.name, command: o.command, env: o.env }
+    }
 }
 
 /// daemon 的全部本地配置。身份密钥与信任状态不在这个文件里（见 `identity` 与 `store`）。
@@ -68,9 +84,23 @@ pub fn host_name() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+/// 测试里把配置目录整体指到临时目录：`Config::save` 会真的写文件，不能落到真实 home。
+#[cfg(test)]
+static DIR_OVERRIDE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+/// 测试用：把配置目录指到临时目录（整个测试进程共用这一份）。
+pub(crate) fn set_dir_for_test(dir: PathBuf) {
+    *DIR_OVERRIDE.lock().unwrap() = Some(dir);
+}
+
 impl Config {
-    /// 配置目录 `~/.nion-daemon`。
+    /// 配置目录 `~/.nion-daemon`（测试里可能被指到临时目录）。
     pub fn dir() -> PathBuf {
+        #[cfg(test)]
+        if let Some(dir) = DIR_OVERRIDE.lock().unwrap().clone() {
+            return dir;
+        }
         home_dir().join(".nion-daemon")
     }
 

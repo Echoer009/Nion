@@ -403,6 +403,7 @@ class CompanionViewModel(
             // CompanionViewModel 自身关心的数据类型
             if (DataType.PREFERENCES in affectedTypes) refreshPreferences()
             if (DataType.MEMORIES in affectedTypes) refreshMemories()
+            if (DataType.COMPANION_SETTINGS in affectedTypes) reloadCompanionSettings()
         },
         onScheduleReminder = { taskId ->
             // 当工具修改了 reminder/recurrence 字段时，重新调度闹钟
@@ -680,34 +681,34 @@ class CompanionViewModel(
      * 每个字段对应 settings 表中的一个 key，null 表示该 key 不存在。
      */
     private data class RawSettings(
-        val configsJson: String?,
-        val providerName: String?,
-        val apiKey: String?,
-        val model: String?,
-        val baseUrl: String?,
-        val apiTypeName: String?,
-        val companionName: String?,
-        val prefsJson: String?,
-        val memoriesJson: String?,
-        val avatarUri: String?,
-        val promptPersona: String?,
-        val promptFormat: String?,
-        val promptGreetingMorning: String?,
-        val promptGreetingNoon: String?,
-        val promptGreetingEvening: String?,
-        val promptReminder: String?,
-        val promptWeatherAlert: String?,
-        val promptFocusComplete: String?,
-        val promptFocusInterrupted: String?,
-        val morningEnabled: String?,
-        val morningTime: String?,
-        val noonEnabled: String?,
-        val noonTime: String?,
-        val eveningEnabled: String?,
-        val eveningTime: String?,
-        val weatherAlertEnabled: String?,
-        val focusCompletionEnabled: String?,
-        val companionStyle: String?,
+        val configsJson: String? = null,
+        val providerName: String? = null,
+        val apiKey: String? = null,
+        val model: String? = null,
+        val baseUrl: String? = null,
+        val apiTypeName: String? = null,
+        val companionName: String? = null,
+        val prefsJson: String? = null,
+        val memoriesJson: String? = null,
+        val avatarUri: String? = null,
+        val promptPersona: String? = null,
+        val promptFormat: String? = null,
+        val promptGreetingMorning: String? = null,
+        val promptGreetingNoon: String? = null,
+        val promptGreetingEvening: String? = null,
+        val promptReminder: String? = null,
+        val promptWeatherAlert: String? = null,
+        val promptFocusComplete: String? = null,
+        val promptFocusInterrupted: String? = null,
+        val morningEnabled: String? = null,
+        val morningTime: String? = null,
+        val noonEnabled: String? = null,
+        val noonTime: String? = null,
+        val eveningEnabled: String? = null,
+        val eveningTime: String? = null,
+        val weatherAlertEnabled: String? = null,
+        val focusCompletionEnabled: String? = null,
+        val companionStyle: String? = null,
     )
 
     /**
@@ -1569,6 +1570,47 @@ class CompanionViewModel(
     }
 
     /**
+     * 重新加载伙伴设定 —— 伙伴通过 settings 工具改了名字、风格、提示词、问候开关/时间、
+     * 天气预警或专注完成鼓励后调用，避免界面和提示词还停在旧值。
+     *
+     * 读取字段与解析规则和 [loadSettings] 完全一致（复用 [applyPromptDefaults] / [applyGreetingSettings]），
+     * 只在主线程写 mutableStateOf。
+     */
+    private fun reloadCompanionSettings() {
+        viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                RawSettings(
+                    companionName = core.getSetting("companion_name"),
+                    companionStyle = core.getSetting(PromptDefaults.KEY_COMPANION_STYLE),
+                    promptPersona = core.getSetting(PromptDefaults.KEY_PERSONA),
+                    promptFormat = core.getSetting(PromptDefaults.KEY_FORMAT),
+                    promptGreetingMorning = core.getSetting(PromptDefaults.KEY_GREETING_MORNING),
+                    promptGreetingNoon = core.getSetting(PromptDefaults.KEY_GREETING_NOON),
+                    promptGreetingEvening = core.getSetting(PromptDefaults.KEY_GREETING_EVENING),
+                    promptReminder = core.getSetting(PromptDefaults.KEY_REMINDER),
+                    promptWeatherAlert = core.getSetting(PromptDefaults.KEY_WEATHER_ALERT),
+                    promptFocusComplete = core.getSetting(PromptDefaults.KEY_FOCUS_COMPLETE),
+                    promptFocusInterrupted = core.getSetting(PromptDefaults.KEY_FOCUS_INTERRUPTED),
+                    morningEnabled = core.getSetting("greeting_morning_enabled"),
+                    morningTime = core.getSetting("greeting_morning_time"),
+                    noonEnabled = core.getSetting("greeting_noon_enabled"),
+                    noonTime = core.getSetting("greeting_noon_time"),
+                    eveningEnabled = core.getSetting("greeting_evening_enabled"),
+                    eveningTime = core.getSetting("greeting_evening_time"),
+                    weatherAlertEnabled = core.getSetting("weather_alert_enabled"),
+                    focusCompletionEnabled = core.getSetting("focus_completion_enabled"),
+                )
+            }
+            if (!loaded.companionName.isNullOrEmpty()) companionName = loaded.companionName
+            if (!loaded.companionStyle.isNullOrEmpty()) companionStyle = loaded.companionStyle
+            applyPromptDefaults(loaded)
+            applyGreetingSettings(loaded)
+            weatherAlertEnabled = loaded.weatherAlertEnabled != "false"
+            focusCompletionEnabled = loaded.focusCompletionEnabled != "false"
+        }
+    }
+
+    /**
      * 删除一条用户记忆，同时持久化到 Rust 层 settings 表。
      * 供 UI 管理界面调用。
      *
@@ -1904,11 +1946,14 @@ class CompanionViewModel(
                     "switch_theme" -> "正在切换主题..."
                     "update_colors" -> "正在调整配色..."
                     "reset_theme" -> "正在恢复默认..."
+                    "list", "get" -> "正在查看设置..."
                     else -> "正在调整设置..."
                 }
             }
             "websearch" -> "正在搜索互联网..."
             "webfetch" -> "正在读网页..."
+            "device_fs" -> "正在看电脑上的文件..."
+            "device_exec" -> "正在电脑上执行命令..."
             "agent_devices" -> "正在看有哪些设备..."
             "agent_workers" -> "正在看 Worker 的进展..."
             "agent_spawn" -> "正在派活给电脑..."
@@ -2036,7 +2081,20 @@ class CompanionViewModel(
                     if (scope == "preference") ToolPhrasePool.pick(companionStyle, "remember")
                     else ToolPhrasePool.pick(companionStyle, "memory")
                 }
-                "settings" -> ToolPhrasePool.pick(companionStyle, "settings")
+                "settings" -> when {
+                    resultJson.optBoolean("denied") -> "你没同意，先不改"
+                    resultJson.has("error") -> ToolPhrasePool.pick(companionStyle, "fail")
+                    args.optString("action") in setOf("list", "get") -> "看好了"
+                    args.optString("action") == "set" -> "设置改好了"
+                    else -> ToolPhrasePool.pick(companionStyle, "settings")
+                }
+                "device_fs", "device_exec" -> when {
+                    resultJson.optBoolean("denied") -> "你没同意，先不动"
+                    resultJson.has("error") -> ToolPhrasePool.pick(companionStyle, "fail")
+                    toolName == "device_exec" -> if (resultJson.optBoolean("timed_out")) "命令超时了" else "命令跑完了"
+                    args.optString("action") == "write" -> "写好了"
+                    else -> "看好了"
+                }
                 "websearch" -> {
                     // websearch 工具根据搜索结果数量选取话术；没配置搜索服务时直接说明
                     val count = resultJson.optJSONArray("results")?.length() ?: 0

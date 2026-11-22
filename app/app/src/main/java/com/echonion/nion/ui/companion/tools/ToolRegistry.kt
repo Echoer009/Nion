@@ -17,7 +17,7 @@ import org.json.JSONObject
  *   - delete：删除（task/checklist/group，支持批量）
  *   - manage：结构性操作（move 移动 + reorder 排序）
  *   - memory：记忆（scope=preference 偏好规则 / scope=fact 事实记忆）
- *   - settings：设置（主题配色控制，仅在设置页注入）
+ *   - settings：设置（全部设置项的读改 + 主题配色控制，所有页面可用）
  * - **多格式适配**：自动将内部 Schema 转换为 OpenAI 和 Anthropic 的 tools 格式
  * - **Per-route 缓存**：每个路由的工具集独立缓存，切换路由时使用对应缓存，命中 API 前缀缓存
  *
@@ -37,7 +37,7 @@ object ToolRegistry {
 
     /**
      * 所有页面共享的基础工具列表。
-     * 任务/清单/分组的 CRUD、移动排序、记忆管理、向用户提问。
+     * 任务/清单/分组的 CRUD、移动排序、记忆管理、联网搜索、音乐、设置、向用户提问。
      */
     val baseTools: List<Tool> = listOf(
         QueryTool,
@@ -50,6 +50,7 @@ object ToolRegistry {
         WebSearchTool,
         WebFetchTool,
         AskUserTool,
+        SettingsTool,
         // PhoneAgentTool,           // Phone Agent 功能暂未成熟，注释禁用
         // ScheduledPhoneTaskTool,   // 定时手机任务依赖 Phone Agent，一并禁用
     )
@@ -60,10 +61,9 @@ object ToolRegistry {
      * value = 该页面额外注入的工具列表（叠加 baseTools）。
      *
      * 扩展新页面的专属工具只需在此 map 中添加一行。
+     * 目前没有页面专属工具（settings 已改为所有页面可用），机制保留。
      */
-    private val pageTools: Map<String, List<Tool>> = mapOf(
-        "settings" to listOf(SettingsTool),
-    )
+    private val pageTools: Map<String, List<Tool>> = emptyMap()
 
     /**
      * 所有已注册的工具列表（全部页面合集）。

@@ -5,6 +5,7 @@ import android.util.Log
 import com.echonion.nion.NionApp
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.random.Random
@@ -12,6 +13,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -35,6 +37,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -67,10 +70,15 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     /** 身份种子（Keystore 包裹的本地存储） */
     private val identityStore = AgentIdentityStore(app)
 
-    /** HTTP + WebSocket 共用的客户端 */
+    /**
+     * HTTP + WebSocket 共用的客户端。
+     * OkHttp 在 WebSocket 升级后会清掉读超时，静默断掉的 TCP（NAT 重置、切网）永远等不到 onFailure；
+     * 每 25 秒发一次 ping，收不到 pong 就判定断开，交给 connectLoop 重连（protocol §6：60 秒无帧视为断开）。
+     */
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
+        .pingInterval(25, TimeUnit.SECONDS)
         .build()
 
     /** 中枢内部的所有后台工作 */
@@ -136,6 +144,12 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
 
     /** 已发出但还没 accepted/rejected 的发送 id */
     private val awaitingAck = mutableSetOf<Long>()
+
+    /**
+     * 等设备回应的 fs / shell 请求：req → 结果消息。
+     * 投递消费协程负责完成；等待方超时或取消时移除，之后迟到的结果按未知 req 丢弃。
+     */
+    private val pendingReplies = ConcurrentHashMap<String, CompletableDeferred<Map<String, Any?>>>()
 
     /** 当前 WebSocket（OkHttp 线程写入、协程读取） */
     @Volatile
@@ -516,8 +530,20 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
             "worker.permission_resolved" -> handlePermissionResolved(msg)
             "worker.ask" -> handleAsk(from, msg)
             "worker.ask_resolved" -> handleAskResolved(msg)
+            "fs.list_result", "fs.read_result", "fs.write_result", "shell.exec_result", "op.error" ->
+                completePendingReply(msg)
             else -> Log.d(TAG, "忽略未知消息类型：${msg.str("type")}")
         }
+    }
+
+    /**
+     * 把一条 fs / shell 结果交给正在等待的调用方；未知 req（已超时丢弃）直接忽略。
+     *
+     * @param msg 结果业务消息
+     */
+    private fun completePendingReply(msg: Map<String, Any?>) {
+        val req = msg.str("req") ?: return
+        pendingReplies.remove(req)?.complete(msg)
     }
 
     /**
@@ -727,6 +753,82 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
             if (!ws.send(frame)) return@withLock
             awaitingAck.add(row.id)
         }
+    }
+
+    // -------------------------------------------------------- 设备文件与命令
+
+    /**
+     * 生成手机侧的请求 id（`r_<uuid 去横线>`，协议 §7.4）。
+     *
+     * @return 请求 id
+     */
+    private fun newRequestId(): String = "r_" + UUID.randomUUID().toString().replace("-", "")
+
+    /**
+     * 发一条 fs / shell 请求并等设备回同一个 req 的结果：先登记再发送，超时或取消后移除登记。
+     *
+     * 结果与 `op.error` 由投递消费协程经 [completePendingReply] 交回来；晚于超时的结果
+     * 因为表里已经没有这个 req 而被丢弃。
+     *
+     * @param deviceId 目标设备
+     * @param msg 业务消息（已带 req）
+     * @param req 请求 id
+     * @param timeoutMs 等结果的时限
+     * @param parse 把结果消息转成调用方要的值（可能抛 [DeviceOpException]）
+     * @return 解析后的值，或 [DeviceOpException]
+     */
+    private suspend fun <T> deviceRequest(
+        deviceId: String,
+        msg: Map<String, Any?>,
+        req: String,
+        timeoutMs: Long,
+        parse: (Map<String, Any?>) -> T,
+    ): Result<T> {
+        if (store.device(deviceId) == null) {
+            return Result.failure(DeviceOpException("unknown_device", "没有这台设备"))
+        }
+        val reply = CompletableDeferred<Map<String, Any?>>()
+        // 先登记再发送：设备回得比 enqueue 返回还快时也不能漏掉结果
+        pendingReplies[req] = reply
+        try {
+            enqueue(deviceId, msg)
+            val result = withTimeout(timeoutMs) { reply.await() }
+            return if (result.str("type") == "op.error") {
+                Result.failure(AgentProtocol.parseOpError(result))
+            } else {
+                runCatching { parse(result) }
+            }
+        } catch (e: TimeoutCancellationException) {
+            Log.w(TAG, "设备请求超时：req=$req")
+            return Result.failure(DeviceOpException("timeout", "设备没有在时限内回应"))
+        } finally {
+            pendingReplies.remove(req)
+        }
+    }
+
+    /**
+     * 写一块数据并等 `fs.write_result`。
+     *
+     * @param deviceId 目标设备
+     * @param path 目标路径
+     * @param chunk 这一块的字节
+     * @param append false 创建或截断后写，true 追加
+     * @return 写后的规范化绝对路径与文件长度，或 [DeviceOpException]
+     */
+    private suspend fun writeChunk(
+        deviceId: String,
+        path: String,
+        chunk: ByteArray,
+        append: Boolean,
+    ): Result<Pair<String, Long>> {
+        val req = newRequestId()
+        return deviceRequest(
+            deviceId = deviceId,
+            msg = AgentProtocol.encodeFsWrite(req, path, chunk, append),
+            req = req,
+            timeoutMs = FS_REQUEST_TIMEOUT_MS,
+            parse = AgentProtocol::parseFsWriteResult,
+        )
     }
 
     // ------------------------------------------------------------ 汇报补发
@@ -1031,6 +1133,112 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     }
 
     /**
+     * 改设备权限（mesh.policy.set）：加密进发件箱，设备生效后重发 device.info，本地不先改。
+     *
+     * @param deviceId 设备 id
+     * @param policy 新的设备权限
+     */
+    override suspend fun setPolicy(deviceId: String, policy: DevicePolicy): Unit = withContext(Dispatchers.IO) {
+        enqueue(deviceId, AgentProtocol.encodeMeshPolicySet(policy))
+    }
+
+    /**
+     * 整体替换设备配置（device.config.set）：加密进发件箱，设备生效后重发 device.info。
+     *
+     * @param deviceId 设备 id
+     * @param config 新的设备配置
+     */
+    override suspend fun setConfig(deviceId: String, config: DeviceConfig): Unit = withContext(Dispatchers.IO) {
+        enqueue(deviceId, AgentProtocol.encodeDeviceConfigSet(config))
+    }
+
+    /**
+     * 列设备上的目录（fs.list）。
+     *
+     * @param deviceId 设备 id
+     * @param path 绝对路径，或相对 home 的路径
+     * @return 目录列表，或 [DeviceOpException]
+     */
+    override suspend fun listDir(deviceId: String, path: String): Result<DirListing> =
+        withContext(Dispatchers.IO) {
+            val req = newRequestId()
+            deviceRequest(
+                deviceId = deviceId,
+                msg = AgentProtocol.encodeFsList(req, path),
+                req = req,
+                timeoutMs = FS_REQUEST_TIMEOUT_MS,
+                parse = AgentProtocol::parseFsListResult,
+            )
+        }
+
+    /**
+     * 读设备上文件的一段（fs.read），limit 超过 512 KiB 时按上限读。
+     *
+     * @param deviceId 设备 id
+     * @param path 绝对路径，或相对 home 的路径
+     * @param offset 起始偏移
+     * @param limit 最多读多少字节
+     * @return 读到的一段，或 [DeviceOpException]
+     */
+    override suspend fun readFile(deviceId: String, path: String, offset: Long, limit: Int): Result<FileChunk> =
+        withContext(Dispatchers.IO) {
+            val req = newRequestId()
+            deviceRequest(
+                deviceId = deviceId,
+                msg = AgentProtocol.encodeFsRead(req, path, offset, limit.coerceAtMost(FS_CHUNK_MAX)),
+                req = req,
+                timeoutMs = FS_REQUEST_TIMEOUT_MS,
+                parse = AgentProtocol::parseFsReadResult,
+            )
+        }
+
+    /**
+     * 写整个文件：按 512 KiB 分块顺序发，首块覆盖、其余追加，遇错即停。
+     *
+     * @param deviceId 设备 id
+     * @param path 绝对路径，或相对 home 的路径
+     * @param bytes 完整内容
+     * @return 写后的规范化绝对路径与文件长度，或 [DeviceOpException]
+     */
+    override suspend fun writeFile(deviceId: String, path: String, bytes: ByteArray): Result<Pair<String, Long>> =
+        withContext(Dispatchers.IO) {
+            var offset = 0
+            // 留最后一块（含空文件那一块）由函数末尾直接返回，省掉"最后一次结果"的暂存
+            while (bytes.size - offset > FS_CHUNK_MAX) {
+                val result = writeChunk(deviceId, path, bytes.copyOfRange(offset, offset + FS_CHUNK_MAX), offset > 0)
+                if (result.isFailure) return@withContext result
+                offset += FS_CHUNK_MAX
+            }
+            writeChunk(deviceId, path, bytes.copyOfRange(offset, bytes.size), append = offset > 0)
+        }
+
+    /**
+     * 在设备上执行一条命令（shell.exec），timeoutMs 超过 600000 时按上限。
+     *
+     * @param deviceId 设备 id
+     * @param cwd 执行目录
+     * @param command 命令原文
+     * @param timeoutMs 超时毫秒
+     * @return 执行结果，或 [DeviceOpException]
+     */
+    override suspend fun exec(
+        deviceId: String,
+        cwd: String,
+        command: String,
+        timeoutMs: Long,
+    ): Result<ExecResult> = withContext(Dispatchers.IO) {
+        val req = newRequestId()
+        val timeout = timeoutMs.coerceAtMost(EXEC_TIMEOUT_MAX_MS)
+        deviceRequest(
+            deviceId = deviceId,
+            msg = AgentProtocol.encodeShellExec(req, cwd, command, timeout),
+            req = req,
+            timeoutMs = timeout + EXEC_TIMEOUT_MARGIN_MS,
+            parse = AgentProtocol::parseShellExecResult,
+        )
+    }
+
+    /**
      * 在设备上开一个 Worker：本地先插一张 STARTING 卡，消息进发件箱（离线也能排队）。
      *
      * @param deviceId 目标设备
@@ -1322,6 +1530,18 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
 
         /** JSON 请求体的 Content-Type */
         val JSON = "application/json; charset=utf-8".toMediaType()
+
+        /** fs.* 请求等结果的时限（协议 §7.4） */
+        const val FS_REQUEST_TIMEOUT_MS = 60_000L
+
+        /** shell.exec 在 timeout_ms 之外额外等待的余量（协议 §7.4） */
+        const val EXEC_TIMEOUT_MARGIN_MS = 30_000L
+
+        /** 单块读写的字节上限（协议 §7.4） */
+        const val FS_CHUNK_MAX = 524288
+
+        /** shell.exec 的 timeout_ms 上限（协议 §7.4） */
+        const val EXEC_TIMEOUT_MAX_MS = 600_000L
     }
 }
 

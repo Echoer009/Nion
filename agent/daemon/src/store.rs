@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
-use nion_agent_protocol::WorkerState;
+use nion_agent_protocol::{Policy, WorkerState};
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// 信任状态：设备只认这一个 user（协议 §5）。
@@ -119,11 +119,26 @@ impl Store {
         Ok(())
     }
 
-    /// 清掉信任状态，回到未配对。
+    /// 清掉信任状态，回到未配对；设备策略也一起回到默认值（新配对设备从 `roots + ask` 开始）。
     pub fn clear_trust(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM trust", []).context("清除信任状态失败")?;
+        conn.execute("DELETE FROM meta WHERE k = 'policy'", []).context("清除设备策略失败")?;
         Ok(())
+    }
+
+    /// 读设备权限（§7.5）；没设置过（新配对设备）返回默认值 `roots + ask`。
+    pub fn policy(&self) -> Result<Policy> {
+        match self.meta("policy")? {
+            Some(text) => serde_json::from_str(&text).context("解析设备策略失败"),
+            None => Ok(Policy::default()),
+        }
+    }
+
+    /// 写设备权限：只存本地数据库，不写 `config.toml`（协议 §7.5）。
+    pub fn set_policy(&self, p: &Policy) -> Result<()> {
+        let text = serde_json::to_string(p).context("序列化设备策略失败")?;
+        self.set_meta("policy", &text)
     }
 
     /// 读当前待配对的 offer。

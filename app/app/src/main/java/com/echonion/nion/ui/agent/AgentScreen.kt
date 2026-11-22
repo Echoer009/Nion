@@ -122,6 +122,18 @@ fun AgentRoute(
             onBack = { nav.page = AgentPage.List },
         )
         AgentPage.Team -> TeamScreen(hub = hub, nav = nav, onBack = { nav.page = AgentPage.List })
+        is AgentPage.Device -> {
+            val device = devices.firstOrNull { it.id == page.id }
+            if (device == null) {
+                // 设备被删了：回列表；正按它过滤时一并回到「全部」
+                LaunchedEffect(page.id) {
+                    if (deviceFilter == page.id) onSelectDevice(null)
+                    nav.page = AgentPage.List
+                }
+            } else {
+                DeviceSettingsScreen(hub = hub, device = device, onBack = { nav.page = AgentPage.List })
+            }
+        }
         AgentPage.List -> AgentScreen(
             hub = hub,
             nav = nav,

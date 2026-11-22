@@ -291,4 +291,145 @@ class AgentProtocolTest {
             AgentProtocol.encodeAnswers(listOf(AskAnswer(id = "q1", selected = listOf("OkHttp"), custom = null))),
         )
     }
+
+    /**
+     * 旧 daemon 的 device.info 不带 policy / agent_overrides：必须落回 roots + ask，
+     * 否则会当成"全盘可访问 + 免确认"，用户在设置页也看不到真实的权限。
+     */
+    @Test
+    fun `device info 缺 policy 与 overrides 时用默认值`() {
+        val msg = AgentJson.parse(
+            """
+            {"type":"device.info","name":"MacBook","os":"macos","arch":"aarch64","hostname":"mbp",
+             "daemon_version":"0.1.0","home":"/Users/a","roots":["/Users/a/code"],"tags":[],"agents":[]}
+            """.trimIndent(),
+        ) as Map<String, Any?>
+        val info = AgentProtocol.parseDeviceInfoMsg(msg).info
+        assertEquals(DevicePolicy(MeshScope.ROOTS, MeshApprove.ASK), info.policy)
+        assertEquals(emptyList<AgentOverride>(), info.agentOverrides)
+    }
+
+    /**
+     * 带 policy / agent_overrides 的 device.info 要按原值解析，配置页拿它当编辑底稿。
+     */
+    @Test
+    fun `device info 解析 policy 与 agent overrides`() {
+        val msg = AgentJson.parse(
+            """
+            {"type":"device.info","name":"MacBook","os":"macos",
+             "policy":{"scope":"all","approve":"auto"},
+             "agent_overrides":[{"id":"omp","name":null,"command":["omp","acp"],"env":{"K":"V"}},
+                                {"id":"dsh","name":"自建","command":["dsh"],"env":{}}]}
+            """.trimIndent(),
+        ) as Map<String, Any?>
+        val info = AgentProtocol.parseDeviceInfoMsg(msg).info
+        assertEquals(DevicePolicy(MeshScope.ALL, MeshApprove.AUTO), info.policy)
+        assertEquals(
+            listOf(
+                AgentOverride(id = "omp", name = null, command = listOf("omp", "acp"), env = mapOf("K" to "V")),
+                AgentOverride(id = "dsh", name = "自建", command = listOf("dsh"), env = emptyMap()),
+            ),
+            info.agentOverrides,
+        )
+    }
+
+    /**
+     * 超时被杀的 shell.exec 结果里 exit_code 是 JSON null；不能当成 0（成功）。
+     */
+    @Test
+    fun `超时的 shell exec 结果 exit code 为 null`() {
+        val msg = AgentJson.parse(
+            """
+            {"type":"shell.exec_result","req":"r_1","exit_code":null,"stdout":"","stderr":"",
+             "truncated":false,"timed_out":true}
+            """.trimIndent(),
+        ) as Map<String, Any?>
+        val result = AgentProtocol.parseShellExecResult(msg)
+        assertNull(result.exitCode)
+        assertTrue(result.timedOut)
+
+        val success = AgentProtocol.parseShellExecResult(
+            AgentJson.parse(
+                """{"type":"shell.exec_result","req":"r_2","exit_code":2,"stdout":"o","stderr":"e","truncated":true,"timed_out":false}""",
+            ) as Map<String, Any?>,
+        )
+        assertEquals(2, success.exitCode)
+        assertTrue(success.truncated)
+        assertEquals("e", success.stderr)
+    }
+
+    /**
+     * op.error 的 code / message 要原样带到失败里（UI 靠 code 区分越界与 IO 错误）。
+     */
+    @Test
+    fun `解析 op error`() {
+        val msg = AgentJson.parse(
+            """{"type":"op.error","req":"r_1","code":"out_of_scope","message":"路径不在允许范围内"}""",
+        ) as Map<String, Any?>
+        val error = AgentProtocol.parseOpError(msg)
+        assertEquals("out_of_scope", error.code)
+        assertEquals("路径不在允许范围内", error.message)
+    }
+
+    /**
+     * mesh.policy.set 线上必须是 §7.5 的四个小写取值，写成枚举名设备就认不出来。
+     */
+    @Test
+    fun `mesh policy set 编码`() {
+        assertEquals(
+            mapOf("type" to "mesh.policy.set", "scope" to "roots", "approve" to "ask"),
+            AgentJson.parse(
+                AgentJson.stringify(AgentProtocol.encodeMeshPolicySet(DevicePolicy(MeshScope.ROOTS, MeshApprove.ASK))),
+            ),
+        )
+        assertEquals(
+            mapOf("type" to "mesh.policy.set", "scope" to "all", "approve" to "auto"),
+            AgentJson.parse(
+                AgentJson.stringify(AgentProtocol.encodeMeshPolicySet(DevicePolicy(MeshScope.ALL, MeshApprove.AUTO))),
+            ),
+        )
+    }
+
+    /**
+     * device.config.set 的 agents 元素即 config.toml 的 [[agents]]：没有显示名时必须发 null，
+     * 且 env 是对象（不是数组/字符串）。
+     */
+    @Test
+    fun `device config set 编码`() {
+        val config = DeviceConfig(
+            name = "MacBook",
+            tags = listOf("work"),
+            roots = listOf("/Users/a/code"),
+            agents = listOf(
+                AgentOverride(id = "omp", name = null, command = listOf("omp", "acp"), env = mapOf("K" to "V")),
+                AgentOverride(id = "dsh", name = "自建", command = emptyList(), env = emptyMap()),
+            ),
+        )
+        assertEquals(
+            mapOf(
+                "type" to "device.config.set",
+                "name" to "MacBook",
+                "tags" to listOf("work"),
+                "roots" to listOf("/Users/a/code"),
+                "agents" to listOf(
+                    mapOf("id" to "omp", "name" to null, "command" to listOf("omp", "acp"), "env" to mapOf("K" to "V")),
+                    mapOf("id" to "dsh", "name" to "自建", "command" to emptyList<String>(), "env" to emptyMap<String, String>()),
+                ),
+            ),
+            AgentJson.parse(AgentJson.stringify(AgentProtocol.encodeDeviceConfigSet(config))),
+        )
+    }
+
+    /**
+     * fs.write 的 data 是标准 base64 且带 padding（不是 b64url）：设备按标准解码，
+     * 少了 '=' 或换成 '-'/'_' 都会解错整块内容。
+     */
+    @Test
+    fun `fs write 用带 padding 的标准 base64`() {
+        val msg = AgentProtocol.encodeFsWrite("r_1", "/tmp/x", byteArrayOf(0xFF.toByte(), 0x00), append = false)
+        val root = AgentJson.parse(AgentJson.stringify(msg)) as Map<String, Any?>
+        assertEquals("/wA=", root.str("data"))
+        assertEquals("r_1", root.str("req"))
+        assertEquals(false, root.bool("append"))
+    }
 }

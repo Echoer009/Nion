@@ -91,6 +91,11 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.echonion.nion.core
+import android.app.Application
+import androidx.compose.ui.text.style.TextOverflow
+import com.echonion.nion.ui.companion.tools.ConfirmGate
+import com.echonion.nion.ui.companion.tools.SettingsChange
+import com.echonion.nion.ui.companion.tools.SettingsLog
 import uniffi.nion_core.NionCore
 import com.echonion.nion.ui.companion.weather.LocationHelper
 import com.echonion.nion.ui.companion.phoneagent.PhoneAgentBridge
@@ -396,8 +401,172 @@ fun SettingsScreen(
 
             agentHubOrNull()?.let { ServerAddressCard(hub = it) }
 
+            AutoApproveCard()
+
+            SettingsLogCard()
+
             Spacer(modifier = Modifier.height(16.dp))
         }
+    }
+}
+
+/**
+ * 「模型改设置无需确认」开关卡 —— 行样式与「Agent 服务器」卡相同，右侧一个 Switch。
+ * 打开后伙伴通过 settings 工具改需要确认的设置时不再弹「允许 / 拒绝」（见 ConfirmGate）；
+ * 设备上写文件、执行命令是否确认由各设备自己的权限决定，不受这个开关影响。
+ */
+@Composable
+private fun AutoApproveCard() {
+    val app = LocalContext.current.applicationContext as Application
+    val scope = rememberCoroutineScope()
+    var enabled by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        enabled = withContext(Dispatchers.IO) { app.core().getSetting(ConfirmGate.KEY_AUTO_APPROVE) == "true" }
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                LucideIcons.Settings,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.secondary,
+                modifier = Modifier.size(24.dp),
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text("模型改设置无需确认", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+                Text(
+                    if (enabled) "伙伴改任何设置都直接生效" else "改提示词、服务器、设备权限等要你点头",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = enabled,
+                onCheckedChange = { on ->
+                    enabled = on
+                    scope.launch(Dispatchers.IO) {
+                        val core = app.core()
+                        val old = core.getSetting(ConfirmGate.KEY_AUTO_APPROVE) == "true"
+                        core.setSetting(ConfirmGate.KEY_AUTO_APPROVE, on.toString())
+                        SettingsLog.record(
+                            core,
+                            SettingsChange(
+                                at = System.currentTimeMillis(),
+                                id = ConfirmGate.KEY_AUTO_APPROVE,
+                                title = "模型改设置无需确认",
+                                old = old.toString(),
+                                new = on.toString(),
+                                by = "你",
+                                confirmed = false,
+                            ),
+                        )
+                    }
+                },
+            )
+        }
+    }
+}
+
+/**
+ * 设置修改记录卡 —— 行样式同上；点开展开最近 30 条（时间、谁改的、哪项、旧值 → 新值）。
+ * 记录来自 [SettingsLog]，伙伴的 settings 工具和设备设置页都会写。
+ */
+@Composable
+private fun SettingsLogCard() {
+    val app = LocalContext.current.applicationContext as Application
+    var expanded by remember { mutableStateOf(false) }
+    var changes by remember { mutableStateOf<List<SettingsChange>>(emptyList()) }
+    LaunchedEffect(expanded) {
+        if (expanded) changes = withContext(Dispatchers.IO) { SettingsLog.load(app.core()).take(30) }
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { expanded = !expanded }
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    LucideIcons.History,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.size(24.dp),
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("设置修改记录", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "你和伙伴改过的设置",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            if (expanded) {
+                Spacer(modifier = Modifier.height(12.dp))
+                if (changes.isEmpty()) {
+                    Text(
+                        "还没有修改记录",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_SUBTLE),
+                    )
+                }
+                changes.forEach { change -> SettingsChangeRow(change) }
+            }
+        }
+    }
+}
+
+/**
+ * 一条设置修改记录：第一行「标题」+ 右侧时间，第二行「谁 · 旧值 → 新值」（长值截断成一行）。
+ * 设备设置页也复用它显示该设备的记录。
+ *
+ * @param change 修改记录
+ */
+@Composable
+fun SettingsChangeRow(change: SettingsChange) {
+    val time = remember(change.at) {
+        java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(change.at))
+    }
+    Column(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                change.title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                time,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_SECONDARY),
+            )
+        }
+        Text(
+            "${change.by}${if (change.confirmed) "（经你确认）" else ""} · ${change.old ?: "空"} → ${change.new ?: "空"}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

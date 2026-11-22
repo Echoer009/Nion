@@ -350,6 +350,10 @@ fun NionApp() {
                                     agentNav.page = AgentPage.Team
                                     dualState.closeLeft()
                                 },
+                                onAgentDeviceSettings = {
+                                    agentNav.page = AgentPage.Device(it)
+                                    dualState.closeLeft()
+                                },
                                 onDrag = onDrag,
                                 onDragStopped = onDragStopped,
                                 modifier = modifier,
@@ -566,6 +570,7 @@ private fun NionBottomNavBar(
  * @param onSelectAgentDevice 用户点设备时触发，传入设备 id（null = 全部）
  * @param onAgentConnect Agent 抽屉点「连接电脑」
  * @param onAgentTeam Agent 抽屉点「Team」
+ * @param onAgentDeviceSettings Agent 抽屉长按某台设备，传入设备 id，打开设备设置页
  * @param onDrag 侧边栏拖拽回调，由 DualPanelLayout 传入，传递拖拽偏移量
  * @param onDragStopped 侧边栏拖拽结束回调，由 DualPanelLayout 传入
  * @param modifier 由 DualPanelLayout 传入的布局修饰符（含宽度约束）
@@ -580,6 +585,7 @@ private fun NionLeftPanel(
     onSelectAgentDevice: (String?) -> Unit,
     onAgentConnect: () -> Unit,
     onAgentTeam: () -> Unit,
+    onAgentDeviceSettings: (String) -> Unit,
     onDrag: (Float) -> Unit,
     onDragStopped: () -> Unit,
     modifier: Modifier,
@@ -605,6 +611,7 @@ private fun NionLeftPanel(
             onSelectDevice = onSelectAgentDevice,
             onConnect = onAgentConnect,
             onTeam = onAgentTeam,
+            onDeviceSettings = onAgentDeviceSettings,
             onSidebarDrag = onDrag,
             onSidebarDragStopped = onDragStopped,
             modifier = modifier,

@@ -1,5 +1,7 @@
 package com.echonion.nion.agent
 
+import java.util.Base64
+
 /**
  * relay 的设备摘要（`hello.devices` 与 `pair/claim` 的响应）。
  *
@@ -278,7 +280,41 @@ object AgentProtocol {
                 roots = msg.arr("roots").orEmpty().mapNotNull { it as? String },
                 tags = msg.arr("tags").orEmpty().mapNotNull { it as? String },
                 agents = msg.arr("agents").orEmpty().mapNotNull { parseAgentInfo(it) },
+                // 旧 daemon 不带这两个字段：按协议 §7.5 的默认值处理
+                policy = msg.obj("policy")?.let { parseDevicePolicy(it) }
+                    ?: DevicePolicy(MeshScope.ROOTS, MeshApprove.ASK),
+                agentOverrides = msg.arr("agent_overrides").orEmpty().mapNotNull { parseAgentOverride(it) },
             ),
+        )
+    }
+
+    /**
+     * 解析设备权限（`device.info.policy`，协议 §7.5）。
+     *
+     * @param value 原始 JSON 值
+     * @return 权限；scope / approve 未知时按 roots / ask 处理（协议只定义了这四个取值）
+     */
+    fun parseDevicePolicy(value: Any?): DevicePolicy {
+        val map = value.asStringMap() ?: return DevicePolicy(MeshScope.ROOTS, MeshApprove.ASK)
+        return DevicePolicy(
+            scope = if (map.str("scope") == "all") MeshScope.ALL else MeshScope.ROOTS,
+            approve = if (map.str("approve") == "auto") MeshApprove.AUTO else MeshApprove.ASK,
+        )
+    }
+
+    /**
+     * 解析一条 `[[agents]]` 覆盖（`device.info.agent_overrides[]` 与 `device.config.set.agents[]`）。
+     *
+     * @param value 原始 JSON 值
+     * @return 覆盖项；缺少 id 时返回 null
+     */
+    fun parseAgentOverride(value: Any?): AgentOverride? {
+        val map = value.asStringMap() ?: return null
+        return AgentOverride(
+            id = map.str("id") ?: return null,
+            name = map.str("name"),
+            command = map.arr("command").orEmpty().mapNotNull { it as? String },
+            env = map.obj("env").orEmpty().mapNotNull { (key, item) -> (item as? String)?.let { key to it } }.toMap(),
         )
     }
 
@@ -386,6 +422,203 @@ object AgentProtocol {
             "custom" to answer.custom,
         )
     }
+
+    /**
+     * 编 `fs.list` 请求（协议 §7.4）。
+     *
+     * @param req 手机生成的请求 id（`r_<uuid 去横线>`），设备原样带回
+     * @param path 绝对路径，或相对 home 的路径
+     * @return 业务消息
+     */
+    fun encodeFsList(req: String, path: String): Map<String, Any?> = mapOf(
+        "type" to "fs.list",
+        "req" to req,
+        "path" to path,
+    )
+
+    /**
+     * 编 `fs.read` 请求（协议 §7.4）。
+     *
+     * @param req 手机生成的请求 id
+     * @param path 绝对路径，或相对 home 的路径
+     * @param offset 起始偏移
+     * @param limit 最多读多少字节（设备上限 512 KiB）
+     * @return 业务消息
+     */
+    fun encodeFsRead(req: String, path: String, offset: Long, limit: Int): Map<String, Any?> = mapOf(
+        "type" to "fs.read",
+        "req" to req,
+        "path" to path,
+        "offset" to offset,
+        "limit" to limit,
+    )
+
+    /**
+     * 编 `fs.write` 请求（协议 §7.4）。
+     *
+     * @param req 手机生成的请求 id
+     * @param path 绝对路径，或相对 home 的路径
+     * @param data 这一块的原始字节，编码成标准 base64（带 padding）
+     * @param append false 创建或截断后写，true 追加
+     * @return 业务消息
+     */
+    fun encodeFsWrite(req: String, path: String, data: ByteArray, append: Boolean): Map<String, Any?> = mapOf(
+        "type" to "fs.write",
+        "req" to req,
+        "path" to path,
+        "data" to Base64.getEncoder().encodeToString(data),
+        "append" to append,
+    )
+
+    /**
+     * 编 `shell.exec` 请求（协议 §7.4）。
+     *
+     * @param req 手机生成的请求 id
+     * @param cwd 执行目录（设备按其 scope 检查）
+     * @param command 要执行的命令
+     * @param timeoutMs 超时毫秒（设备上限 600000）
+     * @return 业务消息
+     */
+    fun encodeShellExec(req: String, cwd: String, command: String, timeoutMs: Long): Map<String, Any?> = mapOf(
+        "type" to "shell.exec",
+        "req" to req,
+        "cwd" to cwd,
+        "command" to command,
+        "timeout_ms" to timeoutMs,
+    )
+
+    /**
+     * 编 `mesh.policy.set` 请求（协议 §7.5）。
+     *
+     * @param policy 新的设备权限
+     * @return 业务消息
+     */
+    fun encodeMeshPolicySet(policy: DevicePolicy): Map<String, Any?> = mapOf(
+        "type" to "mesh.policy.set",
+        "scope" to policy.scope.wire(),
+        "approve" to policy.approve.wire(),
+    )
+
+    /**
+     * 把设备权限编成协议里的形状（`mesh.policy.set` 与 `device.info.policy` 同形，协议 §7.5）。
+     *
+     * @param policy 设备权限
+     * @return `{"scope","approve"}`
+     */
+    fun encodeDevicePolicy(policy: DevicePolicy): Map<String, Any?> = mapOf(
+        "scope" to policy.scope.wire(),
+        "approve" to policy.approve.wire(),
+    )
+
+    /**
+     * 编 `device.config.set` 请求（协议 §7.5）。
+     *
+     * @param config 整体替换的设备配置
+     * @return 业务消息
+     */
+    fun encodeDeviceConfigSet(config: DeviceConfig): Map<String, Any?> = mapOf(
+        "type" to "device.config.set",
+        "name" to config.name,
+        "tags" to config.tags,
+        "roots" to config.roots,
+        "agents" to config.agents.map { encodeAgentOverride(it) },
+    )
+
+    /**
+     * 把一条 `[[agents]]` 覆盖编成协议里的形状（协议 §7.5）。
+     *
+     * @param override 覆盖项
+     * @return 可交给 [AgentJson.stringify] 的对象
+     */
+    fun encodeAgentOverride(override: AgentOverride): Map<String, Any?> = mapOf(
+        "id" to override.id,
+        "name" to override.name,
+        "command" to override.command,
+        "env" to override.env,
+    )
+
+    /**
+     * 解析 `fs.list_result`（协议 §7.4）。
+     *
+     * @param msg 业务消息
+     * @return 目录列表；path 缺失时为空串（协议里设备必定带回它）
+     */
+    fun parseFsListResult(msg: Map<String, Any?>): DirListing = DirListing(
+        path = msg.str("path") ?: "",
+        entries = msg.arr("entries").orEmpty().mapNotNull { parseDirEntry(it) },
+        truncated = msg.bool("truncated") ?: false,
+    )
+
+    /**
+     * 解析目录里的一项。
+     *
+     * @param value 原始 JSON 值
+     * @return 目录项；缺少 name 时返回 null
+     */
+    fun parseDirEntry(value: Any?): DirEntry? {
+        val map = value.asStringMap() ?: return null
+        return DirEntry(
+            name = map.str("name") ?: return null,
+            kind = map.str("kind") ?: "other",
+            size = map.long("size") ?: 0L,
+            mtime = map.long("mtime"),
+        )
+    }
+
+    /**
+     * 解析 `fs.read_result`（协议 §7.4），`data` 按标准 base64（带 padding）解码。
+     *
+     * @param msg 业务消息
+     * @return 读到的一段
+     * @throws DeviceOpException `data` 不是合法 base64（协议里对应 bad_request）
+     */
+    fun parseFsReadResult(msg: Map<String, Any?>): FileChunk {
+        val data = msg.str("data") ?: ""
+        val bytes = try {
+            Base64.getDecoder().decode(data)
+        } catch (e: IllegalArgumentException) {
+            throw DeviceOpException("bad_request", "fs.read_result 的 data 不是合法 base64")
+        }
+        return FileChunk(
+            path = msg.str("path") ?: "",
+            size = msg.long("size") ?: 0L,
+            offset = msg.long("offset") ?: 0L,
+            bytes = bytes,
+            eof = msg.bool("eof") ?: false,
+        )
+    }
+
+    /**
+     * 解析 `fs.write_result`（协议 §7.4）。
+     *
+     * @param msg 业务消息
+     * @return 规范化后的绝对路径与写后文件长度
+     */
+    fun parseFsWriteResult(msg: Map<String, Any?>): Pair<String, Long> =
+        (msg.str("path") ?: "") to (msg.long("size") ?: 0L)
+
+    /**
+     * 解析 `shell.exec_result`（协议 §7.4）。
+     *
+     * @param msg 业务消息
+     * @return 执行结果；`exit_code` 为 null 表示超时被杀或被信号终止
+     */
+    fun parseShellExecResult(msg: Map<String, Any?>): ExecResult = ExecResult(
+        exitCode = msg.long("exit_code")?.toInt(),
+        stdout = msg.str("stdout") ?: "",
+        stderr = msg.str("stderr") ?: "",
+        truncated = msg.bool("truncated") ?: false,
+        timedOut = msg.bool("timed_out") ?: false,
+    )
+
+    /**
+     * 解析 `op.error`（协议 §7.4 的失败回应）。
+     *
+     * @param msg 业务消息
+     * @return 带设备侧 code 与 message 的失败
+     */
+    fun parseOpError(msg: Map<String, Any?>): DeviceOpException =
+        DeviceOpException(msg.str("code") ?: "", msg.str("message") ?: "")
 
     /**
      * 把协议里的 state 字符串转成枚举。
@@ -513,6 +746,26 @@ object AgentProtocol {
             expiresAt = map.long("expires_at") ?: 0L,
         )
     }
+}
+
+/**
+ * 权限范围的线上取值（协议 §7.5）。
+ *
+ * @return `roots` / `all`
+ */
+private fun MeshScope.wire(): String = when (this) {
+    MeshScope.ROOTS -> "roots"
+    MeshScope.ALL -> "all"
+}
+
+/**
+ * 确认策略的线上取值（协议 §7.5）。
+ *
+ * @return `ask` / `auto`
+ */
+private fun MeshApprove.wire(): String = when (this) {
+    MeshApprove.ASK -> "ask"
+    MeshApprove.AUTO -> "auto"
 }
 
 /**

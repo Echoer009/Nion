@@ -10,6 +10,7 @@ mod ask;
 mod config;
 mod hub;
 mod identity;
+mod mesh;
 mod pair;
 mod pairpage;
 mod process;

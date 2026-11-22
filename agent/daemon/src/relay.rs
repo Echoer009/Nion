@@ -52,7 +52,7 @@ pub async fn run(ctx: Arc<Ctx>, hub: Arc<Hub>, mut wake: mpsc::UnboundedReceiver
     let mut backoff = 1u64;
     loop {
         // 每次（重）连前都重放一次 `PUT /v2/me`：网络没通时启动也不至于让设备永远没登记 box 公钥。
-        let api = crate::api::Api::new(&ctx.cfg.base_url(), ctx.identity.clone())?;
+        let api = crate::api::Api::new(&ctx.cfg().base_url(), ctx.identity.clone())?;
         if let Err(e) = api.put_me().await {
             eprintln!("[daemon] 登记 box 公钥失败：{e:#}");
         }
@@ -85,17 +85,22 @@ async fn session(ctx: &Arc<Ctx>, hub: &Arc<Hub>, wake: &mut mpsc::UnboundedRecei
     let mut cursor = 0u64;
     let mut hello = false;
     let mut beat = tokio::time::interval(HEARTBEAT);
+    // 读超时从「最后一次收到帧」算起；每轮重建 timeout 会被 15 秒心跳不断重置，死连接永远判不出来。
+    let mut last_rx = tokio::time::Instant::now();
 
     loop {
         // 这一轮的三种可能：有帧、有新消息要发 / 心跳到点、读超时。
         let ev = {
-            let next = tokio::time::timeout(INACTIVITY, ws.next());
+            let next = tokio::time::timeout_at(last_rx + INACTIVITY, ws.next());
             tokio::select! {
                 got = next => match got {
                     Err(_) => return Ok(Outcome::Disconnected { was_connected: hello }),
                     Ok(None) => return Ok(Outcome::Disconnected { was_connected: hello }),
                     Ok(Some(Err(e))) => return Err(e).context("WebSocket 读取失败"),
-                    Ok(Some(Ok(frame))) => Frame::Got(frame),
+                    Ok(Some(Ok(frame))) => {
+                        last_rx = tokio::time::Instant::now();
+                        Frame::Got(frame)
+                    }
                 },
                 _ = wake.recv() => Frame::Wake,
                 _ = beat.tick() => Frame::Wake,
@@ -270,7 +275,7 @@ async fn ack(ws: &mut Ws, seq: u64) -> Result<()> {
 
 /// 连 relay：握手是一次签了名的 GET（协议 §2、§6），body 为空。
 async fn connect(ctx: &Ctx) -> Result<(Ws, ())> {
-    let url = ctx.cfg.ws_url();
+    let url = ctx.cfg().ws_url();
     let mut request = url.clone().into_client_request().context("构造 WebSocket 请求失败")?;
     for (name, value) in ctx.identity.auth_headers("GET", "/v2/ws", now_ms(), &[]) {
         let header = HeaderValue::from_str(&value).context("认证头含非法字符")?;
