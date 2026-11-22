@@ -22,7 +22,7 @@
 
 - **唯一的权威是手机。** 权限只能由用户的手机下发(`mesh.policy.set`,走端到端加密，daemon 只认已配对手机的消息)。daemon 把它存进本地数据库并立即生效；`config.toml` 不再有 `[mesh]`,新设备按默认值。
 - **手机上改**:Agent 页设备详情里两个开关(范围、审批)。
-- **agent 和伙伴也能改，但必须用户允许**:类似 omp 的 `/settings`,模型可以调用设置工具提出修改(伙伴用 `device_policy` 工具，设备上的 agent 用 MCP 的 `nion_policy`)。提出后不会直接生效，而是变成手机上一张「待你拍板」卡片，写清「哪台设备、从什么改成什么、谁提的、理由」;用户点允许，手机才下发 `mesh.policy.set`。
+- **agent 和伙伴也能改，但必须用户允许**:走统一的 `settings` 工具(见 `plan-settings.md`,含全局放行与「本次会话都允许」),伙伴直接调用，设备上的 agent 用 MCP 的 `nion_settings`。提出后变成手机上一张「待你拍板」卡片，写清「哪台设备、从什么改成什么、谁提的、理由」;用户点允许，手机才下发 `mesh.policy.set`。
 - 收紧权限(放开 → 默认)同样走确认，规则一致，不做特例。
 - 每次修改记一条日志(时间、设备、旧值 → 新值、发起方),在设备详情里可以看到。
 
@@ -42,7 +42,7 @@
 
 - 协议：新增 `fs.list` / `fs.read` / `fs.write` / `shell.exec` 请求及其结果(加密，同 `worker.*` 一样走 send),带 `req_id` 对应；新增 `mesh.policy.set`(手机 → 设备)、`mesh.policy`(设备上报当前值)、`mesh.policy.request`(设备上的 agent 提出修改 → 手机)。
 - daemon:实现上述四个处理，按本地存的 policy 检查范围和审批；只接受已配对手机发来的 `mesh.policy.set`。
-- 手机：设备详情加「范围」「审批」两个开关和修改日志；伙伴新增 `device_fs`、`device_exec`、`device_policy` 工具(`device_policy` 只生成待确认卡片);伙伴可以把 A 机的结果交给 B 机的 Worker(编排在伙伴里完成)。
+- 手机：设备详情加「范围」「审批」两个开关和修改日志；伙伴新增 `device_fs`、`device_exec` 工具，设备策略通过 `settings` 工具修改;伙伴可以把 A 机的结果交给 B 机的 Worker(编排在伙伴里完成)。
 - 验收：「看下 VPS 上 nginx 最后 100 行日志，让 Mac 上的 Claude 分析」一句话完成。
 
 ### 第 2 步：设备之间互信
@@ -55,7 +55,7 @@
 ### 第 3 步：agent 用别的设备
 
 - daemon 在本机起一个 MCP 服务(stdio,随 agent 进程拉起),给每个由它启动的 agent 挂上：
-  `nion_devices`、`nion_list(device, path)`、`nion_read(device, path)`、`nion_write(device, path, content)`、`nion_exec(device, command, cwd)`、`nion_ask(device, agent, prompt)`、`nion_policy(device, scope?, approve?, reason)`(只提出，经手机确认生效)。
+  `nion_devices`、`nion_list(device, path)`、`nion_read(device, path)`、`nion_write(device, path, content)`、`nion_exec(device, command, cwd)`、`nion_ask(device, agent, prompt)`、`nion_settings(list|get|set)`(只能碰设备类设置，规则见 plan-settings.md)。
 - 这些工具经第 2 步的设备直连执行，权限仍按目标设备当前的 policy。
 - 验收：Mac 上的 Claude 自己读 VPS 的日志；Windows 上的 omp 让 Mac 上的 opencode 跑一段测试并拿回结果。
 
