@@ -42,9 +42,9 @@
 
 ## 等你的事
 
-1. Discord 后台已加回调 `https://echonion.org/auth/discord/callback`（原有 4 条没动，刷新后确认已保存）。还没做：
-   - Resend 用 GitHub 注册、验证 `send.echonion.org`、生成 API key；
-   - Cloudflare 加 `send` 子域的 SPF/DKIM/MX（你还要先登录 Cloudflare）。
+1. Discord 后台已加回调 `https://echonion.org/auth/discord/callback`（原有 4 条没动，刷新后确认已保存）。
+   DNS 已迁到新 Cloudflare 号（Echonion105，NS `meera`/`venkat`），5 条站点记录 + 5 条 Resend 记录，SSL 完全（严格），迁移后各站点返回码与迁移前一致。
+   Resend：`send.echonion.org` 已验证，只能发信的 API key 在本机 `/tmp/resend.key`（部署时写进 VPS `.env`），测试邮件已发出。
 2. **点头后我再做**：部署 v2 relay + nion-auth 到 echonion（删 v1 容器和库）；推分支；打 `daemon-v*` tag 触发 Release；推 ghcr。
 3. **Windows 真机**：安装命令、扫码、开 Worker。
 4. **真机扫码**：模拟器扫不了屏幕，扫码是用深链代替测的；相机扫码要真机。
