@@ -11,6 +11,7 @@
   slow        同 ok，但先睡 0.4 秒（给测试留出“排队一条消息”的窗口）
   child       prompt 时再起一个长命子进程并把 pid 写进 GRANDCHILD_PID_FILE（测进程树清理）
   ask         prompt 时发 elicitation/create 向用户提问，收到回答后把 action/content 回显
+  segments    文字 / 工具 / 文字，再接带 messageId 的两段文字（测轨迹分段）
 """
 
 import json
@@ -29,15 +30,29 @@ def send(obj):
     sys.stdout.flush()
 
 
-def chunk(kind, text):
-    """发一个 session/update 通知（文本碎片）。"""
+def chunk(kind, text, message_id=None):
+    """发一个 session/update 通知（文本碎片）；message_id 对应 ACP 可选的 messageId。"""
+    update = {"sessionUpdate": kind, "content": {"type": "text", "text": text}}
+    if message_id is not None:
+        update["messageId"] = message_id
+    send(
+        {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": SESSION, "update": update},
+        }
+    )
+
+
+def tool_call(call_id, title, status):
+    """发一个 tool_call 通知。"""
     send(
         {
             "jsonrpc": "2.0",
             "method": "session/update",
             "params": {
                 "sessionId": SESSION,
-                "update": {"sessionUpdate": kind, "content": {"type": "text", "text": text}},
+                "update": {"sessionUpdate": "tool_call", "toolCallId": call_id, "title": title, "status": status},
             },
         }
     )
@@ -113,6 +128,18 @@ def handle_prompt(request):
             }
         )
         chunk("agent_message_chunk", "做完了")
+        send({"jsonrpc": "2.0", "id": prompt_id(request), "result": {"stopReason": "end_turn"}})
+        return
+
+    if MODE == "segments":
+        # 没带 messageId：文字 → 工具 → 文字，工具后的文字要另起一段
+        chunk("agent_message_chunk", "我先看看")
+        tool_call("c1", "读文件", "completed")
+        chunk("agent_message_chunk", "看完了")
+        # 带 messageId：同一个 id 拼成一段，换了 id 就是新的一段
+        chunk("agent_message_chunk", "甲", "m1")
+        chunk("agent_message_chunk", "甲续", "m1")
+        chunk("agent_message_chunk", "乙", "m2")
         send({"jsonrpc": "2.0", "id": prompt_id(request), "result": {"stopReason": "end_turn"}})
         return
 

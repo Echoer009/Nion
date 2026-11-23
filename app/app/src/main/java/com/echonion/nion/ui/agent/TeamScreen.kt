@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -58,6 +57,7 @@ import com.echonion.nion.agent.TeamMember
 import com.echonion.nion.agent.TeamRole
 import com.echonion.nion.ui.components.SectionHeader
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 import com.echonion.nion.ui.theme.NionAlpha
 import kotlinx.coroutines.launch
 
@@ -187,14 +187,14 @@ private fun LoginPrompt(hasInvite: Boolean, onLogin: (LoginProvider) -> Unit, mo
             Spacer(Modifier.height(24.dp))
             Button(
                 onClick = { onLogin(LoginProvider.EMAIL) },
-                shape = RoundedCornerShape(14.dp),
+                shape = NionShape,
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("用邮箱登录", fontWeight = FontWeight.SemiBold) }
             Spacer(Modifier.height(12.dp))
             Button(
                 onClick = { onLogin(LoginProvider.DISCORD) },
-                shape = RoundedCornerShape(14.dp),
+                shape = NionShape,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.secondaryContainer,
                     contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
@@ -250,7 +250,7 @@ private fun TeamList(
                         newName = ""
                     },
                     enabled = newName.isNotBlank(),
-                    shape = RoundedCornerShape(14.dp),
+                    shape = NionShape,
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("建立 Team", fontWeight = FontWeight.SemiBold) }
@@ -374,14 +374,14 @@ private fun TeamCard(
                                 .onFailure { onFailure("生成邀请失败", it) }
                         }
                     },
-                    shape = RoundedCornerShape(14.dp),
+                    shape = NionShape,
                     colors = ButtonDefaults.buttonColors(containerColor = scheme.primary),
                     modifier = Modifier.weight(1f),
                 ) { Text("复制邀请链接", fontWeight = FontWeight.SemiBold) }
             }
             TextButton(
                 onClick = { confirmLeave = true },
-                shape = RoundedCornerShape(14.dp),
+                shape = NionShape,
                 modifier = Modifier.weight(1f),
             ) { Text(if (isOwner) "解散" else "退出", color = scheme.error, fontWeight = FontWeight.SemiBold) }
         }
@@ -391,7 +391,7 @@ private fun TeamCard(
     if (confirmLeave) {
         AlertDialog(
             onDismissRequest = { confirmLeave = false },
-            shape = RoundedCornerShape(24.dp),
+            shape = NionShape,
             title = { Text(if (isOwner) "解散 Team" else "退出 Team", fontWeight = FontWeight.SemiBold) },
             text = { Text(if (isOwner) "确定解散「${team.name}」吗？所有成员都会被移出。" else "确定退出「${team.name}」吗？") },
             confirmButton = {
@@ -404,7 +404,7 @@ private fun TeamCard(
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = scheme.error),
-                    shape = RoundedCornerShape(10.dp),
+                    shape = NionShape,
                 ) { Text(if (isOwner) "解散" else "退出", fontWeight = FontWeight.SemiBold) }
             },
             dismissButton = { TextButton(onClick = { confirmLeave = false }) { Text("取消") } },

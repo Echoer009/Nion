@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -49,6 +48,7 @@ import java.time.LocalDateTime
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 
 /**
  * 选择步骤枚举：Date = 选日期，Time = 选时间
@@ -267,12 +267,12 @@ private fun ReminderTitleRow(
         Spacer(modifier = Modifier.weight(1f))
         // 当前提醒时间或"设置提醒"，点击展开/收起
         Surface(
-            shape = RoundedCornerShape(8.dp),
+            shape = NionShape,
             // 提醒已设置时使用 tertiaryContainer 背景（装饰性状态）
             color = if (reminder != null) MaterialTheme.colorScheme.tertiaryContainer
                 else MaterialTheme.colorScheme.surfaceContainerHighest,
             modifier = Modifier
-                .clip(RoundedCornerShape(8.dp))
+                .clip(NionShape)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -330,7 +330,7 @@ private fun DatePickerStep(
             // 清除提醒
             TextButton(
                 onClick = onClear,
-                shape = RoundedCornerShape(14.dp),
+                shape = NionShape,
                 colors = ButtonDefaults.textButtonColors(
                     contentColor = MaterialTheme.colorScheme.error
                         .copy(alpha = 0.7f),
@@ -342,7 +342,7 @@ private fun DatePickerStep(
             TextButton(
                 onClick = onCancel,
                 modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(14.dp),
+                shape = NionShape,
             ) { Text("取消", fontWeight = FontWeight.SemiBold, maxLines = 1) }
         }
     }
@@ -382,7 +382,7 @@ private fun TimePickerStep(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
+                .clip(NionShape)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -436,12 +436,12 @@ private fun TimePickerStep(
             TextButton(
                 onClick = onCancel,
                 modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(14.dp),
+                shape = NionShape,
             ) { Text("取消", fontWeight = FontWeight.SemiBold, maxLines = 1) }
 
             Button(
                 onClick = onConfirm,
-                shape = RoundedCornerShape(14.dp),
+                shape = NionShape,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.primary
                 ),
@@ -512,7 +512,7 @@ private fun TimeWheelArea(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(itemHeight),
-            shape = RoundedCornerShape(12.dp),
+            shape = NionShape,
             // 时间滚轮选中行使用 tertiaryContainer
             color = MaterialTheme.colorScheme.tertiaryContainer,
         ) {}

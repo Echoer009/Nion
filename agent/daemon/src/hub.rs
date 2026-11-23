@@ -19,6 +19,9 @@ use crate::registry;
 use crate::store::{Store, WorkerRow};
 use crate::worker::{Worker, WorkerCmd};
 
+/// 多久重查一次本机装了哪些 agent（[`Hub::watch_agents`]）。
+const AGENT_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// 一次还没回报的 `agent.ask`：结果回到哪台设备、用哪个 `req`。
 struct AskWaiter {
     /// 发起方的 `req`，结果原样带回。
@@ -246,6 +249,37 @@ impl Hub {
         let _agents = self.probe_all_agents(redetect).await;
         self.ctx.emit(&self.device_info());
         self.emit_worker_states();
+    }
+
+    /// 实时发现装上 / 卸掉的 agent：每 [`AGENT_WATCH_INTERVAL`] 重算一次识别结果（PATH、npm、uv，
+    /// 注册表走缓存），连同每个 agent 的启动命令在 PATH 里找到的位置一起比较；
+    /// 和上次不一样才重新握手探测并上报 `device.info`。没变化时不起 agent 进程。
+    /// 只比识别结果不够：config.toml 里写死的 agent 不管装没装都在列表里，卸掉它只会让命令找不到。
+    pub async fn watch_agents(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(AGENT_WATCH_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut seen = None;
+        loop {
+            tick.tick().await;
+            let installed = Installed::detect().await;
+            let registry = registry::load().await;
+            let fresh = crate::agents::specs(&self.ctx.cfg(), &registry, &installed);
+            let found: Vec<_> = fresh
+                .iter()
+                .map(|s| s.command.first().and_then(|cmd| process::find_in_path(cmd, &installed.path)))
+                .collect();
+            let now = Some((fresh.clone(), found));
+            // 第一次只记基线：启动时已经探测过一遍
+            if seen.is_none() || seen == now {
+                seen = now;
+                continue;
+            }
+            seen = now;
+            eprintln!("[daemon] 本机 agent 有变化，重新探测");
+            *self.specs.lock().unwrap() = Some(fresh);
+            self.probe_all_agents(true).await;
+            self.ctx.emit(&self.device_info());
+        }
     }
 
     /// 组装 `device.info`：已识别且可用的 agent 才上报（失败的手机用不了，不列）。

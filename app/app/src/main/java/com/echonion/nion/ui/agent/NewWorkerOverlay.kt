@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -35,6 +34,7 @@ import com.echonion.nion.agent.AgentDevice
 import com.echonion.nion.agent.AgentHubApi
 import com.echonion.nion.agent.WorkerOrigin
 import com.echonion.nion.ui.theme.NionAlpha
+import com.echonion.nion.ui.theme.NionShape
 import kotlinx.coroutines.launch
 
 /**
@@ -153,7 +153,7 @@ fun NewWorkerOverlay(
                     indication = null,
                     onClick = {},
                 ),
-            shape = RoundedCornerShape(24.dp),
+            shape = NionShape,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             tonalElevation = 6.dp,
         ) {
@@ -240,12 +240,12 @@ fun NewWorkerOverlay(
                         onClick = onDismiss,
                         enabled = !busy,
                         modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(14.dp),
+                        shape = NionShape,
                     ) { Text("取消", fontWeight = FontWeight.SemiBold) }
                     Button(
                         onClick = ::submit,
                         enabled = canSubmit,
-                        shape = RoundedCornerShape(14.dp),
+                        shape = NionShape,
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
                         modifier = Modifier.weight(1f),
                     ) { Text(if (busy) "创建中…" else "开始", fontWeight = FontWeight.SemiBold) }

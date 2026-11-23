@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -44,6 +43,7 @@ import com.echonion.nion.ui.companion.MarkdownText
 import com.echonion.nion.ui.task.TaskItem
 import com.echonion.nion.ui.theme.NionAlpha
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 
 /**
  * 笔记编辑页 —— 全屏 Dialog，包含标题输入、Markdown 编辑/预览切换器和关联任务区域。
@@ -342,7 +342,7 @@ private fun LinkedTasksBar(
             if (linkedTasks.size > 3) {
                 Surface(
                     onClick = onAddLink,
-                    shape = RoundedCornerShape(8.dp),
+                    shape = NionShape,
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = NionAlpha.BG_SUBTLE),
                 ) {
                     Text(
@@ -356,7 +356,7 @@ private fun LinkedTasksBar(
             // 添加关联按钮：空状态带文字，非空状态只显示图标
             Surface(
                 onClick = onAddLink,
-                shape = RoundedCornerShape(8.dp),
+                shape = NionShape,
                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = NionAlpha.BG_SUBTLE),
             ) {
                 Row(
@@ -397,7 +397,7 @@ private fun LinkedTaskChip(
 ) {
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(8.dp),
+        shape = NionShape,
         color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = NionAlpha.BG_SUBTLE),
     ) {
         Row(

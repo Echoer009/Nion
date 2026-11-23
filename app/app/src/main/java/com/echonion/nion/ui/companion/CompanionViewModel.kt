@@ -32,7 +32,9 @@ import com.echonion.nion.util.HolidayUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -305,6 +307,9 @@ class CompanionViewModel(
 
     /** Worker 汇报订阅任务：hub 会在有订阅者时补发未处理的汇报 */
     private var reportCollectorJob: Job? = null
+
+    /** 当前这一轮 Agent Loop 的协程；输入框的「停止」取消它（见 [runStoppableAgentLoop]） */
+    private var turnJob: Job? = null
 
     /** 是否正在把 Worker 汇报转述进对话，防止并发发起两轮 Agent Loop */
     private var flushingReports = false
@@ -629,7 +634,8 @@ class CompanionViewModel(
                     // 事件不对应任何 UI 气泡，但仍打上内部标记，和普通消息同构
                     put("_msg_id", "event_${UUID.randomUUID()}")
                 })
-                runAgentLoop(provider, key, model)
+                // 用户点了停止：剩下的汇报留到下次再转述
+                if (!runStoppableAgentLoop(provider, key, model)) break
             }
         } finally {
             isLoading = false
@@ -1848,7 +1854,7 @@ class CompanionViewModel(
             })
 
             requestSave()
-            runAgentLoop(provider, key, model)
+            runStoppableAgentLoop(provider, key, model)
             isLoading = false
             requestSave()
             Log.d(TAG, "[sendMessage] AgentLoop 结束 → msgCount=${messages.size}")
@@ -2153,6 +2159,8 @@ class CompanionViewModel(
             )
 
             if (result.isFailure) {
+                // 用户点了「停止」：连接被掐断导致的失败不当成出错，直接抛出取消，由 launchTurn 收尾
+                currentCoroutineContext().ensureActive()
                 val err = result.exceptionOrNull()?.message ?: "unknown"
                 Log.e(TAG, "API 失败: $err")
                 endStreaming()
@@ -2440,7 +2448,7 @@ class CompanionViewModel(
         // 重新启动 Agent Loop，让 LLM 重新生成回复
         isLoading = true
         viewModelScope.launch {
-            runAgentLoop(provider, key, model)
+            runStoppableAgentLoop(provider, key, model)
             isLoading = false
             // 同 sendMessage，保留 tool 历史不删除
             requestSave()
@@ -2463,12 +2471,10 @@ class CompanionViewModel(
      * 将 AI 文本回复追加到 UI 消息列表和 API 对话历史。
      *
      * @param text AI 回复文本
-     * @param rawMessage 可选的原始 assistant message JSON（含 reasoning_content 等）
-     * @param reasoningContent DeepSeek 推理模型的思考内容，必须回传到后续请求
+     * @param reasoningContent 思考模式的思考内容，原样回传到后续请求
      */
     private fun appendAssistantMessage(
         text: String,
-        rawMessage: JSONObject? = null,
         reasoningContent: String? = null,
     ) {
         val now = LocalTime.now().format(DateTimeFormatter.ofPattern("HH:mm"))
@@ -2481,11 +2487,12 @@ class CompanionViewModel(
             timestamp = now,
         )
         requestSave()
-        // 追加到 API 对话历史，不回传 reasoning_content 以节省上下文
-        // V4 等非推理模型不需要回传；R1 等推理模型的思考内容回传会占用大量 token
+        // 追加到 API 对话历史：思考内容一律回传。不回传会让请求前缀和上次不一致，
+        // 缓存命中掉光；思考模式下带工具调用的那一轮还会直接 400
         conversationHistory.add(JSONObject().apply {
             put("role", "assistant")
             put("content", text)
+            if (!reasoningContent.isNullOrEmpty()) put("reasoning_content", reasoningContent)
             put("_msg_id", newId)
         })
     }
@@ -2520,7 +2527,8 @@ class CompanionViewModel(
             put("role", "assistant")
             put("content", null)
             put("tool_calls", toolCallsJson)
-            // 不回传 reasoning_content，节省上下文 token
+            // 思考内容一律回传（同 appendAssistantMessage）
+            if (!reasoningContent.isNullOrEmpty()) put("reasoning_content", reasoningContent)
             // 用第一个 tool call 的 ID 标记此条目所属的"工具调用组"，便于 rerollMessage 删除
             put("_msg_id", "toolgroup_${toolCalls.firstOrNull()?.id ?: ""}")
         })
@@ -2544,6 +2552,53 @@ class CompanionViewModel(
             // 用 tool_$callId 标记，与 ChatMessage(id="tool_$callId") 对应
             put("_msg_id", "tool_$toolCallId")
         })
+    }
+
+    /** 用户点「停止」：结束当前这一轮（发送 / 重新生成 / 转述汇报都算）。 */
+    fun stopTurn() {
+        turnJob?.cancel()
+    }
+
+    /**
+     * 跑一轮 Agent Loop，并让输入框的「停止」能打断它。
+     *
+     * 这一轮放进单独的协程，停止只取消它本身，调用方照常往下收尾。
+     *
+     * @return true 表示正常跑完；false 表示被用户停止了
+     */
+    private suspend fun runStoppableAgentLoop(provider: ProviderConfig, apiKey: String, model: String): Boolean {
+        val job = viewModelScope.launch { runAgentLoop(provider, apiKey, model) }
+        turnJob = job
+        job.join()
+        turnJob = null
+        if (!job.isCancelled) return true
+        settleStoppedTurn()
+        return false
+    }
+
+    /**
+     * 一轮被停止后的收尾：已经流出来的文字留成正式消息；带 tool_calls 的那条 assistant
+     * 后面没拿到结果的工具补一条「已停止」结果（缺结果下一次请求会 400），状态行也改成「已停止」；
+     * 正挂着的提问一并撤掉。发到电脑上的命令手机不再等，电脑上的进程不追杀。
+     */
+    private fun settleStoppedTurn() {
+        val partial = streamingAssistantText?.trim()
+        endStreaming()
+        toolExecutionStatus = null
+        if (AskUserBroker.pending.value != null) AskUserBroker.cancel()
+        val callIdx = conversationHistory.indexOfLast { it.optString("role") == "assistant" && it.has("tool_calls") }
+        if (callIdx >= 0) {
+            val answered = conversationHistory.drop(callIdx + 1).map { it.optString("tool_call_id") }.toSet()
+            val calls = conversationHistory[callIdx].getJSONArray("tool_calls")
+            for (i in 0 until calls.length()) {
+                val id = calls.getJSONObject(i).getString("id")
+                if (id in answered) continue
+                appendToolResultMessage(id, JSONObject().put("success", false).put("error", "用户点了停止，这个操作没有完成").toString())
+                updateToolStatusMessage(id, "已停止")
+            }
+        }
+        if (!partial.isNullOrEmpty()) appendAssistantMessage(partial)
+        requestSave()
     }
 
 

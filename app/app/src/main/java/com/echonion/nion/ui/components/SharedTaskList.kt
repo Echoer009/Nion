@@ -30,7 +30,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -62,6 +61,7 @@ import androidx.compose.ui.zIndex
 import com.echonion.nion.ui.task.FlatTaskItem
 import com.echonion.nion.ui.task.FlatTaskRow
 import com.echonion.nion.ui.task.TaskItem
+import com.echonion.nion.ui.theme.NionShape
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
 
@@ -137,7 +137,7 @@ fun SharedTaskList(
     /** 长按选中项所在的组 ID 集合（含主任务自身），用于判断 isInDraggedGroup */
     var preCollapseGroupIds by remember { mutableStateOf<List<String>>(emptyList()) }
     /** 拖拽浮起时的圆角形状，让 graphicsLayer 的阴影也跟随圆角而非直角 */
-    val dragCardShape = remember { RoundedCornerShape(12.dp) }
+    val dragCardShape = NionShape
 
     /**
      * 拖拽异步写库中间态标志。
@@ -466,7 +466,7 @@ fun SharedTaskList(
                 contentType = { if (it.depth == 0) "done_main" else "done_sub" },
             ) { flatItem ->
                 val isSelected = flatItem.task.id in selectedIds
-                val cardShape = remember { RoundedCornerShape(16.dp) }
+                val cardShape = NionShape
                     /* 已完成区使用与待办区相同的弹簧规格，确保从待办区滑入已完成区的动画速度一致 */
                     Box(
                         modifier = Modifier
@@ -929,7 +929,7 @@ fun SectionHeader(title: String, count: Int, isError: Boolean = false) {
     ) {
         Text(title, style = MaterialTheme.typography.titleSmall, color = color, fontWeight = FontWeight.Bold)
         Spacer(modifier = Modifier.width(8.dp))
-        Surface(shape = CircleShape, color = containerColor) {
+        Surface(shape = NionShape, color = containerColor) {
             Text(
                 "$count",
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),

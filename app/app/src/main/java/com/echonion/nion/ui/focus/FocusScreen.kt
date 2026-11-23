@@ -34,7 +34,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -97,6 +96,7 @@ import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 
 /**
  * 专注任务选择的 ViewModel —— 加载清单列表和未完成任务（含子任务层级），
@@ -723,7 +723,7 @@ private fun FocusControlBar(
     ) {
         // 重置按钮：恢复到初始时长，清零已用秒数
         Surface(
-            shape = CircleShape,
+            shape = NionShape,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             modifier = Modifier.size(52.dp),
         ) {
@@ -741,7 +741,7 @@ private fun FocusControlBar(
         Spacer(modifier = Modifier.width(32.dp))
         // 播放/暂停按钮：切换计时器运行状态
         Surface(
-            shape = CircleShape,
+            shape = NionShape,
             color = MaterialTheme.colorScheme.primary,
             modifier = Modifier
                 .size(72.dp)
@@ -764,7 +764,7 @@ private fun FocusControlBar(
         Spacer(modifier = Modifier.width(32.dp))
         // 提前结束按钮：运行中显示错误色，运行中或已消耗部分时间时才可点击
         Surface(
-            shape = CircleShape,
+            shape = NionShape,
             color = if (isRunning) MaterialTheme.colorScheme.errorContainer
                 else MaterialTheme.colorScheme.surfaceContainerHigh,
             modifier = Modifier.size(52.dp),
@@ -979,7 +979,7 @@ private fun NoTaskOptionCard(
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
+        shape = NionShape,
         color = MaterialTheme.colorScheme.surfaceContainerLowest,
         border = if (isSelected) BorderStroke(2.dp, primaryColor) else null,
         onClick = onSelect,
@@ -1063,8 +1063,8 @@ private fun HierarchicalTaskCard(
         }
         Surface(
             modifier = Modifier.weight(1f),
-            // 主任务使用大圆角，子任务使用小圆角以视觉区分层级
-            shape = RoundedCornerShape(if (depth == 0) 16.dp else 12.dp),
+            // 主任务与子任务统一圆角，层级只靠缩进区分
+            shape = NionShape,
             color = MaterialTheme.colorScheme.surfaceContainerLowest,
             border = if (isSelected) BorderStroke(2.dp, primaryColor) else null,
             onClick = { onSelectTask(item.task.id, item.task.name) },

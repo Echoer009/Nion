@@ -27,7 +27,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -71,6 +70,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlin.math.abs
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionRadius
+import com.echonion.nion.ui.theme.NionShape
 
 /**
  * Phone Agent 悬浮窗 Service —— 在 Agent 执行手机操作时悬浮显示思考和操作过程。
@@ -532,7 +533,7 @@ private fun ExpandedPanel(
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
+        shape = NionShape,
         color = MaterialTheme.colorScheme.surface,
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
@@ -540,7 +541,7 @@ private fun ExpandedPanel(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(topStart = NionRadius, topEnd = NionRadius))
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -593,13 +594,13 @@ private fun ExpandedPanel(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(bottomStart = 16.dp, bottomEnd = 16.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(bottomStart = NionRadius, bottomEnd = NionRadius))
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Button(
                     onClick = onPauseResume,
-                    shape = RoundedCornerShape(10.dp),
+                    shape = NionShape,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (isPaused) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary,
                     ),
@@ -611,7 +612,7 @@ private fun ExpandedPanel(
                 }
                 Button(
                     onClick = onStop,
-                    shape = RoundedCornerShape(10.dp),
+                    shape = NionShape,
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                     modifier = Modifier.weight(1f),
                 ) {
@@ -652,7 +653,7 @@ private fun LogEntryRow(entry: PhoneAgentFloatingService.LogEntry) {
         modifier = Modifier
             .fillMaxWidth()
             .then(
-                if (entry.type == "action") Modifier.clip(RoundedCornerShape(6.dp)).background(bgColor).padding(horizontal = 6.dp, vertical = 3.dp)
+                if (entry.type == "action") Modifier.clip(NionShape).background(bgColor).padding(horizontal = 6.dp, vertical = 3.dp)
                 else Modifier
             ),
         verticalAlignment = Alignment.CenterVertically,
@@ -687,7 +688,7 @@ private fun MinimizedBadge(
         Box(
             modifier = Modifier
                 .size(48.dp)
-                .clip(CircleShape)
+                .clip(NionShape)
                 .background(MaterialTheme.colorScheme.primaryContainer),
             contentAlignment = Alignment.Center,
         ) {

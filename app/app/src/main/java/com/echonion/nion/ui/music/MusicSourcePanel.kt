@@ -32,6 +32,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionRadius
+import com.echonion.nion.ui.theme.NionShape
 
 /**
  * 音乐音源侧边面板 —— 从音乐界面左滑呼出。
@@ -72,7 +74,7 @@ fun MusicSourcePanel(
             state = rememberDraggableState { delta -> onSidebarDrag(delta) },
             onDragStopped = { onSidebarDragStopped() },
         ),
-        shape = RoundedCornerShape(topEnd = 20.dp, bottomEnd = 20.dp),
+        shape = RoundedCornerShape(topEnd = NionRadius, bottomEnd = NionRadius),
         color = MaterialTheme.colorScheme.surfaceContainer,
         tonalElevation = 2.dp,
     ) {
@@ -163,7 +165,7 @@ private fun SourceRow(
     )
 
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = NionShape,
         color = bgColor,
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -180,7 +182,7 @@ private fun SourceRow(
                     modifier = Modifier
                         .width(4.dp)
                         .height(32.dp)
-                        .clip(RoundedCornerShape(2.dp))
+                        .clip(NionShape)
                         .background(MaterialTheme.colorScheme.primary),
                 )
                 Spacer(modifier = Modifier.width(10.dp))

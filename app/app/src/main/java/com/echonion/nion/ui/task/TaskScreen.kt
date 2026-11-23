@@ -50,8 +50,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -111,6 +109,7 @@ import java.time.format.DateTimeFormatter
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 
 /**
  * 任务主屏幕 —— 显示任务列表 + FAB。
@@ -404,7 +403,7 @@ fun TaskScreen(
                                         containerColor = MaterialTheme.colorScheme.primary,
                                         contentColor = MaterialTheme.colorScheme.onPrimary,
                                         elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 0.dp, hoveredElevation = 0.dp),
-                                        shape = RoundedCornerShape(16.dp),
+                                        shape = NionShape,
                                     ) { Icon(LucideIcons.Plus, contentDescription = if (viewModel.isNotebookView) "添加笔记" else "添加任务") }
                                 }
                             },
@@ -809,7 +808,7 @@ private fun AddNoteOverlay(
             modifier = sharedBoundsModifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp),
-            shape = RoundedCornerShape(24.dp),
+            shape = NionShape,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             tonalElevation = 6.dp,
         ) {
@@ -830,9 +829,9 @@ private fun AddNoteOverlay(
                     placeholder = { Text("标题") },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .border(3.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(14.dp))
+                        .border(3.dp, MaterialTheme.colorScheme.outline, NionShape)
                         .focusRequester(focusRequester),
-                    shape = RoundedCornerShape(14.dp),
+                    shape = NionShape,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = Color.Transparent,
                         unfocusedBorderColor = Color.Transparent,
@@ -848,8 +847,8 @@ private fun AddNoteOverlay(
                     placeholder = { Text("开始写笔记...") },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .border(3.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(14.dp)),
-                    shape = RoundedCornerShape(14.dp),
+                        .border(3.dp, MaterialTheme.colorScheme.outline, NionShape),
+                    shape = NionShape,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = Color.Transparent,
                         unfocusedBorderColor = Color.Transparent,
@@ -867,7 +866,7 @@ private fun AddNoteOverlay(
                     TextButton(
                         onClick = onDismiss,
                         modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(14.dp),
+                        shape = NionShape,
                     ) { Text("取消", fontWeight = FontWeight.SemiBold) }
                     Button(
                         onClick = {
@@ -877,7 +876,7 @@ private fun AddNoteOverlay(
                             )
                         },
                         enabled = title.isNotBlank(),
-                        shape = RoundedCornerShape(14.dp),
+                        shape = NionShape,
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
                         modifier = Modifier.weight(1f),
                     ) { Text("添加", fontWeight = FontWeight.SemiBold) }
@@ -959,7 +958,7 @@ private fun AddTaskOverlay(
             modifier = sharedBoundsModifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp),
-            shape = RoundedCornerShape(24.dp),
+            shape = NionShape,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             tonalElevation = 6.dp,
         ) {
@@ -1008,9 +1007,9 @@ private fun AddTaskOverlay(
                                 placeholder = { Text("标题") },
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .border(3.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(14.dp))
+                                    .border(3.dp, MaterialTheme.colorScheme.outline, NionShape)
                                     .focusRequester(focusRequester),
-                                shape = RoundedCornerShape(14.dp),
+                                shape = NionShape,
                                 colors = OutlinedTextFieldDefaults.colors(
                                     focusedBorderColor = Color.Transparent,
                                     unfocusedBorderColor = Color.Transparent,
@@ -1023,7 +1022,7 @@ private fun AddTaskOverlay(
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(14.dp)),
+                                    .clip(NionShape),
                             ) {
                                 OutlinedTextField(
                                     value = description,
@@ -1031,8 +1030,8 @@ private fun AddTaskOverlay(
                                     placeholder = { Text("描述") },
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .border(3.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(14.dp)),
-                                    shape = RoundedCornerShape(14.dp),
+                                        .border(3.dp, MaterialTheme.colorScheme.outline, NionShape),
+                                    shape = NionShape,
                                     colors = OutlinedTextFieldDefaults.colors(
                                         focusedBorderColor = Color.Transparent,
                                         unfocusedBorderColor = Color.Transparent,
@@ -1089,7 +1088,7 @@ private fun AddTaskOverlay(
                                 TextButton(
                                     onClick = onDismiss,
                                     modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(14.dp),
+                                    shape = NionShape,
                                 ) { Text("取消", fontWeight = FontWeight.SemiBold) }
                                 Button(
                                     onClick = {
@@ -1103,7 +1102,7 @@ private fun AddTaskOverlay(
                                         )
                                     },
                                     enabled = title.isNotBlank(),
-                                    shape = RoundedCornerShape(14.dp),
+                                    shape = NionShape,
                                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
                                     modifier = Modifier.weight(1f),
                                 ) { Text("添加", fontWeight = FontWeight.SemiBold) }
@@ -1173,7 +1172,7 @@ private fun PanelHeader(
 ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Surface(
-            shape = RoundedCornerShape(8.dp),
+            shape = NionShape,
             // 面板图标背景使用 tertiaryContainer
             color = MaterialTheme.colorScheme.tertiaryContainer,
             modifier = Modifier.size(40.dp),
@@ -1252,11 +1251,11 @@ private fun RecurrenceSettingPanel(
             TextButton(
                 onClick = onCancel,
                 modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(14.dp),
+                shape = NionShape,
             ) { Text("取消", fontWeight = FontWeight.SemiBold) }
             Button(
                 onClick = { onSave(localRule, localTime) },
-                shape = RoundedCornerShape(14.dp),
+                shape = NionShape,
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
                 modifier = Modifier.weight(1f),
             ) { Text("保存", fontWeight = FontWeight.SemiBold) }
@@ -1594,7 +1593,7 @@ private fun GroupTabChip(
                     onLongClick = onLongClick,
                 ) else Modifier.clickable(onClick = onClick)
             ),
-        shape = RoundedCornerShape(20.dp),
+        shape = NionShape,
         color = backgroundColor,
         contentColor = contentColor,
     ) {

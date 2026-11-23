@@ -23,8 +23,6 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -54,6 +52,7 @@ import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 
 /**
  * 天气预警悬浮卡片 —— 监听 NionApp 的天气预警事件，在任意页面显示底部悬浮通知卡片。
@@ -172,11 +171,11 @@ fun WeatherAlertOverlay(
                         // 卡片阴影：营造悬浮感
                         .shadow(
                             elevation = 6.dp,
-                            shape = RoundedCornerShape(20.dp),
+                            shape = NionShape,
                             ambientColor = cardColor.copy(alpha = NionAlpha.SHADOW_AMBIENT),
                             spotColor = cardColor.copy(alpha = NionAlpha.SHADOW_SPOT),
                         ),
-                    shape = RoundedCornerShape(20.dp),
+                    shape = NionShape,
                     color = cardColor,
                 ) {
                     Column(
@@ -190,9 +189,9 @@ fun WeatherAlertOverlay(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            // 警告图标，半透明圆形背景
+                            // 警告图标，半透明圆角背景
                             Surface(
-                                shape = CircleShape,
+                                shape = NionShape,
                                 color = accentColor.copy(alpha = NionAlpha.BG_DECORATION),
                                 modifier = Modifier.size(36.dp),
                             ) {
@@ -218,9 +217,9 @@ fun WeatherAlertOverlay(
                             Surface(
                                 modifier = Modifier
                                     .size(28.dp)
-                                    .clip(CircleShape),
+                                    .clip(NionShape),
                                 color = onCardColor.copy(alpha = NionAlpha.BG_DECORATION),
-                                shape = CircleShape,
+                                shape = NionShape,
                                 onClick = { dismissWithAnimation() },
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
@@ -247,7 +246,7 @@ fun WeatherAlertOverlay(
                         // ── "知道了" 按钮：实心填充，使用强调色 ──
                         Button(
                             onClick = { dismissWithAnimation() },
-                            shape = RoundedCornerShape(12.dp),
+                            shape = NionShape,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = accentColor,
                                 contentColor = MaterialTheme.colorScheme.onPrimary,

@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -33,6 +32,7 @@ import com.echonion.nion.agent.AskAnswer
 import com.echonion.nion.agent.AskOption
 import com.echonion.nion.agent.AskQuestion
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 import com.echonion.nion.ui.theme.NionAlpha
 
 /**
@@ -163,7 +163,7 @@ private fun AskOptionRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
+            .clip(NionShape)
             .clickable(onClick = onClick)
             .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.Top,
@@ -268,7 +268,7 @@ private fun PageArrow(icon: androidx.compose.ui.graphics.vector.ImageVector, lab
             alpha = if (enabled) NionAlpha.TEXT_SECONDARY else NionAlpha.TEXT_HINT,
         ),
         modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
+            .clip(NionShape)
             .clickable(enabled = enabled, onClick = onClick)
             .padding(8.dp)
             .size(16.dp),

@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -37,6 +36,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 
 /**
  * 循环规则入口行 —— 显示当前循环设置，点击后导航到全屏 RECURRENCE 面板。
@@ -171,7 +171,7 @@ fun RecurrenceSelector(
 
         // 循环规则切换按钮：不重复 / 每天
         Surface(
-            shape = RoundedCornerShape(12.dp),
+            shape = NionShape,
             color = MaterialTheme.colorScheme.surfaceContainerHighest,
             modifier = Modifier.fillMaxWidth(),
         ) {
@@ -248,7 +248,7 @@ fun RecurrenceSelector(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(itemHeight),
-                        shape = RoundedCornerShape(12.dp),
+                        shape = NionShape,
                         // 时间滚轮选中行使用 tertiaryContainer
                         color = MaterialTheme.colorScheme.tertiaryContainer,
                     ) {}
@@ -333,7 +333,7 @@ private fun RecurrenceOptionChip(
     TextButton(
         onClick = onClick,
         modifier = modifier,
-        shape = RoundedCornerShape(10.dp),
+        shape = NionShape,
     ) {
         Text(
             text,

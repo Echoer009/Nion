@@ -23,8 +23,6 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -65,6 +63,7 @@ import com.echonion.nion.ui.theme.NionTheme
 import com.echonion.nion.ui.theme.ThemePalette
 import uniffi.nion_core.StickerData
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 
 /**
  * 天气预警悬浮窗 Service —— 在 App 退到后台时，通过 WindowManager 显示天气预警悬浮卡片。
@@ -417,11 +416,11 @@ private fun FloatingWeatherAlertCard(
             }
             .shadow(
                 elevation = 6.dp,
-                shape = RoundedCornerShape(20.dp),
+                shape = NionShape,
                 ambientColor = cardColor.copy(alpha = 0.3f),
                 spotColor = cardColor.copy(alpha = 0.2f),
             ),
-        shape = RoundedCornerShape(20.dp),
+        shape = NionShape,
         color = cardColor,
     ) {
         Column(
@@ -435,9 +434,9 @@ private fun FloatingWeatherAlertCard(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                // 警告图标，半透明圆形背景
+                // 警告图标，半透明圆角背景
                 Surface(
-                    shape = CircleShape,
+                    shape = NionShape,
                     color = accentColor.copy(alpha = 0.15f),
                     modifier = Modifier.size(36.dp),
                 ) {
@@ -463,9 +462,9 @@ private fun FloatingWeatherAlertCard(
                 Surface(
                     modifier = Modifier
                         .size(28.dp)
-                        .clip(CircleShape),
+                        .clip(NionShape),
                     color = onCardColor.copy(alpha = 0.15f),
-                    shape = CircleShape,
+                    shape = NionShape,
                     onClick = onDismiss,
                 ) {
                     Box(contentAlignment = Alignment.Center) {
@@ -491,7 +490,7 @@ private fun FloatingWeatherAlertCard(
             // ── "知道了" 按钮：实心填充，使用强调色 ──
             Button(
                 onClick = onDismiss,
-                shape = RoundedCornerShape(12.dp),
+                shape = NionShape,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = accentColor,
                     contentColor = MaterialTheme.colorScheme.onPrimary,

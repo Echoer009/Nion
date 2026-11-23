@@ -27,6 +27,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.echonion.nion.ui.theme.NionShape
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
@@ -181,8 +182,7 @@ fun DualPanelLayout(
     val coroutineScope = rememberCoroutineScope()
     val leftPx = with(LocalDensity.current) { leftPanelWidth.toPx() }
     val rightPx = with(LocalDensity.current) { rightPanelWidth.toPx() }
-    val cachedShape = remember { RoundedCornerShape(24.dp) }
-    val noShape = remember { RoundedCornerShape(0.dp) }
+    val noShape = RoundedCornerShape(0.dp)
 
     SideEffect {
         state.scope = coroutineScope
@@ -233,7 +233,7 @@ fun DualPanelLayout(
                     scaleX = 1f - fraction * 0.05f
                     scaleY = 1f - fraction * 0.05f
                     // 主内容卡不做投影：深色沉浸底下阴影突兀（用户要求删除）
-                    shape = if (fraction > 0.01f) cachedShape else noShape
+                    shape = if (fraction > 0.01f) NionShape else noShape
                     clip = true
                 }
                 .draggable(

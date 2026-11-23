@@ -27,7 +27,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -66,6 +65,7 @@ import com.echonion.nion.ui.task.formatFocusTime
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 
 /**
  * 任务详情浮层内部的面板状态：
@@ -169,7 +169,7 @@ fun TaskDetailOverlay(
                     indication = null,
                     onClick = {},
                 ),
-            shape = RoundedCornerShape(24.dp),
+            shape = NionShape,
             color = MaterialTheme.colorScheme.surfaceContainerLowest,
             tonalElevation = 12.dp,
         ) {
@@ -320,7 +320,7 @@ private fun AddSubtaskPanel(
         // 标题栏：图标 + "新建子任务" 文字 + 关闭按钮
         Row(verticalAlignment = Alignment.CenterVertically) {
             Surface(
-                shape = RoundedCornerShape(8.dp),
+                shape = NionShape,
                 color = MaterialTheme.colorScheme.tertiaryContainer,
                 modifier = Modifier.size(40.dp),
             ) {
@@ -359,7 +359,7 @@ private fun AddSubtaskPanel(
             label = { Text("标题") },
             placeholder = { Text("输入子任务标题...") },
             modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
-            shape = RoundedCornerShape(14.dp),
+            shape = NionShape,
             colors = OutlinedTextFieldDefaults.colors(
                 focusedBorderColor = MaterialTheme.colorScheme.primary,
                 focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
@@ -389,7 +389,7 @@ private fun AddSubtaskPanel(
                     onBack()
                 },
                 modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(14.dp),
+                shape = NionShape,
             ) { Text("取消", fontWeight = FontWeight.SemiBold) }
             Button(
                 onClick = {
@@ -401,7 +401,7 @@ private fun AddSubtaskPanel(
                     }
                 },
                 enabled = subtaskTitle.isNotBlank(),
-                shape = RoundedCornerShape(14.dp),
+                shape = NionShape,
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
                 modifier = Modifier.weight(1f),
             ) { Text("添加", fontWeight = FontWeight.SemiBold) }
@@ -439,7 +439,7 @@ private fun RecurrencePanel(
         // 标题栏：图标 + "重复设置" + 关闭按钮
         Row(verticalAlignment = Alignment.CenterVertically) {
             Surface(
-                shape = RoundedCornerShape(8.dp),
+                shape = NionShape,
                 color = MaterialTheme.colorScheme.tertiaryContainer,
                 modifier = Modifier.size(40.dp),
             ) {
@@ -492,7 +492,7 @@ private fun RecurrencePanel(
                         onRemoveRecurrence()
                         onBack()
                     },
-                    shape = RoundedCornerShape(14.dp),
+                    shape = NionShape,
                     colors = ButtonDefaults.textButtonColors(
                         contentColor = MaterialTheme.colorScheme.error.copy(alpha = NionAlpha.TEXT_MEDIUM),
                     ),
@@ -503,14 +503,14 @@ private fun RecurrencePanel(
             TextButton(
                 onClick = onBack,
                 modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(14.dp),
+                shape = NionShape,
             ) { Text("取消", fontWeight = FontWeight.SemiBold, maxLines = 1) }
             Button(
                 onClick = {
                     onUpdateRecurrence(localRule, localTime)
                     onBack()
                 },
-                shape = RoundedCornerShape(14.dp),
+                shape = NionShape,
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
                 modifier = Modifier.weight(1f),
             ) { Text("保存", fontWeight = FontWeight.SemiBold, maxLines = 1) }
@@ -541,7 +541,7 @@ private fun ReminderPanel(
         // 标题栏：图标 + "提醒设置" + 关闭按钮
         Row(verticalAlignment = Alignment.CenterVertically) {
             Surface(
-                shape = RoundedCornerShape(8.dp),
+                shape = NionShape,
                 color = MaterialTheme.colorScheme.tertiaryContainer,
                 modifier = Modifier.size(40.dp),
             ) {
@@ -797,14 +797,14 @@ private fun DetailNotesField(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = 120.dp)
-            .clip(RoundedCornerShape(14.dp)),
+            .clip(NionShape),
     ) {
         OutlinedTextField(
             value = notes,
             onValueChange = onUpdateNotes,
             placeholder = { Text("添加备注...") },
             modifier = Modifier.fillMaxSize(),
-            shape = RoundedCornerShape(14.dp),
+            shape = NionShape,
             colors = OutlinedTextFieldDefaults.colors(
                 // 备注输入框聚焦边框使用 tertiary（装饰性区分）
                 focusedBorderColor = MaterialTheme.colorScheme.tertiary,
@@ -854,7 +854,7 @@ private fun FocusInfoRow(
     onStartFocus: (Int) -> Unit,
 ) {
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = NionShape,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -907,7 +907,7 @@ private fun FocusInfoRow(
                     // 过渡期间从右侧平滑滑动到最左侧
                     if (expanded) {
                         Surface(
-                            shape = RoundedCornerShape(12.dp),
+                            shape = NionShape,
                             color = MaterialTheme.colorScheme.tertiaryContainer,
                             modifier = Modifier.sharedBounds(
                                 sharedContentState = rememberSharedContentState(
@@ -941,7 +941,7 @@ private fun FocusInfoRow(
                     // 过渡期间从当前位置滑动到左侧
                     if (!expanded) {
                         Surface(
-                            shape = RoundedCornerShape(12.dp),
+                            shape = NionShape,
                             color = MaterialTheme.colorScheme.tertiaryContainer,
                             modifier = Modifier.sharedBounds(
                                 sharedContentState = rememberSharedContentState(
@@ -1025,7 +1025,7 @@ private fun DetailBottomToolbar(
     onDelete: () -> Unit,
 ) {
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = NionShape,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         modifier = Modifier.fillMaxWidth(),
     ) {

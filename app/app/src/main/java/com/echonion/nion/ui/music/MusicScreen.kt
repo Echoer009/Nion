@@ -42,7 +42,6 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.shrinkHorizontally
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.animation.togetherWith
@@ -151,6 +150,8 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionRadius
+import com.echonion.nion.ui.theme.NionShape
 
 // ── 播放条 ↔ 播放页 morph 的统一时钟（毫秒）──
 // 容器/封面 bounds 动画、播放页退场组合保持、控件淡入延迟全部以它为基准，
@@ -1363,7 +1364,7 @@ private fun SelectorCell(
         modifier = Modifier
             .width(ToolbarCellWidth)
             .height(40.dp)
-            .clip(RoundedCornerShape(6.dp))
+            .clip(NionShape)
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp),
     ) {
@@ -1571,7 +1572,7 @@ private fun PlaylistViewWithFab(
                     defaultElevation = 0.dp,
                     hoveredElevation = 0.dp,
                 ),
-                shape = RoundedCornerShape(16.dp),
+                shape = NionShape,
             ) {
                 Icon(LucideIcons.Plus, contentDescription = "新建歌单")
             }
@@ -1588,7 +1589,7 @@ private fun PlaylistViewWithFab(
 @Composable
 private fun ErrorRetryBar(error: String, onRetry: () -> Unit) {
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = NionShape,
         color = MaterialTheme.colorScheme.errorContainer,
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -1820,7 +1821,7 @@ private fun DetailFilterField(
     modifier: Modifier = Modifier,
 ) {
     Surface(
-        shape = RoundedCornerShape(6.dp),
+        shape = NionShape,
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)),
         modifier = modifier.height(40.dp),
@@ -1937,7 +1938,6 @@ private fun AlbumDetailContent(
                             },
                         ),
                     placeHolderSize = 40.dp,
-                    cornerRadius = 16.dp,
                 )
                 Spacer(modifier = Modifier.width(16.dp))
                 Column(modifier = Modifier.weight(1f)) {
@@ -2258,12 +2258,12 @@ private fun PlaylistRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(NionShape)
             // 选中态高亮：1.5dp 主色描边（替掉 secondaryContainer 平铺），透明底、克制精致
             .then(
                 if (selected) Modifier.border(
                     BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary),
-                    RoundedCornerShape(12.dp),
+                    NionShape,
                 ) else Modifier,
             )
             // combinedClickable：单击走 onClick（上层按模式分发），
@@ -2287,7 +2287,6 @@ private fun PlaylistRow(
             // 52dp 小图：请求 150px 变体（字节约 300px 一半以下），缓存 key 自动区分
             coverUrl = coverUrlAtSize(playlist.coverArtUrl, 150),
             modifier = Modifier.size(52.dp),
-            cornerRadius = 10.dp,
         )
         Spacer(modifier = Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
@@ -2429,7 +2428,7 @@ private fun PlaylistDetailContent(
                 val firstTrack = vm.playlistTracks.firstOrNull()
                 if (firstTrack == null) {
                     Surface(
-                        shape = RoundedCornerShape(16.dp),
+                        shape = NionShape,
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                         modifier = Modifier.size(96.dp),
                     ) {
@@ -2446,14 +2445,13 @@ private fun PlaylistDetailContent(
                     Box(
                         modifier = Modifier
                             .size(96.dp)
-                            .clip(RoundedCornerShape(16.dp)),
+                            .clip(NionShape),
                     ) {
                         CoverArt(
                             coverUrl = firstTrack.coverArtUrl,
                             albumArtUri = firstTrack.albumArtUri,
                             modifier = Modifier.size(96.dp),
                             placeHolderSize = 40.dp,
-                            cornerRadius = 16.dp,
                         )
                     }
                 }
@@ -2947,7 +2945,6 @@ private fun MiniPlayerBar(
                                 )
                             },
                         ),
-                    cornerRadius = 12.dp,
                 )
                 Spacer(modifier = Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
@@ -3279,7 +3276,7 @@ private fun FullPlayerOverlay(
                                     // 切歌只更换封面内容，不把 key 改成新歌的列表行；
                                     // 相邻预加载页不注册共享元素，避免出现额外配对方。
                                     // 大封面即 morph 目标本身：不再包外层底座，
-                                    // 圆角由 CoverArt 的 cornerRadius 统一裁剪
+                                    // 圆角由 CoverArt 内部统一裁剪
                                     CoverArt(
                                         // 280dp 大封面：600px 变体（300px 拉伸发软）；
                                         // 当前/下一首的 600 变体随播放预热，展开即命中
@@ -3302,7 +3299,6 @@ private fun FullPlayerOverlay(
                                                 } else Modifier,
                                             ),
                                         placeHolderSize = 96.dp,
-                                        cornerRadius = 12.dp,
                                     )
 
                                     // ===== 曲名 / 艺术家 / 专辑（跟随页面曲目） =====
@@ -3463,7 +3459,7 @@ private fun FullPlayerOverlay(
                             contentAlignment = Alignment.BottomCenter,
                         ) {
                             Surface(
-                                shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+                                shape = RoundedCornerShape(topStart = NionRadius, topEnd = NionRadius),
                                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -3612,7 +3608,7 @@ private fun TrackRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
+            .clip(NionShape)
             .clickable(onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -3626,7 +3622,6 @@ private fun TrackRow(
                 coverUrl = coverUrlAtSize(track.coverArtUrl, 150),
                 albumArtUri = track.albumArtUri,
                 modifier = Modifier.size(40.dp),
-                cornerRadius = 12.dp,
             )
         }
         Spacer(modifier = Modifier.width(10.dp))
@@ -3686,7 +3681,7 @@ private fun QueueRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
+            .clip(NionShape)
             .background(
                 if (isCurrent) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f) else Color.Transparent,
             )
@@ -3754,7 +3749,7 @@ private fun AlbumRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(NionShape)
             .clickable(onClick = onClick)
             // 行容器 sharedElement：与专辑详情头部配对，打开时行 morph 成详情头部
             .then(
@@ -3792,7 +3787,6 @@ private fun AlbumRow(
                         )
                     },
                 ),
-            cornerRadius = 10.dp,
         )
         Spacer(modifier = Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
@@ -4259,7 +4253,6 @@ private object CoverArtLoader {
  * @param coverUrl 封面完整 URL（含认证参数）；空/null 显示占位图标
  * @param modifier 尺寸约束
  * @param placeHolderSize 占位图标大小（大封面用大图标）
- * @param cornerRadius 圆角半径（默认 8dp）
  * @param albumArtUri 本地专辑封面 URI；非空时优先于 coverUrl
  */
 @Composable
@@ -4267,7 +4260,6 @@ private fun CoverArt(
     coverUrl: String?,
     modifier: Modifier = Modifier,
     placeHolderSize: androidx.compose.ui.unit.Dp = 24.dp,
-    cornerRadius: androidx.compose.ui.unit.Dp = 8.dp,
     // 本地专辑封面 URI（content://media/external/audio/albums/{albumId}）；
     // 非空时优先于 coverUrl：用 ContentResolver.loadThumbnail 提取内嵌封面
     albumArtUri: String? = null,
@@ -4307,7 +4299,7 @@ private fun CoverArt(
     }
 
     Box(
-        modifier = modifier.clip(RoundedCornerShape(cornerRadius)),
+        modifier = modifier.clip(NionShape),
         contentAlignment = Alignment.Center,
     ) {
         // 委托属性无法智能转换非空，先落到局部 val 再判空使用；精确尺寸未到时先画过渡图

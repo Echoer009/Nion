@@ -67,6 +67,8 @@ import androidx.compose.ui.zIndex
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionRadius
+import com.echonion.nion.ui.theme.NionShape
 
 /**
  * 侧边栏内容 —— 显示清单列表，支持切换、新建、删除、拖拽排序。
@@ -154,7 +156,7 @@ fun SidebarContent(
             state = rememberDraggableState { delta -> onSidebarDrag(delta) },
             onDragStopped = { onSidebarDragStopped() },
         ),
-        shape = RoundedCornerShape(topEnd = 20.dp, bottomEnd = 20.dp),
+        shape = RoundedCornerShape(topEnd = NionRadius, bottomEnd = NionRadius),
         color = MaterialTheme.colorScheme.surfaceContainer,
         tonalElevation = 2.dp,
     ) {
@@ -208,7 +210,7 @@ fun SidebarContent(
                 ) { checklist ->
                     val counts = customCounts[checklist.id] ?: Pair(0, 0)
                     ReorderableItem(state = reorderableState, key = checklist.id) { isDragging ->
-                        val cardShape = remember { RoundedCornerShape(12.dp) }
+                        val cardShape = remember { NionShape }
                         Box(
                             modifier = Modifier
                                 .longPressDraggableHandle(
@@ -348,7 +350,7 @@ private fun AddChecklistInputField(
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_SUBTITLE),
                     )
                 },
-                shape = RoundedCornerShape(12.dp),
+                shape = NionShape,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = MaterialTheme.colorScheme.primary,
                     unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
@@ -403,7 +405,7 @@ private fun ChecklistTypeChip(
     val fg = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(10.dp),
+        shape = NionShape,
         color = bg,
         modifier = modifier,
     ) {
@@ -448,7 +450,7 @@ private fun AddChecklistButton(
     ) {
         Surface(
             onClick = onClick,
-            shape = RoundedCornerShape(12.dp),
+            shape = NionShape,
             // "新建清单"按钮使用 secondaryContainer 背景（次要操作）
             color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = NionAlpha.TEXT_SUBTITLE),
             modifier = Modifier.fillMaxWidth(),
@@ -498,14 +500,14 @@ private fun DeleteChecklistDialog(
     deleteConfirmId?.let { id ->
         AlertDialog(
             onDismissRequest = onDismiss,
-            shape = RoundedCornerShape(24.dp),
+            shape = NionShape,
             title = { Text("删除清单", fontWeight = FontWeight.SemiBold) },
             text = { Text("确定要删除「$checklistName」吗？清单下的所有任务也会被删除。") },
             confirmButton = {
                 Button(
                     onClick = { onConfirm(id) },
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                    shape = RoundedCornerShape(10.dp),
+                    shape = NionShape,
                 ) { Text("删除", fontWeight = FontWeight.SemiBold) }
             },
             dismissButton = {
@@ -542,7 +544,7 @@ private fun SidebarChecklistItem(
     )
 
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = NionShape,
         color = bgColor,
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -562,7 +564,7 @@ private fun SidebarChecklistItem(
                     modifier = Modifier
                         .width(4.dp)
                         .height(32.dp)
-                        .clip(RoundedCornerShape(2.dp))
+                        .clip(NionShape)
                         .background(MaterialTheme.colorScheme.primary)
                 )
                 Spacer(modifier = Modifier.width(10.dp))

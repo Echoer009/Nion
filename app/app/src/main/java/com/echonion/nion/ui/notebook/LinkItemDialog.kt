@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -33,6 +32,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.echonion.nion.ui.task.TaskItem
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 
 /**
  * 笔记-任务关联选择器对话框 —— 搜索并选择要关联的任务或笔记。
@@ -68,7 +68,7 @@ fun LinkItemDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(24.dp),
+        shape = NionShape,
         title = {
             Text(title, fontWeight = FontWeight.SemiBold)
         },
@@ -80,7 +80,7 @@ fun LinkItemDialog(
                     onValueChange = { searchQuery = it },
                     modifier = Modifier.fillMaxWidth(),
                     placeholder = { Text("搜索...") },
-                    shape = RoundedCornerShape(12.dp),
+                    shape = NionShape,
                     singleLine = true,
                 )
                 Spacer(modifier = Modifier.height(12.dp))
@@ -93,7 +93,7 @@ fun LinkItemDialog(
                     items(filteredItems, key = { it.id }) { item ->
                         val isLinked = item.id in linkedIds
                         Surface(
-                            shape = RoundedCornerShape(10.dp),
+                            shape = NionShape,
                             color = if (isLinked)
                                 MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
                             else

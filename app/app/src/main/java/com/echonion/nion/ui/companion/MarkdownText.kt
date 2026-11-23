@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -51,6 +50,7 @@ import androidx.compose.ui.unit.sp
 import uniffi.nion_core.StickerData
 import com.echonion.nion.ui.companion.sticker.StickerService
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 
 private const val TAG = "MarkdownText"
 
@@ -568,7 +568,7 @@ private fun CodeBlockBlock(
     textColor: androidx.compose.ui.graphics.Color,
 ) {
     Surface(
-        shape = RoundedCornerShape(8.dp),
+        shape = NionShape,
         color = MaterialTheme.colorScheme.surfaceContainerHighest,
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -679,7 +679,7 @@ private fun BlockquoteBlock(
                 .width(3.dp)
                 .background(
                     MaterialTheme.colorScheme.primary,
-                    RoundedCornerShape(1.5.dp),
+                    NionShape,
                 ),
         )
         Spacer(modifier = Modifier.width(12.dp))
@@ -732,7 +732,7 @@ internal fun TableGrid(
     if (header.isEmpty()) return
 
     Surface(
-        shape = RoundedCornerShape(8.dp),
+        shape = NionShape,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         tonalElevation = 1.dp,
         modifier = modifier.fillMaxWidth(),
@@ -1001,7 +1001,7 @@ private fun StickerAwareText(
                                     // 未揭示：实心主题色色块，完全遮盖下方文字
                                     MaterialTheme.colorScheme.primary
                                 },
-                                RoundedCornerShape(3.dp),
+                                NionShape,
                             )
                             .run {
                                 if (!isRevealed) {

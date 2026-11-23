@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -59,6 +58,7 @@ import com.echonion.nion.agent.WorkerState
 import com.echonion.nion.ui.companion.MarkdownText
 import com.echonion.nion.ui.companion.rememberAskState
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 import com.echonion.nion.ui.theme.NionAlpha
 import kotlinx.coroutines.launch
 
@@ -165,7 +165,7 @@ fun WorkerDetailScreen(
                         DropdownMenu(
                             expanded = menuExpanded,
                             onDismissRequest = { menuExpanded = false },
-                            shape = RoundedCornerShape(16.dp),
+                            shape = NionShape,
                             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                         ) {
                             DropdownMenuItem(
@@ -349,12 +349,7 @@ private fun WorkerBlockRow(block: WorkerBlock) {
 @Composable
 private fun ChatBubble(text: String, isUser: Boolean) {
     val scheme = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(
-        topStart = 20.dp,
-        topEnd = 20.dp,
-        bottomStart = if (isUser) 20.dp else 4.dp,
-        bottomEnd = if (isUser) 4.dp else 20.dp,
-    )
+    val shape = NionShape
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = if (isUser) Alignment.End else Alignment.Start,
@@ -391,7 +386,7 @@ private fun ThoughtBlockRow(block: WorkerBlock) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
+            .clip(NionShape)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,

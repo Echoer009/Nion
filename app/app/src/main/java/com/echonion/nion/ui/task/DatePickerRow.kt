@@ -28,8 +28,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -67,6 +65,7 @@ import java.time.temporal.ChronoUnit
 import java.util.Locale
 import kotlinx.coroutines.launch
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 
 private val dayLabels = listOf("一", "二", "三", "四", "五", "六", "日")
 
@@ -150,7 +149,7 @@ fun NionCalendar(
                                 spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow)
                             },
                         ),
-                    shape = RoundedCornerShape(20.dp),
+                    shape = NionShape,
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     tonalElevation = 4.dp,
                 ) {
@@ -192,7 +191,7 @@ fun NionCalendar(
                                             .weight(1f)
                                             .padding(4.dp)
                                             .size(44.dp)
-                                            .clip(CircleShape)
+                                            .clip(NionShape)
                                             .background(
                                                 when {
                                                     // 当前月份高亮使用 tertiary（装饰性标记）
@@ -311,7 +310,7 @@ private fun CalendarHeader(
                     spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow)
                 },
             ),
-        shape = RoundedCornerShape(20.dp),
+        shape = NionShape,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
     ) {
         // 月份切换行：左箭头 + 年月文字（可点击打开选择器）+ 右箭头
@@ -331,7 +330,7 @@ private fun CalendarHeader(
                     DateTimeFormatter.ofPattern("yyyy年 M月", Locale.CHINESE)
                 ),
                 modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(NionShape)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -588,7 +587,7 @@ private fun CalendarMonthGrid(
                             .weight(1f)
                             .padding(2.dp)
                             .size(40.dp)
-                            .clip(CircleShape)
+                            .clip(NionShape)
                             .background(
                                 when {
                                     isSelected -> MaterialTheme.colorScheme.primary

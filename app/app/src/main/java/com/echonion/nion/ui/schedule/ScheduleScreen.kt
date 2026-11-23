@@ -34,8 +34,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -73,6 +71,7 @@ import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 
 /**
  * 日程事件数据类。
@@ -435,7 +434,7 @@ private fun MonthHeader(
     val formatter = DateTimeFormatter.ofPattern("yyyy年 M月", Locale.CHINESE)
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(24.dp),
+        shape = NionShape,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
     ) {
         Row(
@@ -450,7 +449,7 @@ private fun MonthHeader(
             }
             Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(NionShape)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -555,7 +554,7 @@ private fun WeekDaySelector(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Surface(
-                        shape = CircleShape,
+                        shape = NionShape,
                         color = bgColor,
                         modifier = Modifier.size(42.dp),
                     ) {
@@ -619,7 +618,7 @@ private fun CalendarPickerDialog(
             // 16dp 与 ScheduleContent 的 LazyColumn padding 一致，
             // 避免收回时因宽度差异导致"日历变宽"的视觉 bug
             .padding(horizontal = 16.dp),
-        shape = RoundedCornerShape(24.dp),
+        shape = NionShape,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         tonalElevation = 6.dp,
     ) {
@@ -704,13 +703,13 @@ private fun CalendarPickerDialog(
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(NionShape)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
                         onClick = { onSelect(today) },
                     ),
-                shape = RoundedCornerShape(12.dp),
+                shape = NionShape,
                 color = MaterialTheme.colorScheme.surfaceContainerHighest,
             ) {
                 Box(
@@ -766,7 +765,7 @@ private fun CalendarMonthGrid(
                             .weight(1f)
                             .padding(2.dp)
                             .size(40.dp)
-                            .clip(CircleShape)
+                            .clip(NionShape)
                             .background(
                                 when {
                                     // "今天"标记使用 tertiary（装饰性）

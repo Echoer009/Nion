@@ -54,6 +54,8 @@ import com.echonion.nion.agent.AgentHubApi
 import com.echonion.nion.agent.AgentWorker
 import com.echonion.nion.agent.ConnState
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionRadius
+import com.echonion.nion.ui.theme.NionShape
 import com.echonion.nion.ui.theme.NionAlpha
 import kotlinx.coroutines.launch
 
@@ -95,7 +97,7 @@ fun AgentDevicePanel(
             state = rememberDraggableState { delta -> onSidebarDrag(delta) },
             onDragStopped = { onSidebarDragStopped() },
         ),
-        shape = RoundedCornerShape(topEnd = 20.dp, bottomEnd = 20.dp),
+        shape = RoundedCornerShape(topEnd = NionRadius, bottomEnd = NionRadius),
         color = MaterialTheme.colorScheme.surfaceContainer,
         tonalElevation = 2.dp,
     ) {
@@ -227,7 +229,7 @@ private fun DrawerItem(
     val nameColor = if (dimmed) contentColor.copy(alpha = NionAlpha.TEXT_SECONDARY) else contentColor
 
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = NionShape,
         color = bgColor,
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -248,7 +250,7 @@ private fun DrawerItem(
                     modifier = Modifier
                         .width(4.dp)
                         .height(32.dp)
-                        .clip(RoundedCornerShape(2.dp))
+                        .clip(NionShape)
                         .background(scheme.primary),
                 )
                 Spacer(Modifier.width(10.dp))
@@ -291,7 +293,7 @@ private fun DrawerItem(
 private fun DrawerActionButton(text: String, onClick: () -> Unit) {
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(12.dp),
+        shape = NionShape,
         color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = NionAlpha.TEXT_SUBTITLE),
         modifier = Modifier.fillMaxWidth(),
         tonalElevation = 1.dp,

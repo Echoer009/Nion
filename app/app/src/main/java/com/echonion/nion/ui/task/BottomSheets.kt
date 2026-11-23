@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -24,6 +23,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 
 /**
  * 通用底部弹窗基础组件。
@@ -46,7 +46,7 @@ internal fun NionBottomSheet(
         onDismissRequest = onDismiss,
         // 跳过半展开状态，直接全展开
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        shape = RoundedCornerShape(28.dp),
+        shape = NionShape,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         // 自定义顶部拖拽手柄
         dragHandle = {
@@ -55,7 +55,7 @@ internal fun NionBottomSheet(
                     .padding(top = 12.dp, bottom = 6.dp)
                     .width(36.dp)
                     .height(4.dp)
-                    .clip(RoundedCornerShape(2.dp)),
+                    .clip(NionShape),
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_HINT),
             ) {}
         },

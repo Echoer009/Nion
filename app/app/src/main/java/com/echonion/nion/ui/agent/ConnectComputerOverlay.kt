@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -44,6 +43,7 @@ import com.echonion.nion.agent.AgentHubApi
 import com.echonion.nion.agent.DEFAULT_SERVER_URL
 import com.echonion.nion.agent.PairException
 import com.echonion.nion.ui.theme.NionAlpha
+import com.echonion.nion.ui.theme.NionShape
 
 /** 配对进行到哪一步。 */
 private sealed interface PairStep {
@@ -111,7 +111,7 @@ fun ConnectComputerOverlay(hub: AgentHubApi, nav: AgentNav, onPaired: (String) -
                     indication = null,
                     onClick = {},
                 ),
-            shape = RoundedCornerShape(24.dp),
+            shape = NionShape,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             tonalElevation = 6.dp,
         ) {
@@ -252,7 +252,7 @@ private fun CopyableLine(text: String, monospace: Boolean, onCopy: () -> Unit) {
         color = MaterialTheme.colorScheme.onSurface,
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
+            .clip(NionShape)
             .background(MaterialTheme.colorScheme.surfaceContainerHighest)
             .clickable(onClick = onCopy)
             .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -278,12 +278,12 @@ private fun OverlayButtons(dismissText: String?, confirmText: String, onDismiss:
             TextButton(
                 onClick = onDismiss,
                 modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(14.dp),
+                shape = NionShape,
             ) { Text(dismissText, fontWeight = FontWeight.SemiBold) }
         }
         Button(
             onClick = onConfirm,
-            shape = RoundedCornerShape(14.dp),
+            shape = NionShape,
             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
             modifier = Modifier.weight(1f),
         ) { Text(confirmText, fontWeight = FontWeight.SemiBold) }

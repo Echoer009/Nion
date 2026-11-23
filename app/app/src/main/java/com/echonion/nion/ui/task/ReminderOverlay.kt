@@ -25,8 +25,6 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -63,6 +61,7 @@ import com.echonion.nion.ui.companion.MarkdownText
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 
 /**
  * 全局提醒悬浮卡片 —— 监听 NionApp 的提醒事件，在任意页面显示底部悬浮通知卡片。
@@ -193,11 +192,11 @@ fun ReminderOverlay(
                         // 卡片阴影：营造悬浮感
                         .shadow(
                             elevation = 6.dp,
-                            shape = RoundedCornerShape(20.dp),
+                            shape = NionShape,
                             ambientColor = cardColor.copy(alpha = NionAlpha.SHADOW_AMBIENT),
                             spotColor = cardColor.copy(alpha = NionAlpha.SHADOW_SPOT),
                         ),
-                    shape = RoundedCornerShape(20.dp),
+                    shape = NionShape,
                     color = cardColor,
                 ) {
                     Column(
@@ -211,9 +210,9 @@ fun ReminderOverlay(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            // 提醒图标，半透明圆形背景
+                            // 提醒图标，半透明圆角背景
                             Surface(
-                                shape = CircleShape,
+                                shape = NionShape,
                                 color = accentColor.copy(alpha = NionAlpha.BG_DECORATION),
                                 modifier = Modifier.size(36.dp),
                             ) {
@@ -251,7 +250,7 @@ fun ReminderOverlay(
                             Surface(
                                 modifier = Modifier
                                     .size(28.dp)
-                                    .clip(CircleShape)
+                                    .clip(NionShape)
                                     .clickable(
                                         interactionSource = remember { MutableInteractionSource() },
                                         indication = null,
@@ -267,7 +266,7 @@ fun ReminderOverlay(
                                     ),
                                 // 使用强调色半透明背景，暗示"可操作"
                                 color = accentColor.copy(alpha = NionAlpha.BG_DECORATION),
-                                shape = CircleShape,
+                                shape = NionShape,
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
@@ -283,7 +282,7 @@ fun ReminderOverlay(
                             Surface(
                                 modifier = Modifier
                                     .size(28.dp)
-                                    .clip(CircleShape)
+                                    .clip(NionShape)
                                     .clickable(
                                         interactionSource = remember { MutableInteractionSource() },
                                         indication = null,
@@ -292,7 +291,7 @@ fun ReminderOverlay(
                                         },
                                     ),
                                 color = onCardColor.copy(alpha = NionAlpha.BG_DECORATION),
-                                shape = CircleShape,
+                                shape = NionShape,
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
@@ -325,7 +324,7 @@ fun ReminderOverlay(
                             listOf("5 分钟" to 5, "10 分钟" to 10, "30 分钟" to 30).forEach { (label, minutes) ->
                                 Surface(
                                     modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(10.dp),
+                                    shape = NionShape,
                                     // 半透明底色，与卡片背景区分
                                     color = onCardColor.copy(alpha = NionAlpha.BG_HIGHLIGHT),
                                     onClick = {
@@ -369,7 +368,7 @@ fun ReminderOverlay(
                                     NotificationHelper.dismissNotification(app, event.taskId)
                                     dismissWithAnimation()
                                 },
-                                shape = RoundedCornerShape(12.dp),
+                                shape = NionShape,
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = accentColor,
                                     contentColor = MaterialTheme.colorScheme.onPrimary,
@@ -385,7 +384,7 @@ fun ReminderOverlay(
                                     onClick = {
                                         dismissEvent(app, event) { dismissWithAnimation() }
                                     },
-                                    shape = RoundedCornerShape(12.dp),
+                                    shape = NionShape,
                                     modifier = Modifier.weight(1f),
                                 ) {
                                     Text(

@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -34,6 +33,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.io.File
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 
 /**
  * 附件 UI 模型 —— 用于在列表中显示附件信息
@@ -123,7 +123,7 @@ private fun AttachmentCard(
         modifier = Modifier
             .width(cardWidth)
             .height(100.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(NionShape)
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             .clickable(onClick = onPreview),
     ) {
@@ -157,7 +157,7 @@ private fun AttachmentCard(
                         contentDescription = attachment.fileName,
                         modifier = Modifier
                             .size(56.dp)
-                            .clip(RoundedCornerShape(8.dp)),
+                            .clip(NionShape),
                         contentScale = ContentScale.Crop,
                     )
                 } else {

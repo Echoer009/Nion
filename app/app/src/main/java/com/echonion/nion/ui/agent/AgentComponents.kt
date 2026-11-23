@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -58,6 +57,7 @@ import com.echonion.nion.ui.companion.AskState
 import com.echonion.nion.agent.PendingPermission
 import com.echonion.nion.agent.PermissionOption
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 import com.echonion.nion.ui.theme.NionAlpha
 
 /**
@@ -223,7 +223,7 @@ private fun PermissionOptionButton(
     onDecide: (PermissionOption) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val shape = RoundedCornerShape(14.dp)
+    val shape = NionShape
     // 协议里的四种标准 kind 用中文短标签（agent 下发的 name 多为英文长句，放不进三等分按钮）
     val text = when (option.kind) {
         "allow_once" -> "允许"
@@ -294,8 +294,8 @@ fun AgentFormField(
         placeholder = { Text(placeholder) },
         modifier = modifier
             .fillMaxWidth()
-            .border(3.dp, if (isError) scheme.error else scheme.outline, RoundedCornerShape(14.dp)),
-        shape = RoundedCornerShape(14.dp),
+            .border(3.dp, if (isError) scheme.error else scheme.outline, NionShape),
+        shape = NionShape,
         colors = OutlinedTextFieldDefaults.colors(
             focusedBorderColor = Color.Transparent,
             unfocusedBorderColor = Color.Transparent,
@@ -352,7 +352,7 @@ fun UnderlineSelector(
                     modifier = Modifier
                         .width(24.dp)
                         .height(3.dp)
-                        .clip(RoundedCornerShape(1.5.dp))
+                        .clip(NionShape)
                         .background(if (isSelected) scheme.primary else Color.Transparent),
                 )
             }
@@ -400,7 +400,7 @@ fun AgentChatInput(
     var focused by remember { mutableStateOf(false) }
     val canSend = enabled && value.isNotBlank()
     Surface(
-        shape = RoundedCornerShape(24.dp),
+        shape = NionShape,
         color = scheme.primaryContainer.copy(alpha = if (focused) NionAlpha.BG_HIGHLIGHT else 0f),
         border = BorderStroke(2.dp, if (focused) scheme.primary else scheme.outline),
         modifier = Modifier.fillMaxWidth(),
@@ -535,7 +535,7 @@ fun ConnectGuide(onConnect: () -> Unit, modifier: Modifier = Modifier) {
             Spacer(Modifier.height(24.dp))
             Button(
                 onClick = onConnect,
-                shape = RoundedCornerShape(14.dp),
+                shape = NionShape,
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
             ) { Text("连接电脑", fontWeight = FontWeight.SemiBold) }
         }

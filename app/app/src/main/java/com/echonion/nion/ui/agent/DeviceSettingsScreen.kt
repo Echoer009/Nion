@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -53,6 +52,7 @@ import com.echonion.nion.core
 import com.echonion.nion.ui.companion.tools.SettingsChange
 import com.echonion.nion.ui.companion.tools.SettingsLog
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 import com.echonion.nion.ui.settings.SettingsChangeRow
 import com.echonion.nion.ui.theme.NionAlpha
 import kotlinx.coroutines.Dispatchers
@@ -221,7 +221,7 @@ private fun DeviceSettingsBody(hub: AgentHubApi, device: AgentDevice, info: Devi
                         Toast.makeText(context, "已让电脑重新检测", Toast.LENGTH_SHORT).show()
                     },
                     enabled = device.online,
-                    shape = RoundedCornerShape(14.dp),
+                    shape = NionShape,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.secondaryContainer,
                         contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
@@ -230,7 +230,7 @@ private fun DeviceSettingsBody(hub: AgentHubApi, device: AgentDevice, info: Devi
                 ) { Text("重新检测 agent", fontWeight = FontWeight.SemiBold) }
                 TextButton(
                     onClick = { confirmRemove = true },
-                    shape = RoundedCornerShape(14.dp),
+                    shape = NionShape,
                     modifier = Modifier.weight(1f),
                 ) { Text("删除设备", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold) }
             }
@@ -257,7 +257,7 @@ private fun DeviceSettingsBody(hub: AgentHubApi, device: AgentDevice, info: Devi
     if (confirmRemove) {
         AlertDialog(
             onDismissRequest = { confirmRemove = false },
-            shape = RoundedCornerShape(24.dp),
+            shape = NionShape,
             title = { Text("删除 ${info.name}", fontWeight = FontWeight.SemiBold) },
             text = { Text("删除后这台电脑需要重新扫码才能再连，它的 Worker 也会从列表里清掉。") },
             confirmButton = {
@@ -273,7 +273,7 @@ private fun DeviceSettingsBody(hub: AgentHubApi, device: AgentDevice, info: Devi
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                    shape = RoundedCornerShape(10.dp),
+                    shape = NionShape,
                 ) { Text("删除", fontWeight = FontWeight.SemiBold) }
             },
             dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text("取消") } },
@@ -337,7 +337,7 @@ private fun DeviceConfigCard(info: DeviceInfo, online: Boolean, onSave: (DeviceC
         Button(
             onClick = { onSave(config) },
             enabled = changed && config.name.isNotEmpty() && config.roots.isNotEmpty() && parsedAgents != null,
-            shape = RoundedCornerShape(14.dp),
+            shape = NionShape,
             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
             modifier = Modifier.fillMaxWidth(),
         ) { Text("保存", fontWeight = FontWeight.SemiBold) }

@@ -80,6 +80,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.collectAsState
 import com.echonion.nion.agent.AskAnswer
@@ -135,6 +137,8 @@ import com.echonion.nion.util.AvatarStorage
 import com.echonion.nion.util.BitmapUtils
 import androidx.compose.ui.platform.LocalDensity
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
+import com.echonion.nion.ui.theme.NionRadius
 
 /**
  * 聊天图片数据 —— 消息中携带的一张图片，含 base64 编码和 MIME 类型。
@@ -262,7 +266,7 @@ fun CompanionSidebar(
             state = rememberDraggableState { delta -> onSidebarDrag(delta) },
             onDragStopped = { onSidebarDragStopped() },
         ),
-        shape = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp),
+        shape = RoundedCornerShape(topStart = NionRadius, bottomStart = NionRadius),
         color = MaterialTheme.colorScheme.surfaceContainer,
         tonalElevation = 2.dp,
     ) {
@@ -504,7 +508,7 @@ private fun CompanionAvatar(
 
     Surface(
         modifier = modifier.size(size),
-        shape = CircleShape,
+        shape = NionShape,
         color = if (bitmap == null) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
     ) {
         if (bitmap != null) {
@@ -512,7 +516,7 @@ private fun CompanionAvatar(
             Image(
                 bitmap = bitmap.asImageBitmap(),
                 contentDescription = "头像",
-                modifier = Modifier.fillMaxSize().clip(CircleShape),
+                modifier = Modifier.fillMaxSize().clip(NionShape),
                 contentScale = ContentScale.Crop,
             )
         } else {
@@ -520,7 +524,7 @@ private fun CompanionAvatar(
             Image(
                 painter = painterResource(id = R.drawable.default_avatar),
                 contentDescription = "默认头像",
-                modifier = Modifier.fillMaxSize().clip(CircleShape),
+                modifier = Modifier.fillMaxSize().clip(NionShape),
                 contentScale = ContentScale.Crop,
             )
         }
@@ -874,7 +878,7 @@ private fun ProfilePhoneAgentSettings(viewModel: CompanionViewModel) {
             .fillMaxWidth()
             .background(
                 MaterialTheme.colorScheme.surfaceContainerLowest,
-                RoundedCornerShape(16.dp),
+                NionShape,
             ),
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
@@ -941,7 +945,7 @@ private fun ProfilePhoneAgentSettings(viewModel: CompanionViewModel) {
                                 saveSetting("phone_agent_api_key", apiKey)
                             }
                         },
-                        shape = RoundedCornerShape(8.dp),
+                        shape = NionShape,
                         color = if (isSelected) MaterialTheme.colorScheme.primaryContainer
                                 else MaterialTheme.colorScheme.surfaceVariant,
                         contentColor = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer
@@ -1161,7 +1165,7 @@ private fun CompanionStyleSelector(
         ToolPhrasePool.STYLES.forEach { (key, label) ->
             val isSelected = currentStyle == key
             Surface(
-                shape = RoundedCornerShape(16.dp),
+                shape = NionShape,
                 color = if (isSelected) MaterialTheme.colorScheme.primary
                 else MaterialTheme.colorScheme.surfaceVariant,
                 modifier = Modifier.clickable(
@@ -1496,7 +1500,7 @@ private fun ExpandablePromptCard(
                     )
                     .background(
                         MaterialTheme.colorScheme.surfaceContainerLowest,
-                        RoundedCornerShape(16.dp),
+                        NionShape,
                     ),
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
@@ -1665,7 +1669,7 @@ private fun ExpandableReminderCard(
                     )
                     .background(
                         MaterialTheme.colorScheme.surfaceContainerLowest,
-                        RoundedCornerShape(16.dp),
+                        NionShape,
                     ),
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
@@ -1831,7 +1835,7 @@ private fun PreferenceItem(
     val (label, color) = categoryInfo
 
     Surface(
-        shape = RoundedCornerShape(8.dp),
+        shape = NionShape,
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = NionAlpha.TEXT_SUBTITLE),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -1843,7 +1847,7 @@ private fun PreferenceItem(
         ) {
             // 分类标签 —— 圆角小色块
             Surface(
-                shape = RoundedCornerShape(4.dp),
+                shape = NionShape,
                 color = color.copy(alpha = NionAlpha.BG_DECORATION),
                 modifier = Modifier.padding(end = 8.dp),
             ) {
@@ -1932,7 +1936,7 @@ private fun AddPreferenceDialog(
                     categories.forEach { (key, label) ->
                         val isSelected = selectedCategory == key
                         Surface(
-                            shape = RoundedCornerShape(16.dp),
+                            shape = NionShape,
                             color = if (isSelected) MaterialTheme.colorScheme.primary
                             else MaterialTheme.colorScheme.surfaceVariant,
                             modifier = Modifier.clickable(
@@ -2062,6 +2066,8 @@ private fun ChatHeader(
  * @param focusRequester 输入框焦点控制器，用于补全后把焦点与光标收回输入框末尾
  * @param ask 伙伴挂起中的提问；非空时题目嵌进输入框顶部，输入框向上长高，打字即当前题的自定义回答
  * @param onAskSubmit 用户点选项/「提交」交卷时触发
+ * @param isRunning 伙伴正在回复或跑工具；为真时发送按钮变成「停止」
+ * @param onStopClick 点「停止」时触发
  */
 @Composable
 private fun ChatInputBar(
@@ -2077,6 +2083,8 @@ private fun ChatInputBar(
     focusRequester: FocusRequester = FocusRequester(),
     ask: AskState? = null,
     onAskSubmit: (List<AskAnswer>) -> Unit = {},
+    isRunning: Boolean = false,
+    onStopClick: () -> Unit = {},
 ) {
     val focusState = remember { mutableStateOf(false) }
     val isFocused = focusState.value
@@ -2114,7 +2122,7 @@ private fun ChatInputBar(
                         Box(
                             modifier = Modifier
                                 .size(64.dp)
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(NionShape)
                                 .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                         ) {
                             val context = LocalContext.current
@@ -2150,7 +2158,7 @@ private fun ChatInputBar(
                                     .align(Alignment.TopEnd)
                                     .padding(4.dp)
                                     .size(18.dp)
-                                    .background(Color.Black.copy(alpha = 0.5f), CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.5f), NionShape)
                                     .clickable(onClick = { onRemoveImage(uri) }),
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -2168,7 +2176,7 @@ private fun ChatInputBar(
         }
         // 输入框 Surface
         Surface(
-            shape = RoundedCornerShape(24.dp),
+            shape = NionShape,
             color = MaterialTheme.colorScheme.primaryContainer.copy(
                 alpha = if (isFocused) 0.12f else 0f,
             ),
@@ -2194,7 +2202,7 @@ private fun ChatInputBar(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(NionShape)
                                 .clickable { onPickCommand(s.trigger) }
                                 .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -2281,23 +2289,62 @@ private fun ChatInputBar(
                         }
                     },
                 )
-                IconButton(
-                    onClick = onSendClick,
-                    enabled = canSend,
-                ) {
-                    Icon(
-                        LucideIcons.Send,
-                        contentDescription = "发送",
-                        tint = if (canSend)
-                            MaterialTheme.colorScheme.primary
-                        else
-                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_HINT),
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
+                ChatSendButton(
+                    canSend = canSend,
+                    running = isRunning,
+                    onSend = onSendClick,
+                    onStop = onStopClick,
+                )
             }
             } // Column 闭合（命令补全区 + 输入行）
         }
+    }
+}
+
+/**
+ * 伙伴输入框右侧的发送 / 停止按钮：34dp、统一圆角 [NionShape]。
+ * 三种状态：伙伴在回复或跑工具 → 主题色描边 + 方块（停止）；有内容 → 主题色实心 + 白色上箭头；
+ * 没内容 → 灰描边 + 灰箭头，不可点。
+ *
+ * @param canSend 是否有可发送的内容
+ * @param running 伙伴是否正在回复 / 跑工具
+ * @param onSend 点发送
+ * @param onStop 点停止
+ */
+@Composable
+private fun ChatSendButton(
+    canSend: Boolean,
+    running: Boolean,
+    onSend: () -> Unit,
+    onStop: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val disabled = scheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_HINT)
+    Box(
+        modifier = Modifier
+            .padding(end = 2.dp)
+            .size(34.dp)
+            .clip(NionShape)
+            .then(
+                when {
+                    running -> Modifier.border(2.dp, scheme.primary, NionShape)
+                    canSend -> Modifier.background(scheme.primary)
+                    else -> Modifier.border(2.dp, disabled, NionShape)
+                }
+            )
+            .clickable(enabled = running || canSend, onClick = if (running) onStop else onSend),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            if (running) LucideIcons.Square else LucideIcons.ArrowUp,
+            contentDescription = if (running) "停止" else "发送",
+            tint = when {
+                running -> scheme.primary
+                canSend -> scheme.onPrimary
+                else -> disabled
+            },
+            modifier = Modifier.size(if (running) 14.dp else 18.dp),
+        )
     }
 }
 
@@ -2379,8 +2426,33 @@ private fun ChatContent(
     //   - 用户滑回底部 → 下一个 token 到达时恢复跟随
     // canScrollForward == false 表示已滚到最底部（没有更多内容可向下滚）
     val isUserAtBottom = !listState.canScrollForward
+
+    // 贴底：停在底部时，列表视口变矮（键盘弹出、输入框长高）或新增了条目（工具状态、
+    // 伙伴消息）都继续贴着底部，和流式气泡一样跟着走；用户往上翻着看历史时不动。
+    // 用上一帧的「是否在底部」判断，因为变化发生的那一帧 canScrollForward 已经变成 true 了。
+    LaunchedEffect(listState) {
+        var lastHeight = -1
+        var lastCount = -1
+        var lastAtBottom = true
+        snapshotFlow {
+            val info = listState.layoutInfo
+            Triple(info.viewportSize.height, info.totalItemsCount, !listState.canScrollForward)
+        }.collect { (height, count, atBottom) ->
+            // 第一次只记基线，不动用户恢复出来的滚动位置
+            if (lastCount >= 0 && (height < lastHeight || count > lastCount) && lastAtBottom) {
+                listState.scrollToItem(count - 1)
+                lastAtBottom = true
+            } else {
+                lastAtBottom = atBottom
+            }
+            lastHeight = height
+            lastCount = count
+        }
+    }
     // 记录上一次 streamingText 是否为空，用于判断是否为流式输出"刚启动"
     val wasStreaming = remember { mutableStateOf(false) }
+    // 流式过程中是否在跟随底部；结束时据此决定要不要补一次滚底
+    val followingStream = remember { mutableStateOf(false) }
     val isStreaming = !streamingText.isNullOrEmpty()
 
     LaunchedEffect(streamingText, isVisible) {
@@ -2388,12 +2460,21 @@ private fun ChatContent(
             val justStarted = !wasStreaming.value
             wasStreaming.value = true
             // 流式刚启动时无条件滚底；之后只在用户处于底部时跟随
-            if (justStarted || isUserAtBottom) {
+            followingStream.value = justStarted || isUserAtBottom
+            if (followingStream.value) {
                 listState.scrollToItem(listState.layoutInfo.totalItemsCount - 1)
             }
         } else if (!isStreaming) {
-            // 流式结束，重置标记，下次开始时可以再次无条件滚底
+            // 流式结束：流式气泡换成正式消息（多出时间戳、表格重排）会变高，
+            // 跟随中的话等这一帧排版完再滚一次底，否则最后几行停在视口下面，
+            // 之后点输入框也因为「不在底部」不会把气泡顶上去
+            if (wasStreaming.value && followingStream.value && isVisible) {
+                withFrameNanos { }
+                listState.scrollToItem(listState.layoutInfo.totalItemsCount - 1)
+            }
+            // 重置标记，下次开始时可以再次无条件滚底
             wasStreaming.value = false
+            followingStream.value = false
         }
     }
 
@@ -2585,6 +2666,8 @@ private fun ChatContent(
             onInputTextChanged = { viewModel.inputText = it },
             onSendClick = { viewModel.sendMessage() },
             isLoading = viewModel.inputLocked,
+            isRunning = viewModel.isLoading && pendingAsk == null,
+            onStopClick = { viewModel.stopTurn() },
             ask = pendingAsk?.state,
             onAskSubmit = { viewModel.answerAsk(it) },
             pendingImageUris = viewModel.pendingImageUris,
@@ -2656,7 +2739,7 @@ private fun ToolMessageRow(message: ChatMessage, onClickTool: () -> Unit = {}) {
             .then(
                 // 未完成的工具消息可点击打开悬浮窗
                 if (!message.toolDone) {
-                    Modifier.clip(RoundedCornerShape(8.dp))
+                    Modifier.clip(NionShape)
                         .clickable { onClickTool() }
                 } else {
                     Modifier
@@ -2831,17 +2914,8 @@ private fun MessageBubble(
         MaterialTheme.colorScheme.onPrimary
     else
         MaterialTheme.colorScheme.onSurface
-    // 气泡圆角：选中时底部改为全圆角（操作栏在气泡内部），未选中时模仿微信尖角
-    val bubbleShape = if (isSelected) {
-        RoundedCornerShape(16.dp)
-    } else {
-        RoundedCornerShape(
-            topStart = 20.dp,
-            topEnd = 20.dp,
-            bottomStart = if (isUser) 20.dp else 4.dp,
-            bottomEnd = if (isUser) 4.dp else 20.dp,
-        )
-    }
+    // 气泡圆角：全 App 统一圆角，不再做微信式尖角
+    val bubbleShape = NionShape
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -2890,7 +2964,7 @@ private fun MessageBubble(
                                         contentDescription = "发送的图片",
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(RoundedCornerShape(8.dp)),
+                                            .clip(NionShape),
                                         contentScale = ContentScale.FillWidth,
                                     )
                                 }
@@ -2910,7 +2984,7 @@ private fun MessageBubble(
                                                     modifier = Modifier
                                                         .weight(1f)
                                                         .aspectRatio(1f)
-                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .clip(NionShape)
                                                         .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                                                 ) {
                                                     if (imageBitmap != null) {
@@ -3056,7 +3130,7 @@ private fun TableFullscreenOverlay(
         // 表格卡片容器：挂 sharedElement（morph 动画的目标），从气泡预览位置变形而来。
         // 用 Surface 提供圆角 + tonal elevation + 阴影，增强"浮于内容之上"的层次感
         Surface(
-            shape = RoundedCornerShape(16.dp),
+            shape = NionShape,
             color = MaterialTheme.colorScheme.surface,
             tonalElevation = 3.dp,
             shadowElevation = 8.dp,
@@ -3133,12 +3207,7 @@ private fun StreamingMessageBubble(
         horizontalAlignment = Alignment.Start,
     ) {
         Surface(
-            shape = RoundedCornerShape(
-                topStart = 20.dp,
-                topEnd = 20.dp,
-                bottomStart = 4.dp,
-                bottomEnd = 20.dp,
-            ),
+            shape = NionShape,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             tonalElevation = 1.dp,
         ) {
@@ -3291,7 +3360,7 @@ private fun ConversationItem(
             .background(
                 if (isActive) MaterialTheme.colorScheme.primaryContainer.copy(alpha = NionAlpha.BG_TAB_ACTIVE)
                 else MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = NionAlpha.TEXT_HINT),
-                shape = RoundedCornerShape(12.dp),
+                shape = NionShape,
             )
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -3484,7 +3553,7 @@ private fun ConfigItem(
             .background(
                 if (isActive) MaterialTheme.colorScheme.primaryContainer.copy(alpha = NionAlpha.BG_TAB_ACTIVE)
                 else MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = NionAlpha.TEXT_HINT),
-                shape = RoundedCornerShape(12.dp),
+                shape = NionShape,
             )
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -3632,7 +3701,7 @@ private fun PreferencesPanel(
             // "全部"标签
             val isAll = filterCategory == null
             Surface(
-                shape = RoundedCornerShape(16.dp),
+                shape = NionShape,
                 color = if (isAll) MaterialTheme.colorScheme.primary
                 else MaterialTheme.colorScheme.surfaceVariant,
                 modifier = Modifier.clickable(
@@ -3661,7 +3730,7 @@ private fun PreferencesPanel(
                         else -> NionColors.PrefOther
                     }
                     Surface(
-                        shape = RoundedCornerShape(16.dp),
+                        shape = NionShape,
                         color = if (isSelected) color
                         else MaterialTheme.colorScheme.surfaceVariant,
                         modifier = Modifier.clickable(
@@ -3830,7 +3899,7 @@ private fun MemoriesPanel(
             // "全部"标签
             val isAll = filterCategory == null
             Surface(
-                shape = RoundedCornerShape(16.dp),
+                shape = NionShape,
                 color = if (isAll) MaterialTheme.colorScheme.primary
                 else MaterialTheme.colorScheme.surfaceVariant,
                 modifier = Modifier.clickable(
@@ -3852,7 +3921,7 @@ private fun MemoriesPanel(
                 if (count > 0) {
                     val isSelected = filterCategory == key
                     Surface(
-                        shape = RoundedCornerShape(16.dp),
+                        shape = NionShape,
                         // 记忆分类标签选中色：有专属色用专属色，否则 fallback 到 secondary
                         color = if (isSelected) MemoryItemColors[key] ?: MaterialTheme.colorScheme.secondary
                         else MaterialTheme.colorScheme.surfaceVariant,
@@ -3969,7 +4038,7 @@ private fun MemoryItem(
     val color = MemoryItemColors[category] ?: NionColors.MemoryOther
 
     Surface(
-        shape = RoundedCornerShape(8.dp),
+        shape = NionShape,
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = NionAlpha.TEXT_SUBTITLE),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -3981,7 +4050,7 @@ private fun MemoryItem(
         ) {
             // 分类标签 —— 圆角小色块
             Surface(
-                shape = RoundedCornerShape(4.dp),
+                shape = NionShape,
                 color = color.copy(alpha = NionAlpha.BG_DECORATION),
                 modifier = Modifier.padding(end = 8.dp),
             ) {

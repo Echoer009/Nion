@@ -24,8 +24,6 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -72,6 +70,7 @@ import com.echonion.nion.ui.theme.NionTheme
 import com.echonion.nion.ui.theme.ThemePalette
 import uniffi.nion_core.StickerData
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 
 /**
  * 系统级悬浮窗 Service —— 在 App 退到后台时，通过 WindowManager 显示悬浮提醒卡片。
@@ -531,11 +530,11 @@ private fun FloatingReminderCard(
             }
             .shadow(
                 elevation = 6.dp,
-                shape = RoundedCornerShape(20.dp),
+                shape = NionShape,
                 ambientColor = cardColor.copy(alpha = 0.3f),
                 spotColor = cardColor.copy(alpha = 0.2f),
             ),
-        shape = RoundedCornerShape(20.dp),
+        shape = NionShape,
         color = cardColor,
     ) {
         Column(
@@ -551,7 +550,7 @@ private fun FloatingReminderCard(
             ) {
                 // 图标
                 Surface(
-                    shape = CircleShape,
+                    shape = NionShape,
                     color = accentColor.copy(alpha = 0.15f),
                     modifier = Modifier.size(36.dp),
                 ) {
@@ -588,10 +587,10 @@ private fun FloatingReminderCard(
                 Surface(
                     modifier = Modifier
                         .size(28.dp)
-                        .clip(CircleShape),
+                        .clip(NionShape),
                     // 使用强调色半透明背景，暗示"可操作"
                     color = accentColor.copy(alpha = 0.15f),
-                    shape = CircleShape,
+                    shape = NionShape,
                     onClick = onFocus,
                 ) {
                     Box(contentAlignment = Alignment.Center) {
@@ -608,9 +607,9 @@ private fun FloatingReminderCard(
                 Surface(
                     modifier = Modifier
                         .size(28.dp)
-                        .clip(CircleShape),
+                        .clip(NionShape),
                     color = onCardColor.copy(alpha = 0.15f),
-                    shape = CircleShape,
+                    shape = NionShape,
                     onClick = onDismiss,
                 ) {
                     Box(contentAlignment = Alignment.Center) {
@@ -642,7 +641,7 @@ private fun FloatingReminderCard(
                 listOf("5 分钟" to 5, "10 分钟" to 10, "30 分钟" to 30).forEach { (label, minutes) ->
                     Surface(
                         modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(10.dp),
+                        shape = NionShape,
                         color = onCardColor.copy(alpha = 0.12f),
                         onClick = { onSnooze(minutes) },
                     ) {
@@ -673,7 +672,7 @@ private fun FloatingReminderCard(
                 val ackLabel = labels.first.ifBlank { "知道了" }
                 Button(
                     onClick = onAcknowledge,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = NionShape,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = accentColor,
                         contentColor = MaterialTheme.colorScheme.onPrimary,
@@ -686,7 +685,7 @@ private fun FloatingReminderCard(
                 if (labels.third.isNotEmpty()) {
                     TextButton(
                         onClick = onDismiss,
-                        shape = RoundedCornerShape(12.dp),
+                        shape = NionShape,
                         modifier = Modifier.weight(1f),
                     ) {
                         Text(

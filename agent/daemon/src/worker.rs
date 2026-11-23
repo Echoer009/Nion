@@ -98,9 +98,11 @@ pub struct Worker {
     perm: Option<PendingPerm>,
     ask: Option<PendingAsk>,
     buf: Option<Buf>,
-    agent_block: Option<String>,
-    thought_block: Option<String>,
+    /// 正在往里追加的文字块：(类别, ACP messageId, 块 id)。按 ACP 的分段规则：messageId 变了、
+    /// 中间插进工具 / 计划、或换成另一类文字，都算新的一条消息，另开新块，轨迹才按发生顺序排。
+    open_block: Option<(EventKind, Option<String>, String)>,
     running: bool,
+    /// 这一轮最后一条回复消息的文字，交给伙伴当 summary。
     last_agent: String,
     fail_detail: Option<String>,
     /// toolCallId → 最近一次看到的标题。ACP 的 tool_call_update 常常只带 status，整块替换时要沿用之前的标题。
@@ -129,8 +131,7 @@ impl Worker {
             perm: None,
             ask: None,
             buf: None,
-            agent_block: None,
-            thought_block: None,
+            open_block: None,
             running: false,
             last_agent: String::new(),
             fail_detail: None,
@@ -213,8 +214,7 @@ impl Worker {
         self.turn_ask = ask_req;
         self.ensure_ready().await?;
         self.flush_buf();
-        self.agent_block = None;
-        self.thought_block = None;
+        self.open_block = None;
         let block = self.new_block("u");
         self.event(EventKind::User, block, BlockOp::Set, Some(text.clone()), None, None, None);
         self.running = true;
@@ -469,15 +469,17 @@ impl Worker {
         let Some(params) = params else { return };
         let Some(update) = params.get("update") else { return };
         let kind = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
+        // ACP 可选的 messageId：同一个 id 的碎片属于同一条消息，id 变了就是新消息
+        let message_id = update.get("messageId").and_then(Value::as_str).map(str::to_string);
         match kind {
             "agent_message_chunk" => {
                 if let Some(text) = content_text(update.get("content")) {
-                    self.push_chunk(EventKind::Agent, text);
+                    self.push_chunk(EventKind::Agent, message_id, text);
                 }
             }
             "agent_thought_chunk" => {
                 if let Some(text) = content_text(update.get("content")) {
-                    self.push_chunk(EventKind::Thought, text);
+                    self.push_chunk(EventKind::Thought, message_id, text);
                 }
             }
             "tool_call" | "tool_call_update" => self.on_tool(update),
@@ -489,7 +491,7 @@ impl Worker {
 
     /// 工具调用块：用 `toolCallId` 作为块 id，整块替换。
     fn on_tool(&mut self, update: &Value) {
-        self.flush_buf();
+        self.close_text_block();
         let call_id = update.get("toolCallId").and_then(Value::as_str).unwrap_or("unknown");
         let title = match update.get("title").and_then(Value::as_str) {
             Some(t) => {
@@ -520,7 +522,7 @@ impl Worker {
 
     /// 计划块：整块替换。
     fn on_plan(&mut self, update: &Value) {
-        self.flush_buf();
+        self.close_text_block();
         let entries = update
             .get("entries")
             .and_then(Value::as_array)
@@ -637,14 +639,14 @@ impl Worker {
     }
 
     /// 追加一条流式碎片（同一块攒起来，到点或到 4 KB 才发）。
-    fn push_chunk(&mut self, kind: EventKind, text: String) {
+    fn push_chunk(&mut self, kind: EventKind, message_id: Option<String>, text: String) {
         if text.is_empty() {
             return;
         }
+        let block = self.block_for(kind, message_id);
         if kind == EventKind::Agent {
             self.last_agent.push_str(&text);
         }
-        let block = self.block_for(kind);
         let same = matches!(&self.buf, Some(b) if b.kind == kind && b.block == block);
         if same {
             if let Some(buf) = self.buf.as_mut() {
@@ -659,21 +661,26 @@ impl Worker {
         }
     }
 
-    /// 取（必要时新建）某一类流式块的块 id。
-    fn block_for(&mut self, kind: EventKind) -> String {
-        let (existing, prefix) = match kind {
-            EventKind::Thought => (self.thought_block.clone(), "r"),
-            _ => (self.agent_block.clone(), "a"),
-        };
-        if let Some(block) = existing {
-            return block;
+    /// 这片文字该进哪个块：和开着的块同类且 messageId 相同（都没带也算相同）就接着写，
+    /// 否则按 ACP 规则视为新消息、开新块。新开回复块时 summary 重新计起，只留最后一条回复。
+    fn block_for(&mut self, kind: EventKind, message_id: Option<String>) -> String {
+        if let Some((open_kind, open_id, block)) = &self.open_block {
+            if *open_kind == kind && *open_id == message_id {
+                return block.clone();
+            }
         }
-        let block = self.new_block(prefix);
-        match kind {
-            EventKind::Thought => self.thought_block = Some(block.clone()),
-            _ => self.agent_block = Some(block.clone()),
+        let block = self.new_block(if kind == EventKind::Thought { "r" } else { "a" });
+        if kind == EventKind::Agent {
+            self.last_agent.clear();
         }
+        self.open_block = Some((kind, message_id, block.clone()));
         block
+    }
+
+    /// 收口当前文字块（中间插进工具 / 计划）：攒着的碎片先发出去，之后的文字另开新块。
+    fn close_text_block(&mut self) {
+        self.flush_buf();
+        self.open_block = None;
     }
 
     /// 冲刷合并缓冲，发一个 append 事件。
@@ -1068,6 +1075,34 @@ mod tests {
         assert_eq!(plan[0]["block"], "plan");
         assert_eq!(plan[0]["entries"].as_array().unwrap().len(), 2);
         assert_eq!(plan[0]["entries"][1]["content"], "改代码");
+    }
+
+    /// 轨迹按 ACP 分段：工具之后的文字、换了 messageId 的文字都要另起一块，
+    /// 块按出现先后排成「文字 → 工具 → 文字 → 甲 → 乙」；summary 只取最后一条回复。
+    #[tokio::test]
+    async fn text_after_tool_or_new_message_id_opens_new_block() {
+        let f = start("segments").await;
+        f.send(WorkerCmd::Send("看看".into()));
+        let msgs = wait_until(&f.store, "idle", |m| has_state(m, "idle")).await;
+
+        // 同一块可能分几次 append：按块首次出现的顺序把文字拼回去
+        let mut order: Vec<(String, String)> = Vec::new();
+        for m in msgs.iter().filter(|m| m["type"] == "worker.event" && m["kind"] != "user" && m["kind"] != "turn_end") {
+            let block = m["block"].as_str().unwrap().to_string();
+            let text = m["text"].as_str().or(m["title"].as_str()).unwrap_or("").to_string();
+            match order.iter_mut().find(|(b, _)| *b == block) {
+                Some((_, t)) => t.push_str(&text),
+                None => order.push((block, text)),
+            }
+        }
+        let texts: Vec<&str> = order.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(texts, vec!["我先看看", "读文件", "看完了", "甲甲续", "乙"], "{msgs:#?}");
+
+        let idle = msgs
+            .iter()
+            .find(|m| m["type"] == "worker.state" && m["state"] == "idle")
+            .unwrap();
+        assert_eq!(idle["summary"], "乙");
     }
 
     /// 正在跑一轮时收到的话要排队，本轮结束后立刻发出去。

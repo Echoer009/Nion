@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -52,6 +51,7 @@ import com.echonion.nion.ui.task.toUi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 
 /**
  * 全局笔记搜索页面 —— 搜索所有笔记型清单中的笔记。
@@ -131,7 +131,7 @@ fun NoteSearchScreen(
                                 }
                             }
                         },
-                        shape = RoundedCornerShape(14.dp),
+                        shape = NionShape,
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = MaterialTheme.colorScheme.primary,
                             unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
@@ -247,7 +247,7 @@ private fun NoteSearchResultCard(
     val highlightBg = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
 
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = NionShape,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         modifier = Modifier
             .fillMaxWidth()

@@ -58,6 +58,8 @@ import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.ui.graphics.Color
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionRadius
+import com.echonion.nion.ui.theme.NionShape
 
 /**
  * 统计周期配置 —— 用于 Tab 切换的数据模型。
@@ -109,7 +111,7 @@ fun FocusStatsPanel(
             state = rememberDraggableState { delta -> onSidebarDrag(delta) },
             onDragStopped = { onSidebarDragStopped() },
         ),
-        shape = RoundedCornerShape(topEnd = 20.dp, bottomEnd = 20.dp),
+        shape = RoundedCornerShape(topEnd = NionRadius, bottomEnd = NionRadius),
         color = MaterialTheme.colorScheme.surfaceContainer,
         tonalElevation = 2.dp,
     ) {
@@ -306,7 +308,7 @@ private fun PeriodTabRow(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(NionShape)
             // 记录总宽度，用于后续计算
             .onSizeChanged { tabRowWidthPx = it.width },
     ) {
@@ -320,7 +322,7 @@ private fun PeriodTabRow(
                     .padding(bottom = 4.dp)
                     .width(indicatorWidthDp)
                     .height(3.dp)
-                    .clip(RoundedCornerShape(1.5.dp))
+                    .clip(NionShape)
                     .background(MaterialTheme.colorScheme.primary),
             )
         }
@@ -374,7 +376,7 @@ private fun SummaryCard(
     periodLabel: String,
 ) {
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = NionShape,
         // 统计摘要卡片使用 secondaryContainer（信息性）
         color = MaterialTheme.colorScheme.secondaryContainer,
         modifier = Modifier.fillMaxWidth(),
@@ -458,14 +460,14 @@ private fun DailyBarRow(
             modifier = Modifier
                 .weight(1f)
                 .height(20.dp)
-                .clip(RoundedCornerShape(6.dp))
+                .clip(NionShape)
                 .background(MaterialTheme.colorScheme.surfaceContainerHighest),
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth(fraction)
                     .fillMaxHeight()
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(NionShape)
                     .background(
                         // 今日柱状图使用 primary，历史柱状图使用 tertiary（装饰性区分）
                         if (isToday) MaterialTheme.colorScheme.primary
@@ -523,14 +525,14 @@ private fun TaskBarRow(
             modifier = Modifier
                 .fillMaxWidth(0.35f)
                 .height(14.dp)
-                .clip(RoundedCornerShape(4.dp))
+                .clip(NionShape)
                 .background(MaterialTheme.colorScheme.surfaceContainerHighest),
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth(fraction)
                     .fillMaxHeight()
-                    .clip(RoundedCornerShape(4.dp))
+                    .clip(NionShape)
                     .background(MaterialTheme.colorScheme.tertiary),
             )
         }

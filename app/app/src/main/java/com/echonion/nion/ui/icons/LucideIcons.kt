@@ -265,6 +265,9 @@ val File: ImageVector by lazy { buildLucide("File", listOf("M6,22a2,2 0 0,1 -2,-
 /** lucide:send */
 val Send: ImageVector by lazy { buildLucide("Send", listOf("M14.536,21.686a0.5,0.5 0 0,0 0.937,-0.024l6.5,-19a0.496,0.496 0 0,0 -0.635,-0.635l-19,6.5a0.5,0.5 0 0,0 -0.024,0.937l7.93,3.18a2,2 0 0,1 1.112,1.11Z", "m21.854,2.147l-10.94,10.939")) }
 
+/** lucide:arrow-up（伙伴输入框的发送按钮） */
+val ArrowUp: ImageVector by lazy { buildLucide("ArrowUp", listOf("m5,12l7,-7l7,7", "M12,19V5")) }
+
 /** lucide:external-link */
 val ExternalLink: ImageVector by lazy { buildLucide("ExternalLink", listOf("M15,3h6v6", "M10,14L21,3", "M18,13v6a2,2 0 0,1 -2,2H5a2,2 0 0,1 -2,-2V8a2,2 0 0,1 2,-2h6")) }
 

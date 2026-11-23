@@ -139,6 +139,8 @@ async fn run_daemon() -> Result<()> {
     if let Err(e) = hub.restore().await {
         eprintln!("[daemon] 恢复上次的 Worker 失败：{e:#}");
     }
+    // 装上 / 卸掉 agent 不用重启 daemon，手机上的列表一分钟内跟着变
+    tokio::spawn(hub.clone().watch_agents());
 
     relay::run(ctx, hub, wake_rx).await
 }

@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -53,6 +52,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionRadius
 
 /**
  * 扁平任务行 —— 根据 depth 分发到主任务行或子任务行。
@@ -225,7 +225,7 @@ private fun MainTaskRow(
 ) {
     // 分组最后一行用 medium 圆角，否则仅顶部圆角（底部与子任务相连）
     val shape = if (isGroupLast) MaterialTheme.shapes.medium
-        else RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp, bottomStart = 0.dp, bottomEnd = 0.dp)
+        else RoundedCornerShape(topStart = NionRadius, topEnd = NionRadius, bottomStart = 0.dp, bottomEnd = 0.dp)
 
     val borderColor = MaterialTheme.colorScheme.primary
     val borderWidth = with(LocalDensity.current) { 2.dp.toPx() }
@@ -411,7 +411,7 @@ private fun SubTaskRow(
     val burstDraw = if (playCompletionAnim) burstProgress.value else 0f
 
     val shape = if (item.isGroupLast)
-        RoundedCornerShape(bottomStart = 12.dp, bottomEnd = 12.dp)
+        RoundedCornerShape(bottomStart = NionRadius, bottomEnd = NionRadius)
     else
         RoundedCornerShape(0.dp)
 

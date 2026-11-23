@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.Icon
@@ -50,6 +49,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.ui.graphics.Color
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 
 /**
  * 笔记型清单主界面 —— 显示笔记列表，支持搜索过滤和新建笔记。
@@ -134,7 +134,7 @@ fun NotebookContent(
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 4.dp),
                 placeholder = { Text("搜索笔记...") },
-                shape = RoundedCornerShape(14.dp),
+                shape = NionShape,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = MaterialTheme.colorScheme.primary,
                     unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
@@ -199,7 +199,7 @@ fun NotebookContent(
                     defaultElevation = 0.dp,
                     hoveredElevation = 0.dp,
                 ),
-                shape = RoundedCornerShape(16.dp),
+                shape = NionShape,
             ) {
                 Text("+", style = MaterialTheme.typography.headlineMedium)
             }
@@ -224,7 +224,7 @@ private fun NoteCard(
     }
 
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = NionShape,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         modifier = Modifier
             .fillMaxWidth()

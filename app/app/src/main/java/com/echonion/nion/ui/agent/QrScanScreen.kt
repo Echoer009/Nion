@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -47,6 +46,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.echonion.nion.agent.QrAnalyzer
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 import java.util.concurrent.Executors
 
 /**
@@ -89,7 +89,7 @@ fun QrScanScreen(onResult: (String) -> Unit, onBack: () -> Unit) {
                 Box(
                     Modifier
                         .size(240.dp)
-                        .border(3.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(24.dp)),
+                        .border(3.dp, MaterialTheme.colorScheme.primary, NionShape),
                 )
                 Text(
                     "对准电脑屏幕上的二维码",
@@ -107,7 +107,7 @@ fun QrScanScreen(onResult: (String) -> Unit, onBack: () -> Unit) {
                         modifier = Modifier.height(120.dp),
                     )
                     Spacer(Modifier.height(16.dp))
-                    Button(onClick = { launcher.launch(Manifest.permission.CAMERA) }, shape = RoundedCornerShape(14.dp)) {
+                    Button(onClick = { launcher.launch(Manifest.permission.CAMERA) }, shape = NionShape) {
                         Text("允许使用相机", fontWeight = FontWeight.SemiBold)
                     }
                 }

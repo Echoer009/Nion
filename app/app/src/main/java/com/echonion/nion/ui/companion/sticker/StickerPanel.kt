@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -46,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import com.echonion.nion.ui.companion.CompanionViewModel
 import uniffi.nion_core.StickerData
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 
 /**
  * 表情包管理面板 —— 独立面板，用于添加、查看和删除表情包。
@@ -194,7 +194,7 @@ private fun StickerItem(
     }
 
     Surface(
-        shape = RoundedCornerShape(8.dp),
+        shape = NionShape,
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = NionAlpha.OVERLAY_MEDIUM),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -208,7 +208,7 @@ private fun StickerItem(
             Box(
                 modifier = Modifier
                     .size(40.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(NionShape)
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                 contentAlignment = Alignment.Center,
             ) {
@@ -319,7 +319,7 @@ private fun AddStickerDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(100.dp)
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(NionShape)
                         .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = NionAlpha.BG_SUBTLE))
                         .clickable {
                             imagePicker.launch(

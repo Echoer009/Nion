@@ -107,6 +107,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionRadius
+import com.echonion.nion.ui.theme.NionShape
 
 /**
  * 设置页面 —— 应用配置中心。
@@ -615,7 +617,7 @@ private fun ServerAddressCard(hub: AgentHubApi) {
     editing?.let { value ->
         AlertDialog(
             onDismissRequest = { editing = null },
-            shape = RoundedCornerShape(24.dp),
+            shape = NionShape,
             title = { Text("Agent 服务器", fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -632,7 +634,7 @@ private fun ServerAddressCard(hub: AgentHubApi) {
                         if (url != serverUrl) scope.launch { hub.setServerUrl(url) }
                     },
                     enabled = value.trim().startsWith("http"),
-                    shape = RoundedCornerShape(10.dp),
+                    shape = NionShape,
                 ) { Text("保存", fontWeight = FontWeight.SemiBold) }
             },
             dismissButton = { TextButton(onClick = { editing = null }) { Text("取消") } },
@@ -1073,7 +1075,7 @@ private fun LocationSearchArea(
             },
             singleLine = true,
             textStyle = MaterialTheme.typography.bodyMedium,
-            shape = RoundedCornerShape(12.dp),
+            shape = NionShape,
         )
 
         AnimatedVisibility(
@@ -1091,7 +1093,7 @@ private fun LocationSearchArea(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 4.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(NionShape)
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh),
             ) {
                 searchResults.forEachIndexed { index, city ->
@@ -1305,7 +1307,7 @@ private fun ColorSwatchPreview(
     size: androidx.compose.ui.unit.Dp,
 ) {
     Surface(
-        shape = RoundedCornerShape(8.dp),
+        shape = NionShape,
         color = MaterialTheme.colorScheme.surface,
         modifier = Modifier.size(size),
         border = androidx.compose.foundation.BorderStroke(
@@ -1316,13 +1318,13 @@ private fun ColorSwatchPreview(
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .clip(RoundedCornerShape(8.dp)),
+                .clip(NionShape),
         ) {
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxSize()
-                    .clip(RoundedCornerShape(topStart = 8.dp, bottomStart = 8.dp))
+                    .clip(RoundedCornerShape(topStart = NionRadius, bottomStart = NionRadius))
                     .background(primary),
             )
             Box(
@@ -1335,7 +1337,7 @@ private fun ColorSwatchPreview(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxSize()
-                    .clip(RoundedCornerShape(topEnd = 8.dp, bottomEnd = 8.dp))
+                    .clip(RoundedCornerShape(topEnd = NionRadius, bottomEnd = NionRadius))
                     .background(tertiary),
             )
         }
@@ -1360,7 +1362,7 @@ private fun PresetThemeItem(
     Surface(
         onClick = onClick,
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(10.dp),
+        shape = NionShape,
         // 选中主题使用 secondaryContainer 背景
         color = if (isSelected) {
             MaterialTheme.colorScheme.secondaryContainer.copy(alpha = NionAlpha.BG_TAB_ACTIVE)
@@ -1464,7 +1466,7 @@ private fun CustomThemeItem(
             if (!isEditing) onSelect()
         },
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(10.dp),
+        shape = NionShape,
         // 活跃自定义主题使用 secondaryContainer 背景
         color = if (isActive) {
             MaterialTheme.colorScheme.secondaryContainer.copy(alpha = NionAlpha.BG_TAB_ACTIVE)
@@ -1667,7 +1669,7 @@ private fun LocationCard(
                     )
                     .background(
                         MaterialTheme.colorScheme.surfaceContainerLowest,
-                        RoundedCornerShape(16.dp),
+                        NionShape,
                     ),
             ) {
                 Column(

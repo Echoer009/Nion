@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -55,6 +54,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 
 /**
  * API 配置引导页 —— 当用户尚未配置 API key 时显示，也可用于编辑已保存的配置。
@@ -193,7 +193,7 @@ fun ApiProviderSetup(
                     keyboardType = KeyboardType.Uri,
                     imeAction = ImeAction.Next,
                 ),
-                shape = RoundedCornerShape(12.dp),
+                shape = NionShape,
             )
         }
 
@@ -308,7 +308,7 @@ private fun ProviderSelectorCard(
     val selectedProvider = builtInProviders[selectedProviderIndex]
 
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = NionShape,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -316,7 +316,7 @@ private fun ProviderSelectorCard(
             modifier = Modifier
                 .fillMaxWidth()
                 // clip 裁剪动画溢出，保持圆角
-                .clip(RoundedCornerShape(16.dp)),
+                .clip(NionShape),
         ) {
             // 头部：展示当前选中的 provider，点击展开/收起
             Row(
@@ -464,7 +464,7 @@ private fun ApiKeyInputField(
         keyboardActions = KeyboardActions(
             onDone = { focusManager.clearFocus() },
         ),
-        shape = RoundedCornerShape(12.dp),
+        shape = NionShape,
         colors = OutlinedTextFieldDefaults.colors(),
     )
 }
@@ -542,14 +542,14 @@ private fun ModelSelectorCard(
     onDropdownToggle: () -> Unit,
 ) {
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = NionShape,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp)),
+                .clip(NionShape),
         ) {
             // 头部：当前选中的模型名 + 展开/收起箭头
             Row(
@@ -653,7 +653,7 @@ private fun CustomModelInputField(
         keyboardActions = KeyboardActions(
             onDone = { focusManager.clearFocus() },
         ),
-        shape = RoundedCornerShape(12.dp),
+        shape = NionShape,
     )
 }
 
@@ -678,7 +678,7 @@ private fun SaveConfigButton(
             .fillMaxWidth()
             .height(50.dp),
         enabled = enabled,
-        shape = RoundedCornerShape(14.dp),
+        shape = NionShape,
         colors = ButtonDefaults.buttonColors(),
     ) {
         Text(

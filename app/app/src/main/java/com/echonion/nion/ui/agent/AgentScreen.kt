@@ -30,7 +30,6 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
@@ -65,6 +64,7 @@ import com.echonion.nion.agent.WorkerOrigin
 import com.echonion.nion.agent.WorkerState
 import com.echonion.nion.ui.components.SectionHeader
 import com.echonion.nion.ui.icons.LucideIcons
+import com.echonion.nion.ui.theme.NionShape
 import com.echonion.nion.ui.notebook.stripMarkdown
 import com.echonion.nion.ui.theme.NionAlpha
 import kotlinx.coroutines.launch
@@ -273,7 +273,7 @@ fun AgentScreen(
                                     defaultElevation = 0.dp,
                                     hoveredElevation = 0.dp,
                                 ),
-                                shape = RoundedCornerShape(16.dp),
+                                shape = NionShape,
                             ) { Icon(LucideIcons.Plus, contentDescription = "新建 Worker") }
                         }
                     },
