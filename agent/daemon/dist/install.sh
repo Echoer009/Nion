@@ -4,13 +4,13 @@
 #   curl -fsSL https://echonion.org/pc/install.sh | sh
 #
 # 可选环境变量：
-#   NION_RELAY           自部署服务器地址（默认 https://echonion.org/agent）
-#   NION_DAEMON_VERSION  指定版本，例如 1.0.0（默认最新）
+#   NION_RELAY  自部署服务器地址（默认 https://echonion.org/agent）
 #
-# 做的事：下载对应平台的二进制 → 放到 ~/.nion-daemon/bin → 注册开机自启并启动 → 没配对就显示二维码。
+# 做的事：从 echonion 下载对应平台的二进制 → 放到 ~/.nion-daemon/bin → 注册开机自启并启动 → 没配对就显示二维码。
 set -eu
 
-REPO="Echoer009/Nion"
+# 安装包放在 echonion 上（国内访问 GitHub 太慢），由 agent/auth/deploy/publish-daemon.sh 上传
+FILES_URL="https://echonion.org/pc/files"
 BIN_DIR="$HOME/.nion-daemon/bin"
 
 # 打印错误并退出。
@@ -34,27 +34,13 @@ asset_name() {
     printf 'nion-daemon-%s-%s' "$os" "$arch"
 }
 
-# 找到要装的 daemon 发布 tag（daemon-vX.Y.Z）。
-release_tag() {
-    if [ -n "${NION_DAEMON_VERSION:-}" ]; then
-        printf 'daemon-v%s' "$NION_DAEMON_VERSION"
-        return
-    fi
-    tag=$(curl -fsSL "https://api.github.com/repos/$REPO/releases?per_page=50" |
-        grep -o '"tag_name": *"daemon-v[^"]*"' | head -n 1 | sed 's/.*"\(daemon-v[^"]*\)"/\1/')
-    [ -n "$tag" ] || die "没找到 nion-daemon 的发布版本（GitHub 访问不了时可以稍后重试）"
-    printf '%s' "$tag"
-}
-
 # 下载、校验并原子替换二进制。
 download() {
     asset=$1
-    tag=$2
-    base="https://github.com/$REPO/releases/download/$tag"
     tmp=$(mktemp -d)
-    printf '下载 %s（%s）…\n' "$asset" "$tag"
-    curl -fL --progress-bar -o "$tmp/$asset" "$base/$asset" || die "下载失败：$base/$asset"
-    curl -fsSL -o "$tmp/SHA256SUMS" "$base/SHA256SUMS" || die "下载校验文件失败"
+    printf '下载 %s…\n' "$asset"
+    curl -fL --progress-bar -o "$tmp/$asset" "$FILES_URL/$asset" || die "下载失败：$FILES_URL/$asset"
+    curl -fsSL -o "$tmp/SHA256SUMS" "$FILES_URL/SHA256SUMS" || die "下载校验文件失败"
     expected=$(grep " $asset\$" "$tmp/SHA256SUMS" | cut -d ' ' -f 1)
     if command -v sha256sum >/dev/null 2>&1; then
         actual=$(sha256sum "$tmp/$asset" | cut -d ' ' -f 1)
@@ -83,8 +69,7 @@ link_path() {
 
 main() {
     asset=$(asset_name)
-    tag=$(release_tag)
-    download "$asset" "$tag"
+    download "$asset"
     link_path
     if [ -n "${NION_RELAY:-}" ]; then
         "$BIN_DIR/nion-daemon" install --relay "$NION_RELAY"

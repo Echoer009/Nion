@@ -8,6 +8,9 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    volumes:
+      # 电脑端安装包，publish-daemon.sh 直接写到宿主机这个目录
+      - ./files:/app/files:ro
     networks:
       bot:
         aliases:

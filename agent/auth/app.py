@@ -84,6 +84,8 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 STATIC_DIR = Path(__file__).parent / "static"
 DIST_DIR = Path(os.environ.get("NION_AUTH_DIST_DIR", str(Path(__file__).parent / "dist")))
+# 电脑端安装包目录（生产由 compose 挂载 /root/nion-auth/files）
+FILES_DIR = Path(os.environ.get("NION_AUTH_FILES_DIR", str(Path(__file__).parent / "files")))
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -645,17 +647,21 @@ async def pc_page():
 
 @app.get("/pc/download/{os_name}")
 async def pc_download(os_name: str):
-    """双击安装包：跳到 GitHub 上最新 daemon 发布里对应的文件（latest/download 不认我们的 tag 前缀，所以查一次 API）。"""
+    """双击安装包：跳到 echonion 上放的那份（国内访问 GitHub 太慢）。"""
     asset = {"windows": "Nion-Windows.exe", "macos": "Nion-macOS.zip"}.get(os_name)
-    if asset is None:
-        return Response(status_code=404)
-    async with httpx.AsyncClient(timeout=10) as http:
-        r = await http.get("https://api.github.com/repos/Echoer009/Nion/releases?per_page=50",
-                           headers={"User-Agent": "nion-auth"})
-    tag = next((rel["tag_name"] for rel in r.json() if rel["tag_name"].startswith("daemon-v")), None)
-    if tag is None:
+    if asset is None or not (FILES_DIR / asset).is_file():
         return page("还没有发布", "<h1>还没有发布</h1><p>电脑端还没有发布版本，请稍后再来。</p>", 404)
-    return RedirectResponse(f"https://github.com/Echoer009/Nion/releases/download/{tag}/{asset}", status_code=302)
+    return RedirectResponse(f"/pc/files/{asset}", status_code=302)
+
+
+@app.get("/pc/files/{name}")
+async def pc_file(name: str):
+    """电脑端安装包与 SHA256SUMS（publish-daemon.sh 上传到挂载目录）。"""
+    path = FILES_DIR / name
+    if path.parent != FILES_DIR or not path.is_file():
+        return Response(status_code=404)
+    # 带文件名下载；不缓存，重新发布后立刻拿到新版
+    return FileResponse(path, filename=name, headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/pc/{name}")

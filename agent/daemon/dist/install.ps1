@@ -3,18 +3,18 @@
 #   irm https://echonion.org/pc/install.ps1 | iex
 #
 # 可选环境变量：
-#   $env:NION_RELAY           自部署服务器地址（默认 https://echonion.org/agent）
-#   $env:NION_DAEMON_VERSION  指定版本，例如 1.0.0（默认最新）
+#   $env:NION_RELAY  自部署服务器地址（默认 https://echonion.org/agent）
 #
-# 做的事：下载二进制 → 放到 %LOCALAPPDATA%\Nion\bin → 加进用户 PATH → 注册开机自启并启动 → 没配对就显示二维码。
+# 做的事：从 echonion 下载二进制 → 放到 %LOCALAPPDATA%\Nion\bin → 加进用户 PATH → 注册开机自启并启动 → 没配对就显示二维码。
 # 兼容 Windows PowerShell 5.1 与 PowerShell 7。
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-# PowerShell 5.1 默认不开 TLS 1.2，GitHub 会拒绝连接
+# PowerShell 5.1 默认不开 TLS 1.2，HTTPS 会连不上
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-$Repo = 'Echoer009/Nion'
+# 安装包放在 echonion 上（国内访问 GitHub 太慢），由 agent/auth/deploy/publish-daemon.sh 上传
+$FilesUrl = 'https://echonion.org/pc/files'
 $BinDir = Join-Path $env:LOCALAPPDATA 'Nion\bin'
 $Exe = Join-Path $BinDir 'nion-daemon.exe'
 
@@ -29,21 +29,12 @@ function Get-AssetName {
     'nion-daemon-windows-x64.exe'
 }
 
-# 找到要装的 daemon 发布 tag（daemon-vX.Y.Z）。
-function Get-ReleaseTag {
-    if ($env:NION_DAEMON_VERSION) { return "daemon-v$($env:NION_DAEMON_VERSION)" }
-    $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=50" -Headers @{ 'User-Agent' = 'nion-install' }
-    $tag = ($releases | Where-Object { $_.tag_name -like 'daemon-v*' } | Select-Object -First 1).tag_name
-    if (-not $tag) { Fail '没找到 nion-daemon 的发布版本（GitHub 访问不了时可以稍后重试）' }
-    $tag
-}
-
 # 下载并校验二进制，替换前先停掉正在运行的旧版本（Windows 不能覆盖运行中的 exe）。
-function Install-Binary($Asset, $Tag) {
-    $base = "https://github.com/$Repo/releases/download/$Tag"
+function Install-Binary($Asset) {
+    $base = $FilesUrl
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("nion-" + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp | Out-Null
-    Write-Host "下载 $Asset（$Tag）…"
+    Write-Host "下载 $Asset…"
     Invoke-WebRequest -Uri "$base/$Asset" -OutFile (Join-Path $tmp $Asset) -UseBasicParsing
     Invoke-WebRequest -Uri "$base/SHA256SUMS" -OutFile (Join-Path $tmp 'SHA256SUMS') -UseBasicParsing
     $line = Get-Content (Join-Path $tmp 'SHA256SUMS') | Where-Object { $_ -match " $([regex]::Escape($Asset))$" }
@@ -72,8 +63,7 @@ function Add-ToPath {
 # 安装入口。
 function Install-Nion {
     $asset = Get-AssetName
-    $tag = Get-ReleaseTag
-    Install-Binary $asset $tag
+    Install-Binary $asset
     Add-ToPath
     if ($env:NION_RELAY) {
         & $Exe install --relay $env:NION_RELAY

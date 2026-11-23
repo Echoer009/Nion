@@ -41,7 +41,7 @@ function pick() {
     return { os: "windows", label: "下载 Nion（Windows）", note: "如果弹出「Windows 已保护你的电脑」，点「更多信息」→「仍要运行」。" };
   }
   if (/Macintosh|Mac OS X/i.test(ua)) {
-    return { os: "macos", label: "下载 Nion（macOS）", note: "解压后双击 Nion。第一次被拦住时，右键 Nion →「打开」。" };
+    return { os: "macos", label: "下载 Nion（macOS）", note: "解压后双击 Nion。被拦住时去「系统设置 → 隐私与安全性」点「仍要打开」。" };
   }
   return null;
 }
