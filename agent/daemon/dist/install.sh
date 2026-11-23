@@ -76,8 +76,9 @@ main() {
     else
         "$BIN_DIR/nion-daemon" install
     fi
-    # 从管道运行时 stdin 是脚本本身，把终端接回来，二维码页面和 Ctrl-C 才正常
-    if [ -r /dev/tty ]; then
+    # 从管道运行时 stdin 是脚本本身，把终端接回来，二维码页面和 Ctrl-C 才正常；
+    # 没有终端（ssh 不带 tty、CI）时 /dev/tty 存在但打不开，要真打开试一次
+    if (exec </dev/tty) 2>/dev/null; then
         "$BIN_DIR/nion-daemon" pair --if-unpaired </dev/tty
     else
         "$BIN_DIR/nion-daemon" pair --if-unpaired

@@ -22,3 +22,7 @@
 #     "-C", "link-arg=-Wl,-z,max-page-size=16384",
 #     "-C", "link-arg=-Wl,-z,common-page-size=16384",
 # ]
+
+# ── nion-daemon Windows 版：静态链 C 运行时，没装 VC++ 运行库的电脑也能双击运行 ──
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
