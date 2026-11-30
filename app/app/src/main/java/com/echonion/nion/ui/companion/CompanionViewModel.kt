@@ -863,6 +863,12 @@ class CompanionViewModel(
                         try {
                             core.setSetting(key, PromptDefaults.ALL_DEFAULTS[key]!!)
                         } catch (_: Exception) {}
+                    } else if (key == PromptDefaults.KEY_PERSONA) {
+                        // 没改过的通用人设升级到带「禁止 emoji」的新默认
+                        PromptDefaults.upgradeStoredPersona(value)?.let { upgraded ->
+                            core.setSetting(key, upgraded)
+                            withContext(Dispatchers.Main) { promptPersona = upgraded }
+                        }
                     }
                 }
             }

@@ -115,6 +115,8 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.flow.collectLatest
+import androidx.compose.ui.layout.onSizeChanged
 import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -188,6 +190,11 @@ private fun Modifier.controlsEnter(progress: () -> Float): Modifier = graphicsLa
 
 /** 迷你播放条常态的顶部圆角（morph 中线性过渡到 0） */
 private val MiniBarTopCornerRadius = 16.dp
+
+/** 播放页 pager 的「这次落定是不是用户亲手滑出来的」标记（普通字段，不触发重组）。 */
+private class PagerGesture {
+    var userSwiped = false
+}
 
 /**
  * morph 容器背景的底边外延量（米色线根因之一）：过渡中共享元素在 overlay 里以
@@ -2901,6 +2908,58 @@ private fun MiniPlayerBar(
                     }
                 },
         )
+        MiniPlayerContent(
+            vm = vm,
+            track = track,
+            onExpand = onExpand,
+            // 过渡期间整行抬进共享 overlay（zIndex 高于 morph 矩形与飞行封面）：
+            // 条内容不被矩形瞬间盖掉，随 barContentAlpha 平滑淡出；
+            // 常态（无过渡）原位渲染，视觉不变。alpha 放在 renderIn 内侧，
+            // 确保被录进 overlay 图层
+            rowModifier = with(sharedTransitionScope) {
+                Modifier.renderInSharedTransitionScopeOverlay(zIndexInOverlay = 1f)
+            }.graphicsLayer { alpha = barContentAlpha },
+            // 封面缩略图入场按来源选择是否参与配对；收起统一接住当前大封面，
+            // key 由上层传入，避免把“从哪打开”误当成“收回哪里”。
+            coverModifier = with(sharedTransitionScope) {
+                Modifier.sharedElement(
+                    sharedContentState = rememberSharedContentState(coverSharedKey),
+                    animatedVisibilityScope = animatedVisibilityScope,
+                    // 封面在背景(0)之上、控件(1)之下；不能依赖配对方的注册顺序，
+                    // 收起时先注册的播放栏封面否则会被后注册的退出背景遮住。
+                    zIndexInOverlay = 0.5f,
+                    boundsTransform = { _, _ ->
+                        tween(MorphDurationMillis, easing = FastOutSlowInEasing)
+                    },
+                )
+            },
+            // 进度条贴在迷你条最底边（= 导航栏顶边），过渡中若不淡出，
+            // 会在 morph 矩形底部留下一条 2dp 的橙/亮色线
+            progressModifier = Modifier.graphicsLayer { alpha = barContentAlpha },
+        )
+    }
+}
+
+/**
+ * 迷你播放条的内容：封面 + 曲名/艺术家 + 播放暂停 + 下一首，底边 2dp 进度。
+ * 音乐页内的 [MiniPlayerBar]（参与播放页 morph）与其他页的 [GlobalMiniPlayer] 共用。
+ *
+ * @param vm 共享的音乐 ViewModel
+ * @param track 当前播放曲目
+ * @param onExpand 点条主体（按钮除外）
+ * @param rowModifier 内容行附加修饰（音乐页内用于 overlay 渲染与淡出）
+ * @param coverModifier 封面附加修饰（音乐页内用于封面 morph 配对）
+ * @param progressModifier 进度条附加修饰（音乐页内用于淡出）
+ */
+@Composable
+private fun MiniPlayerContent(
+    vm: MusicViewModel,
+    track: PlayableTrack,
+    onExpand: () -> Unit,
+    rowModifier: Modifier = Modifier,
+    coverModifier: Modifier = Modifier,
+    progressModifier: Modifier = Modifier,
+) {
         Column(modifier = Modifier.clickable(onClick = onExpand)) {
             // 底边进度：宽度按 position/duration 比例；时长未知时透明占位保持行高稳定
             val progress = if (vm.durationMs > 0) {
@@ -2910,41 +2969,17 @@ private fun MiniPlayerBar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 8.dp)
-                    // 过渡期间整行抬进共享 overlay（zIndex 高于 morph 矩形与飞行封面）：
-                    // 条内容不被矩形瞬间盖掉，随 barContentAlpha 平滑淡出；
-                    // 常态（无过渡）原位渲染，视觉不变。alpha 放在 renderIn 内侧，
-                    // 确保被录进 overlay 图层
-                    .then(
-                        with(sharedTransitionScope) {
-                            Modifier.renderInSharedTransitionScopeOverlay(zIndexInOverlay = 1f)
-                        },
-                    )
-                    .graphicsLayer { alpha = barContentAlpha },
+                    .then(rowModifier),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                // 封面缩略图（无封面时用音符图标占位）。
-                // 入场按来源选择是否参与配对；收起统一接住当前大封面，
-                // key 由上层传入，避免把“从哪打开”误当成“收回哪里”。
+                // 封面缩略图（无封面时用音符图标占位）
                 CoverArt(
                     // 44dp 迷你条小图：150px 变体
                     coverUrl = coverUrlAtSize(track.coverArtUrl, 150),
                     albumArtUri = track.albumArtUri,
                     modifier = Modifier
                         .size(44.dp)
-                        .then(
-                            with(sharedTransitionScope) {
-                                Modifier.sharedElement(
-                                    sharedContentState = rememberSharedContentState(coverSharedKey),
-                                    animatedVisibilityScope = animatedVisibilityScope,
-                                    // 封面在背景(0)之上、控件(1)之下；不能依赖配对方的注册顺序，
-                                    // 收起时先注册的播放栏封面否则会被后注册的退出背景遮住。
-                                    zIndexInOverlay = 0.5f,
-                                    boundsTransform = { _, _ ->
-                                        tween(MorphDurationMillis, easing = FastOutSlowInEasing)
-                                    },
-                                )
-                            },
-                        ),
+                        .then(coverModifier),
                 )
                 Spacer(modifier = Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
@@ -2979,14 +3014,12 @@ private fun MiniPlayerBar(
                     )
                 }
             }
-            // 自绘底边进度条：直角贴底全宽，不会被顶部圆角裁切。
-            // 与条内容同一 barContentAlpha 淡出/淡入：它贴在迷你条最底边（= 导航栏
-            // 顶边），过渡中若不淡出，会在 morph 矩形底部留下一条 2dp 的橙/亮色线
+            // 自绘底边进度条：直角贴底全宽，不会被顶部圆角裁切
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(2.dp)
-                    .graphicsLayer { alpha = barContentAlpha },
+                    .then(progressModifier),
             ) {
                 if (progress != null) {
                     Box(
@@ -2998,6 +3031,62 @@ private fun MiniPlayerBar(
                 }
             }
         }
+}
+
+/**
+ * 音乐页以外的播放条 —— 有歌在放时贴在底部导航栏上方，跟着切 tab 走。
+ * 与音乐页内的播放条同一套内容与常态外观（顶部圆角、导航栏同色底），
+ * 不参与播放页 morph；点主体跳回音乐页并直接打开播放页。
+ *
+ * @param vm 共享的音乐 ViewModel
+ * @param shown 是否显示（回音乐页、音乐页自己那条接手后为 false）
+ * @param onHeight 实测高度（px）回报，调用方据此给页面垫底
+ * @param onOpen 点条主体：调用方负责切到音乐页
+ * @param modifier 位置约束
+ */
+@Composable
+fun GlobalMiniPlayer(
+    vm: MusicViewModel,
+    shown: Boolean,
+    onHeight: (Int) -> Unit,
+    onOpen: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val track = vm.currentTrack ?: return
+    if (!shown) return
+    val color = MaterialTheme.colorScheme.surfaceContainer
+    Box(
+        modifier = modifier
+            .onSizeChanged { onHeight(it.height) }
+            .drawBehind {
+            val radius = MiniBarTopCornerRadius.toPx()
+            drawPath(
+                Path().apply {
+                    addRoundRect(
+                        RoundRect(
+                            left = 0f,
+                            top = 0f,
+                            right = size.width,
+                            bottom = size.height,
+                            topLeftCornerRadius = CornerRadius(radius, radius),
+                            topRightCornerRadius = CornerRadius(radius, radius),
+                        ),
+                    )
+                },
+                color,
+            )
+        },
+    ) {
+        MiniPlayerContent(
+            vm = vm,
+            track = track,
+            onExpand = {
+                // 播放页展开状态挂在 VM 上：先写好取色与展开，音乐页一组合就是播放页
+                vm.playerBackdrop = peekBackdrop(track)
+                vm.isFullPlayerOpen = true
+                onOpen()
+            },
+        )
     }
 }
 
@@ -3229,19 +3318,37 @@ private fun FullPlayerOverlay(
                                 initialPage = vm.currentIndex.coerceAtLeast(0),
                             ) { vm.queue.size }
 
+                            // 页 ↔ 正在播放 双向同步，但只有「用户亲手滑过」的落定才去切歌。
+                            // 以前任何落定都会切歌：外部切歌（迷你条下一首、自动下一首）时
+                            // pager 动画滚过去落定 → 又当成用户滑动去播放；而播放器的
+                            // onMediaItemTransition 是异步回来的，晚到的旧下标再把 pager 拽回上一页，
+                            // 落定又触发播放 —— 两首歌之间无限来回切
+                            val gesture = remember(pagerState) { PagerGesture() }
+                            LaunchedEffect(pagerState) {
+                                pagerState.interactionSource.interactions.collect {
+                                    if (it is androidx.compose.foundation.interaction.DragInteraction.Start) {
+                                        gesture.userSwiped = true
+                                    }
+                                }
+                            }
                             // 用户滑动落定 → 播放落定页曲目
                             LaunchedEffect(pagerState) {
                                 snapshotFlow { pagerState.settledPage }.collect { page ->
+                                    if (!gesture.userSwiped) return@collect
+                                    gesture.userSwiped = false
                                     if (page != vm.currentIndex) vm.playQueueIndex(page)
                                 }
                             }
-                            // 外部切歌（迷你条/队列行/按钮）→ 滚到对应页。
-                            // 仅在 pager 完全落定后接管，避免拽回用户拖拽
+                            // 外部切歌（迷你条/队列行/按钮/自动下一首）→ 滚到对应页。
+                            // 用户正拖着时不抢；新下标到来时取消上一次没滚完的动画（collectLatest）
                             LaunchedEffect(pagerState) {
-                                snapshotFlow { vm.currentIndex }.collect { idx ->
+                                snapshotFlow { vm.currentIndex }.collectLatest { idx ->
+                                    // 拖了一下又弹回原页不会有落定事件，标记会残留；
+                                    // 手已经离开（没在滚）时清掉，免得下一次程序滚动被当成用户滑动
+                                    if (!pagerState.isScrollInProgress) gesture.userSwiped = false
                                     if (idx >= 0 &&
-                                        idx != pagerState.settledPage &&
-                                        !pagerState.isScrollInProgress
+                                        idx != pagerState.currentPage &&
+                                        !(gesture.userSwiped && pagerState.isScrollInProgress)
                                     ) {
                                         pagerState.animateScrollToPage(idx)
                                     }
@@ -3543,9 +3650,16 @@ private fun AnimatedPlayPauseIcon(
     tint: Color = LocalContentColor.current,
 ) {
     // 轻微旋转质感：每次切换累计 +360°（整圈自旋），用 animateFloatAsState 平滑转过去，
-    // 落点永远是 360° 的整数倍，图标静止时始终正立，只有过渡过程能看到旋转
+    // 落点永远是 360° 的整数倍，图标静止时始终正立，只有过渡过程能看到旋转。
+    // 只在状态真变了才转：首次组合（如切 tab 时播放条新出现）不转
     var spin by remember { mutableStateOf(0) }
-    LaunchedEffect(isPlaying) { spin += 360 }
+    var lastPlaying by remember { mutableStateOf(isPlaying) }
+    LaunchedEffect(isPlaying) {
+        if (isPlaying != lastPlaying) {
+            lastPlaying = isPlaying
+            spin += 360
+        }
+    }
     val rotation by animateFloatAsState(
         targetValue = spin.toFloat(),
         animationSpec = tween(250, easing = FastOutSlowInEasing),

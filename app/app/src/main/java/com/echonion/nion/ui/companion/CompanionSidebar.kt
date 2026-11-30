@@ -88,6 +88,7 @@ import com.echonion.nion.agent.AskAnswer
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import com.echonion.nion.ui.components.StickToBottom
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -132,6 +133,9 @@ import com.echonion.nion.ui.companion.tools.MemoryTool
 import com.echonion.nion.ui.companion.tools.ToolPhrasePool
 import com.echonion.nion.ui.task.WheelSpinner
 import com.echonion.nion.ui.theme.NionAlpha
+import com.echonion.nion.ui.theme.gap
+import com.echonion.nion.ui.agent.ComposerSendButton
+import com.echonion.nion.ui.agent.PendingImageRow
 import com.echonion.nion.ui.theme.NionColors
 import com.echonion.nion.util.AvatarStorage
 import com.echonion.nion.util.BitmapUtils
@@ -2106,74 +2110,15 @@ private fun ChatInputBar(
     }
     // Box 包裹输入框 + 悬浮缩略图行，缩略图不占布局空间
     Box {
-        // 悬浮缩略图行：绝对定位在输入框上方，横向可滚动，不占布局空间
-        if (hasImages) {
-            Row(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .offset(y = (-72).dp)
-                    .padding(start = 16.dp)
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                for (uri in pendingImageUris) {
-                    // 单张缩略图 + 删除按钮
-                    Box {
-                        Box(
-                            modifier = Modifier
-                                .size(64.dp)
-                                .clip(NionShape)
-                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                        ) {
-                            val context = LocalContext.current
-                            val bitmap = remember(uri) {
-                                try {
-                                    context.contentResolver.openInputStream(uri)?.use { stream ->
-                                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                                        BitmapFactory.decodeStream(stream, null, bounds)
-                                        val targetSize = 256
-                                        val minDim = minOf(bounds.outWidth, bounds.outHeight)
-                                        var sampleSize = 1
-                                        while (minDim / (sampleSize * 2) >= targetSize) {
-                                            sampleSize *= 2
-                                        }
-                                        context.contentResolver.openInputStream(uri)?.use { s2 ->
-                                            val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-                                            BitmapFactory.decodeStream(s2, null, opts)
-                                        }
-                                    }
-                                } catch (_: Exception) { null }
-                            }
-                            if (bitmap != null) {
-                                Image(
-                                    bitmap = bitmap.asImageBitmap(),
-                                    contentDescription = "待发送图片",
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentScale = ContentScale.Crop,
-                                )
-                            }
-                            // 删除按钮：在缩略图内部右上角，不超出边界
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(4.dp)
-                                    .size(18.dp)
-                                    .background(Color.Black.copy(alpha = 0.5f), NionShape)
-                                    .clickable(onClick = { onRemoveImage(uri) }),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    LucideIcons.X,
-                                    contentDescription = "移除图片",
-                                    modifier = Modifier.size(10.dp),
-                                    tint = Color.White,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // 悬浮缩略图行（与 Worker 对话共用 PendingImageRow）：绝对定位在输入框上方，不占布局空间
+        PendingImageRow(
+            uris = pendingImageUris,
+            onRemove = onRemoveImage,
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .offset(y = (-72).dp)
+                .padding(start = 16.dp),
+        )
         // 输入框 Surface
         Surface(
             shape = NionShape,
@@ -2289,7 +2234,7 @@ private fun ChatInputBar(
                         }
                     },
                 )
-                ChatSendButton(
+                ComposerSendButton(
                     canSend = canSend,
                     running = isRunning,
                     onSend = onSendClick,
@@ -2298,53 +2243,6 @@ private fun ChatInputBar(
             }
             } // Column 闭合（命令补全区 + 输入行）
         }
-    }
-}
-
-/**
- * 伙伴输入框右侧的发送 / 停止按钮：34dp、统一圆角 [NionShape]。
- * 三种状态：伙伴在回复或跑工具 → 主题色描边 + 方块（停止）；有内容 → 主题色实心 + 白色上箭头；
- * 没内容 → 灰描边 + 灰箭头，不可点。
- *
- * @param canSend 是否有可发送的内容
- * @param running 伙伴是否正在回复 / 跑工具
- * @param onSend 点发送
- * @param onStop 点停止
- */
-@Composable
-private fun ChatSendButton(
-    canSend: Boolean,
-    running: Boolean,
-    onSend: () -> Unit,
-    onStop: () -> Unit,
-) {
-    val scheme = MaterialTheme.colorScheme
-    val disabled = scheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_HINT)
-    Box(
-        modifier = Modifier
-            .padding(end = 2.dp)
-            .size(34.dp)
-            .clip(NionShape)
-            .then(
-                when {
-                    running -> Modifier.border(2.dp, scheme.primary, NionShape)
-                    canSend -> Modifier.background(scheme.primary)
-                    else -> Modifier.border(2.dp, disabled, NionShape)
-                }
-            )
-            .clickable(enabled = running || canSend, onClick = if (running) onStop else onSend),
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(
-            if (running) LucideIcons.Square else LucideIcons.ArrowUp,
-            contentDescription = if (running) "停止" else "发送",
-            tint = when {
-                running -> scheme.primary
-                canSend -> scheme.onPrimary
-                else -> disabled
-            },
-            modifier = Modifier.size(if (running) 14.dp else 18.dp),
-        )
     }
 }
 
@@ -2427,28 +2325,8 @@ private fun ChatContent(
     // canScrollForward == false 表示已滚到最底部（没有更多内容可向下滚）
     val isUserAtBottom = !listState.canScrollForward
 
-    // 贴底：停在底部时，列表视口变矮（键盘弹出、输入框长高）或新增了条目（工具状态、
-    // 伙伴消息）都继续贴着底部，和流式气泡一样跟着走；用户往上翻着看历史时不动。
-    // 用上一帧的「是否在底部」判断，因为变化发生的那一帧 canScrollForward 已经变成 true 了。
-    LaunchedEffect(listState) {
-        var lastHeight = -1
-        var lastCount = -1
-        var lastAtBottom = true
-        snapshotFlow {
-            val info = listState.layoutInfo
-            Triple(info.viewportSize.height, info.totalItemsCount, !listState.canScrollForward)
-        }.collect { (height, count, atBottom) ->
-            // 第一次只记基线，不动用户恢复出来的滚动位置
-            if (lastCount >= 0 && (height < lastHeight || count > lastCount) && lastAtBottom) {
-                listState.scrollToItem(count - 1)
-                lastAtBottom = true
-            } else {
-                lastAtBottom = atBottom
-            }
-            lastHeight = height
-            lastCount = count
-        }
-    }
+    // 贴底：停在底部时内容被推走（新增条目、最后一条变高、视口变矮）就跟回去，见 StickToBottom
+    StickToBottom(listState)
     // 记录上一次 streamingText 是否为空，用于判断是否为流式输出"刚启动"
     val wasStreaming = remember { mutableStateOf(false) }
     // 流式过程中是否在跟随底部；结束时据此决定要不要补一次滚底
@@ -2533,7 +2411,7 @@ private fun ChatContent(
         LazyColumn(
             modifier = Modifier.weight(1f),
             state = listState,
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(gap(16.dp)),
         ) {
             item { Spacer(modifier = Modifier.height(4.dp)) }
             if (messages.isEmpty()) {
@@ -2943,7 +2821,7 @@ private fun MessageBubble(
             // 不使用 fillMaxWidth —— 气泡宽度由文本内容决定，短消息不再撑满整行
             Column {
                 // ── 消息正文 ──
-                val bubbleModifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                val bubbleModifier = Modifier.padding(horizontal = gap(16.dp), vertical = gap(12.dp))
                 if (isUser) {
                     // 用户消息：图片 + 文本
                     Column(modifier = bubbleModifier) {
@@ -3211,7 +3089,7 @@ private fun StreamingMessageBubble(
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             tonalElevation = 1.dp,
         ) {
-            Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+            Box(modifier = Modifier.padding(horizontal = gap(16.dp), vertical = gap(12.dp))) {
                 MarkdownText(
                     content = text,
                     style = MaterialTheme.typography.bodyMedium.copy(

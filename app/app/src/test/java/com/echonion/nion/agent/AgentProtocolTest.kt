@@ -510,4 +510,225 @@ class AgentProtocolTest {
             AgentProtocol.parseWorkerRequester(mapOf("device" to "d_a", "worker" to "w_1")),
         )
     }
+
+    /**
+     * 图片（协议 §7.7）：分片编码成标准 base64，user 块回显 blob id，append 不清图片。
+     */
+    @Test
+    fun `图片分片与 user 块的图片引用`() {
+        val blob = AgentProtocol.encodeWorkerBlob(
+            worker = "w_1",
+            blob = "b_1",
+            seq = 1,
+            total = 3,
+            mime = "image/jpeg",
+            data = byteArrayOf(1, 2, 3),
+        )
+        assertEquals("worker.blob", blob["type"])
+        assertEquals(1, blob["seq"])
+        assertEquals(3, blob["total"])
+        assertEquals(java.util.Base64.getEncoder().encodeToString(byteArrayOf(1, 2, 3)), blob["data"])
+
+        val event = AgentProtocol.parseBlockEvent(
+            AgentJson.parse(
+                """{"type":"worker.event","worker":"w_1","n":7,"block":"u1","kind":"user","op":"set",
+                    "text":"看图","images":[{"blob":"b_1","mime":"image/jpeg"}],"at":5}""",
+            ) as Map<String, Any?>,
+        )!!
+        assertEquals(listOf("b_1"), event.images)
+        val merged = AgentProtocol.applyBlockEvent(null, event)
+        assertEquals(listOf("b_1"), merged.images)
+
+        // 同一块的 append（agent 流式文字）不能把 user 块的图片清掉
+        val appended = AgentProtocol.applyBlockEvent(
+            merged,
+            BlockEvent(worker = "w_1", n = 8, block = "u1", kind = "user", op = "append", text = "续"),
+        )
+        assertEquals("看图续", appended.text)
+        assertEquals(listOf("b_1"), appended.images)
+    }
+
+    /**
+     * 接入已有会话（协议 §7.8）的线上形状：
+     * `session.list` 的 cwd 可选（不给就不过滤），`session.list_result` 的元素字段名一字不能差。
+     */
+    @Test
+    fun `session list 与 worker attach 的线格式`() {
+        // 不给 cwd 时消息里不能出现这个键，否则设备会拿它去做 roots 检查
+        assertEquals(
+            mapOf("type" to "session.list", "req" to "r_1", "agent" to "claude-acp"),
+            AgentJson.parse(AgentJson.stringify(AgentProtocol.encodeSessionList("r_1", "claude-acp", null))),
+        )
+        assertEquals(
+            mapOf("type" to "session.list", "req" to "r_2", "agent" to "claude-acp", "cwd" to "/Users/me/work"),
+            AgentJson.parse(AgentJson.stringify(AgentProtocol.encodeSessionList("r_2", "claude-acp", "/Users/me/work"))),
+        )
+
+        assertEquals(
+            mapOf(
+                "type" to "worker.attach",
+                "worker" to "w_1",
+                "agent" to "claude-acp",
+                "session_id" to "sess-1",
+                "cwd" to "/Users/me/work",
+                "title" to "改登录页",
+            ),
+            AgentJson.parse(
+                AgentJson.stringify(
+                    AgentProtocol.encodeWorkerAttach("w_1", "claude-acp", "sess-1", "/Users/me/work", "改登录页"),
+                ),
+            ),
+        )
+
+        val result = AgentJson.parse(
+            """
+            {"type":"session.list_result","req":"r_1","agent":"claude-acp","sessions":[
+              {"session_id":"sess-1","cwd":"/Users/me/work","title":"改登录页","updated_at":1763750000000,"worker":null},
+              {"session_id":"sess-2","cwd":"/Users/me/notes","title":null,"updated_at":null,"worker":"w_9"}]}
+            """.trimIndent(),
+        ) as Map<String, Any?>
+        val sessions = AgentProtocol.parseSessionListResult(result)
+        assertEquals(2, sessions.size)
+        assertEquals("sess-1", sessions[0].sessionId)
+        assertEquals("/Users/me/work", sessions[0].cwd)
+        assertEquals("改登录页", sessions[0].title)
+        assertEquals(1763750000000L, sessions[0].updatedAt)
+        assertNull(sessions[0].worker)
+        assertNull(sessions[1].title)
+        // 非空 worker 表示已经挂成那个 Worker，手机直接跳过去
+        assertEquals("w_9", sessions[1].worker)
+    }
+
+    /**
+     * 定时任务（协议 §7.9）的线上形状：触发方式是 `trigger` 对象（kind + expr / ms），
+     * 结果里的 next_run / last_* / schedule.list 不带 req。
+     */
+    @Test
+    fun `schedule 请求与列表的线格式`() {
+        val schedule = DeviceSchedule(
+            id = "s_1",
+            title = "晨报",
+            agent = "omp",
+            cwd = "/Users/me/work",
+            prompt = "总结昨天的提交",
+            trigger = ScheduleTrigger.Cron("0 9 * * 1-5"),
+            enabled = true,
+        )
+        assertEquals(
+            mapOf(
+                "type" to "schedule.set",
+                "req" to "r_1",
+                "schedule" to mapOf(
+                    "id" to "s_1",
+                    "title" to "晨报",
+                    "agent" to "omp",
+                    "cwd" to "/Users/me/work",
+                    "prompt" to "总结昨天的提交",
+                    "trigger" to mapOf("kind" to "cron", "expr" to "0 9 * * 1-5"),
+                    "enabled" to true,
+                    "worker" to null,
+                ),
+            ),
+            AgentJson.parse(AgentJson.stringify(AgentProtocol.encodeScheduleSet("r_1", schedule))),
+        )
+        // 一次性任务：trigger 换成 kind=at + ms
+        assertEquals(
+            mapOf(
+                "type" to "schedule.set",
+                "req" to "r_1b",
+                "schedule" to mapOf(
+                    "id" to "s_2",
+                    "title" to "一次性",
+                    "agent" to "omp",
+                    "cwd" to "/Users/me/work",
+                    "prompt" to "跑一次",
+                    "trigger" to mapOf("kind" to "at", "ms" to 1795161600000L),
+                    "enabled" to false,
+                    "worker" to "w_1",
+                ),
+            ),
+            AgentJson.parse(
+                AgentJson.stringify(
+                    AgentProtocol.encodeScheduleSet(
+                        "r_1b",
+                        schedule.copy(
+                            id = "s_2",
+                            title = "一次性",
+                            prompt = "跑一次",
+                            trigger = ScheduleTrigger.At(1795161600000L),
+                            enabled = false,
+                            worker = "w_1",
+                        ),
+                    ),
+                ),
+            ),
+        )
+        assertEquals(
+            mapOf("type" to "schedule.delete", "req" to "r_2", "id" to "s_1"),
+            AgentJson.parse(AgentJson.stringify(AgentProtocol.encodeScheduleDelete("r_2", "s_1"))),
+        )
+        assertEquals(
+            mapOf("type" to "schedule.run", "req" to "r_3", "id" to "s_1"),
+            AgentJson.parse(AgentJson.stringify(AgentProtocol.encodeScheduleRun("r_3", "s_1"))),
+        )
+
+        val reply = AgentJson.parse(
+            """
+            {"type":"schedule.list","req":"r_1","schedules":[
+              {"id":"s_1","title":"晨报","agent":"omp","cwd":"/Users/me/work","prompt":"总结昨天的提交",
+               "trigger":{"kind":"cron","expr":"0 9 * * 1-5"},"enabled":true,"worker":null,
+               "next_run":1763773200000,"last_run":null,"last_worker":"w_1","last_error":"agent 不可用"}]}
+            """.trimIndent(),
+        ) as Map<String, Any?>
+        val parsed = AgentProtocol.parseScheduleList(reply)
+        assertEquals(1, parsed.size)
+        assertEquals("s_1", parsed[0].id)
+        assertEquals(ScheduleTrigger.Cron("0 9 * * 1-5"), parsed[0].trigger)
+        assertEquals(1763773200000L, parsed[0].nextRun)
+        assertEquals("w_1", parsed[0].lastWorker)
+        assertEquals("agent 不可用", parsed[0].lastError)
+
+        // 不认识的 trigger.kind（以后才有的事件触发）整条跳过，不能当成"没有触发方式"塞给界面
+        val future = AgentJson.parse(
+            """
+            {"type":"schedule.list","schedules":[
+              {"id":"s_e","title":"提交时","agent":"omp","cwd":"/x","prompt":"p",
+               "trigger":{"kind":"event","on":"commit"},"enabled":true,"worker":null},
+              {"id":"s_a","title":"一次","agent":"omp","cwd":"/x","prompt":"p",
+               "trigger":{"kind":"at","ms":1795161600000},"enabled":true,"worker":null}]}
+            """.trimIndent(),
+        ) as Map<String, Any?>
+        val kept = AgentProtocol.parseScheduleList(future)
+        assertEquals(1, kept.size)
+        assertEquals("s_a", kept[0].id)
+        assertEquals(ScheduleTrigger.At(1795161600000L), kept[0].trigger)
+
+        // 缺 trigger 的老任务同样跳过
+        assertNull(AgentProtocol.parseSchedule(mapOf("id" to "s_old", "title" to "旧")))
+
+        // 设备触发后推的那份不带 req，内容同样是全量列表
+        val push = AgentJson.parse(
+            """{"type":"schedule.list","schedules":[]}""",
+        ) as Map<String, Any?>
+        assertTrue(AgentProtocol.parseScheduleList(push).isEmpty())
+    }
+
+    /**
+     * device.info 的 agents[] 新增 sessions（协议 §7.2）：旧 daemon 不带时必须是 false，
+     * 否则手机对不支持的 agent 也显示「接入已有会话」。
+     */
+    @Test
+    fun `agent 的 sessions 标记缺省为 false`() {
+        val info = AgentProtocol.parseDeviceInfoMsg(
+            AgentJson.parse(
+                """
+                {"type":"device.info","name":"MacBook","os":"macos","agents":[
+                  {"id":"omp","ready":true,"sessions":true},
+                  {"id":"claude-acp","ready":true}]}
+                """.trimIndent(),
+            ) as Map<String, Any?>,
+        )
+        assertTrue(info.info.agents[0].sessions)
+        assertFalse(info.info.agents[1].sessions)
+    }
 }

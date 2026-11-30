@@ -1,9 +1,23 @@
 package com.echonion.nion.ui.agent
 
+import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,27 +52,37 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import com.echonion.nion.ui.components.StickToBottom
+import com.echonion.nion.ui.components.scrollToEnd
+import kotlinx.coroutines.flow.first
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.echonion.nion.agent.AgentHubApi
+import com.echonion.nion.agent.AgentImageCache
 import com.echonion.nion.agent.AgentWorker
+import com.echonion.nion.agent.MAX_IMAGES_PER_MESSAGE
 import com.echonion.nion.agent.WorkerBlock
 import com.echonion.nion.agent.WorkerState
 import com.echonion.nion.ui.companion.MarkdownText
 import com.echonion.nion.ui.companion.rememberAskState
 import com.echonion.nion.ui.icons.LucideIcons
 import com.echonion.nion.ui.theme.NionShape
+import com.echonion.nion.ui.theme.gap
 import com.echonion.nion.ui.theme.NionAlpha
 import kotlinx.coroutines.launch
 
@@ -102,18 +126,42 @@ fun WorkerDetailScreen(
     var input by remember { mutableStateOf("") }
     var sendError by remember { mutableStateOf<String?>(null) }
     var menuExpanded by remember { mutableStateOf(false) }
+    // 待发送的图片（相册 Uri，只用于上方缩略图；发送时才压缩）
+    var pendingImages by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    // 正在压缩 / 入队：避免连点发送把同一批图发两遍
+    var sending by remember { mutableStateOf(false) }
+
+    // 这台电脑的 daemon 收不收图片（旧 daemon 不带该能力，回形针置灰）
+    val devices by hub.devices.collectAsState()
+    val imagesSupported = devices.firstOrNull { it.id == worker.deviceId }?.info?.supportsImages == true
+    // 定时任务开的 Worker：副标题前面写上任务名（找不到那条任务时写「定时」）
+    val schedules by hub.schedules.collectAsState()
+    val scheduleTitle = worker.schedule?.let { id ->
+        schedules[worker.deviceId]?.firstOrNull { it.id == id }?.title ?: "定时"
+    }
+
+    /** 相册选图（只选图片；一次最多 [MAX_IMAGES_PER_MESSAGE] 张）。 */
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        if (pendingImages.size >= MAX_IMAGES_PER_MESSAGE) {
+            Toast.makeText(context, "一次最多发 $MAX_IMAGES_PER_MESSAGE 张图片", Toast.LENGTH_SHORT).show()
+        } else {
+            pendingImages = pendingImages + uri
+        }
+    }
 
     val listState = rememberLazyListState()
 
-    // 是否停在底部：没有更多可向下滚的内容，说明用户正看着最新一条
-    val isUserAtBottom = !listState.canScrollForward
-    // 末尾块的 order / 文本长度变化也算"有新内容"（流式 append 不会新增块）
-    val tailBlock = blocks.lastOrNull()
-    LaunchedEffect(blocks.size, tailBlock?.order, tailBlock?.text?.length) {
-        if (blocks.isNotEmpty() && isUserAtBottom) {
-            listState.animateScrollToItem(blocks.lastIndex)
+    // 打开时落在最新一条（块是异步载入的，等列表第一次排好再滚）；之后的跟随与伙伴同一套（StickToBottom）
+    val hasBlocks = blocks.isNotEmpty()
+    LaunchedEffect(hasBlocks) {
+        if (hasBlocks) {
+            snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > 0 }
+            scrollToEnd(listState)
         }
     }
+    StickToBottom(listState)
+    val tailBlock = blocks.lastOrNull()
 
     /** 结束类操作失败时弹一次 Toast，避免异常冒到主线程。 */
     fun runAction(block: suspend () -> Unit) {
@@ -131,6 +179,7 @@ fun WorkerDetailScreen(
     val busy = worker.state == WorkerState.STARTING || worker.state == WorkerState.RUNNING
 
     Scaffold(
+        containerColor = Color.Transparent,
         contentWindowInsets = WindowInsets.statusBars,
         topBar = {
             TopAppBar(
@@ -149,7 +198,10 @@ fun WorkerDetailScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            "$deviceName · ${worker.agent} · ${workerStateLabel(worker.state)}",
+                            buildString {
+                                if (scheduleTitle != null) append("⏰ ").append(scheduleTitle).append(" · ")
+                                append("$deviceName · ${worker.agent} · ${workerStateLabel(worker.state)}")
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -246,25 +298,47 @@ fun WorkerDetailScreen(
                             } else {
                                 askState.next()
                             }
-                        } else if (text.isNotEmpty()) {
+                        } else if ((text.isNotEmpty() || pendingImages.isNotEmpty()) && !sending) {
+                            val uris = pendingImages
                             scope.launch {
+                                sending = true
                                 try {
-                                    hub.send(worker.id, text)
-                                    // 发送成功才清空，失败保留原文让用户重试
+                                    // 压缩在 AgentImageCache 里切到 IO；大图慢一点，按钮先置灰防连点
+                                    val images = uris.map { AgentImageCache.compress(context, it) }
+                                    hub.send(worker.id, text, images)
+                                    // 发送成功才清空，失败保留原文与图片让用户重试
                                     input = ""
+                                    pendingImages = emptyList()
                                     sendError = null
                                 } catch (e: Exception) {
                                     sendError = e.message ?: "发送失败"
+                                } finally {
+                                    sending = false
                                 }
                             }
                         }
                     },
-                    enabled = canSend,
+                    enabled = canSend && !sending,
                     placeholder = if (canSend) "说点什么..." else "Worker 已结束",
+                    running = worker.state == WorkerState.STARTING || worker.state == WorkerState.RUNNING,
+                    onStop = { runAction { hub.cancel(worker.id) } },
                     ask = askState,
                     onAskSubmit = { answers ->
                         pendingAsk?.let { runAction { hub.answer(worker.id, it.requestId, answers) } }
                     },
+                    images = pendingImages,
+                    onPickImage = {
+                        if (!imagesSupported) {
+                            // 旧 daemon 会静默丢掉 images，别让用户以为发出去了
+                            Toast.makeText(context, "这台电脑的 daemon 太旧，升级后才能收图片", Toast.LENGTH_SHORT).show()
+                        } else {
+                            imagePicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                            )
+                        }
+                    },
+                    onRemoveImage = { uri -> pendingImages = pendingImages - uri },
+                    attachEnabled = imagesSupported,
                 )
             }
         },
@@ -282,7 +356,7 @@ fun WorkerDetailScreen(
                     .fillMaxSize()
                     .padding(innerPadding),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(gap(12.dp)),
             ) {
                 items(
                     items = blocks,
@@ -327,7 +401,7 @@ fun WorkerDetailScreen(
 @Composable
 private fun WorkerBlockRow(block: WorkerBlock) {
     when (block.kind) {
-        "user" -> ChatBubble(text = block.text.orEmpty(), isUser = true)
+        "user" -> ChatBubble(text = block.text.orEmpty(), isUser = true, images = block.images)
         "agent" -> ChatBubble(text = block.text.orEmpty(), isUser = false)
         "thought" -> ThoughtBlockRow(block)
         "tool" -> ToolBlockRow(block)
@@ -342,12 +416,14 @@ private fun WorkerBlockRow(block: WorkerBlock) {
 /**
  * 对话气泡 —— 与伙伴聊天 MessageBubble 同款：用户主色右对齐、对方 surfaceContainerHigh 左对齐，
  * 20dp 圆角 + 发送方一侧 4dp 尖角，16/12 内边距；对方消息按 Markdown 渲染。
+ * 用户发的图片以缩略图排在文字上方（轨迹里只有 blob id，图片在本机缓存里）。
  *
  * @param text 消息正文
  * @param isUser 是否用户自己发的
+ * @param images 图片 blob id（user 块才有）
  */
 @Composable
-private fun ChatBubble(text: String, isUser: Boolean) {
+private fun ChatBubble(text: String, isUser: Boolean, images: List<String> = emptyList()) {
     val scheme = MaterialTheme.colorScheme
     val shape = NionShape
     Column(
@@ -359,14 +435,66 @@ private fun ChatBubble(text: String, isUser: Boolean) {
                 .widthIn(max = 320.dp)
                 .clip(shape)
                 .background(if (isUser) scheme.primary else scheme.surfaceContainerHigh)
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = gap(16.dp), vertical = gap(12.dp)),
         ) {
             // 与伙伴气泡同字号：15sp / 22sp 行高
             val bubbleStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, lineHeight = 22.sp)
-            if (isUser) {
-                Text(text, style = bubbleStyle, color = scheme.onPrimary)
-            } else {
-                MarkdownText(content = text, style = bubbleStyle.copy(color = scheme.onSurface))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (images.isNotEmpty()) BubbleImages(images)
+                if (text.isNotEmpty()) {
+                    if (isUser) {
+                        Text(text, style = bubbleStyle, color = scheme.onPrimary)
+                    } else {
+                        MarkdownText(content = text, style = bubbleStyle.copy(color = scheme.onSurface))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 用户气泡里的图片缩略图（每行两张，避免撑破气泡宽度）。
+ *
+ * 按 blob id 从 [AgentImageCache] 取本机缓存；别的手机发的图本机没有，退回一个灰色占位。
+ *
+ * @param blobs 图片 blob id
+ */
+@Composable
+private fun BubbleImages(blobs: List<String>) {
+    val context = LocalContext.current
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        for (row in blobs.take(MAX_IMAGES_PER_MESSAGE).chunked(2)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (blob in row) {
+                    // 解码切到 IO（produceState 的块本身不在主线程上做重活），换 blob 自动重载
+                    val bitmap by produceState<android.graphics.Bitmap?>(initialValue = null, blob) {
+                        value = AgentImageCache.load(context, blob, maxPx = 480)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(132.dp)
+                            .clip(NionShape)
+                            .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        val picture = bitmap
+                        if (picture != null) {
+                            Image(
+                                bitmap = picture.asImageBitmap(),
+                                contentDescription = "图片",
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Crop,
+                            )
+                        } else {
+                            Text(
+                                "图片",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_SECONDARY),
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -397,21 +525,33 @@ private fun ThoughtBlockRow(block: WorkerBlock) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("思考过程", style = MaterialTheme.typography.labelSmall, color = muted)
             Spacer(Modifier.width(4.dp))
+            val arrow by animateFloatAsState(
+                targetValue = if (expanded) 180f else 0f,
+                animationSpec = spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow),
+                label = "thoughtArrow",
+            )
             Icon(
                 LucideIcons.ChevronDown,
                 contentDescription = if (expanded) "收起" else "展开",
                 modifier = Modifier
                     .size(12.dp)
-                    .rotate(if (expanded) 180f else 0f),
+                    .rotate(arrow),
                 tint = muted,
             )
         }
-        if (expanded) {
-            Spacer(Modifier.height(4.dp))
+        // 展开：先长高再淡入；收起：先淡出再缩回，正文不会在高度变化时闪
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(spring(dampingRatio = 0.9f, stiffness = Spring.StiffnessMediumLow), expandFrom = Alignment.Top) +
+                fadeIn(tween(200, delayMillis = 80)),
+            exit = fadeOut(tween(100)) +
+                shrinkVertically(spring(dampingRatio = 1f, stiffness = Spring.StiffnessMedium), shrinkTowards = Alignment.Top),
+        ) {
             Text(
                 block.text.orEmpty(),
                 style = MaterialTheme.typography.bodySmall,
                 color = scheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_MEDIUM),
+                modifier = Modifier.padding(top = 4.dp),
             )
         }
     }

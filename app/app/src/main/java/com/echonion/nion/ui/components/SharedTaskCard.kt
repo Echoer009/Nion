@@ -1,6 +1,7 @@
 package com.echonion.nion.ui.components
 
 import com.echonion.nion.ui.theme.NionAlpha
+import com.echonion.nion.ui.theme.gap
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -222,8 +223,9 @@ fun SharedTaskCard(
     val priorityColor = model.priority.priorityColor(priorityColors)
 
     // 紧凑模式下缩小内边距
-    val horizontalPadding = if (compact) 14.dp else 16.dp
-    val verticalPadding = if (compact) 10.dp else 14.dp
+    // 再乘「设置 → 外观 → 间距」
+    val horizontalPadding = gap(if (compact) 14.dp else 16.dp)
+    val verticalPadding = gap(if (compact) 10.dp else 14.dp)
 
     Row(
         modifier = Modifier

@@ -1,6 +1,7 @@
 package com.echonion.nion.ui.focus
 
 import com.echonion.nion.ui.theme.NionAlpha
+import com.echonion.nion.ui.theme.NionBorder
 import android.app.Application
 import androidx.activity.ComponentActivity
 import androidx.compose.animation.core.Animatable
@@ -981,7 +982,7 @@ private fun NoTaskOptionCard(
         modifier = Modifier.fillMaxWidth(),
         shape = NionShape,
         color = MaterialTheme.colorScheme.surfaceContainerLowest,
-        border = if (isSelected) BorderStroke(2.dp, primaryColor) else null,
+        border = if (isSelected) BorderStroke(NionBorder, primaryColor) else null,
         onClick = onSelect,
     ) {
         Row(
@@ -1066,7 +1067,7 @@ private fun HierarchicalTaskCard(
             // 主任务与子任务统一圆角，层级只靠缩进区分
             shape = NionShape,
             color = MaterialTheme.colorScheme.surfaceContainerLowest,
-            border = if (isSelected) BorderStroke(2.dp, primaryColor) else null,
+            border = if (isSelected) BorderStroke(NionBorder, primaryColor) else null,
             onClick = { onSelectTask(item.task.id, item.task.name) },
         ) {
             Row(

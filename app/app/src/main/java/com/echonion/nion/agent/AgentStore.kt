@@ -56,12 +56,16 @@ class AgentStore(context: Context) :
                 // last_n：该 Worker 已应用的最大事件序号，按 (worker, n) 去重
                 "last_n INTEGER NOT NULL DEFAULT 0, " +
                 // report_pending：Router 派的 Worker 结算了但伙伴还没读到汇报
-                "report_pending INTEGER NOT NULL DEFAULT 0)",
+                "report_pending INTEGER NOT NULL DEFAULT 0, " +
+                // schedule：这个 Worker 是哪条定时任务开的（协议 §7.2，s_…），普通 Worker 为 NULL
+                "schedule TEXT)",
         )
         db.execSQL(
             "CREATE TABLE blocks(" +
                 "worker_id TEXT NOT NULL, block TEXT NOT NULL, kind TEXT NOT NULL, text TEXT, " +
                 "title TEXT, status TEXT, entries TEXT, at_ms INTEGER NOT NULL, ord INTEGER NOT NULL, " +
+                // images：user 块的图片 blob id 列表（JSON 数组，协议 §7.7）
+                "images TEXT, " +
                 "PRIMARY KEY(worker_id, block))",
         )
         db.execSQL(
@@ -81,6 +85,27 @@ class AgentStore(context: Context) :
         )
         db.execSQL("CREATE TABLE inbox_state(k TEXT PRIMARY KEY, v INTEGER NOT NULL)")
         createMeshApprovals(db)
+        createSchedules(db)
+    }
+
+    /**
+     * 建定时任务表（协议 §7.9）：存每台设备最近一次的 `schedule.list` 快照。
+     *
+     * 任务的真身在 daemon 的库里，这里只是让手机重启、电脑离线时还能看到上次已知的列表；
+     * 主键 (device_id, id) —— 任务 id 由手机生成，跨设备可能重复，所以要带设备。
+     * 触发方式整块存 JSON（`trigger` 列，与协议的 trigger 对象同形），不拆成 cron/at 两列：
+     * 以后加 `event` 之类的新 kind 时不用再改表结构。
+     *
+     * @param db 可写库
+     */
+    private fun createSchedules(db: SQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE schedules(" +
+                "device_id TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, agent TEXT NOT NULL, " +
+                "cwd TEXT NOT NULL, prompt TEXT NOT NULL, trigger TEXT NOT NULL, enabled INTEGER NOT NULL, " +
+                "worker TEXT, next_run INTEGER, last_run INTEGER, last_worker TEXT, last_error TEXT, " +
+                "PRIMARY KEY(device_id, id))",
+        )
     }
 
     /**
@@ -98,7 +123,8 @@ class AgentStore(context: Context) :
     }
 
     /**
-     * 升级库 —— 2 → 3 补列、3 → 4 加审批表，都保留数据；v1 的 owner 密钥/配对码库直接丢弃重建（v1 从未发布给用户）。
+     * 升级库 —— 2 → 3 补列、3 → 4 加审批表、4 → 5 给块加图片列、5 → 6 加定时任务，
+     * 都保留数据；v1 的 owner 密钥/配对码库直接丢弃重建（v1 从未发布给用户）。
      *
      * @param db 可写库
      * @param oldVersion 旧版本号
@@ -111,7 +137,18 @@ class AgentStore(context: Context) :
                 db.execSQL("ALTER TABLE workers ADD COLUMN origin_device TEXT")
                 db.execSQL("ALTER TABLE workers ADD COLUMN origin_worker TEXT")
             }
-            createMeshApprovals(db)
+            if (oldVersion <= 3) {
+                createMeshApprovals(db)
+            }
+            if (oldVersion <= 4) {
+                // user 块的图片引用（协议 §7.7）
+                db.execSQL("ALTER TABLE blocks ADD COLUMN images TEXT")
+            }
+            if (oldVersion <= 5) {
+                // 定时任务开的 Worker 带 schedule id（协议 §7.2）+ 定时任务快照表（协议 §7.9）
+                db.execSQL("ALTER TABLE workers ADD COLUMN schedule TEXT")
+                createSchedules(db)
+            }
             return
         }
         // 1 是 v1 协议（owner 密钥）的库，与 v2 不兼容，整库重建
@@ -124,6 +161,7 @@ class AgentStore(context: Context) :
         db.execSQL("DROP TABLE IF EXISTS outbox")
         db.execSQL("DROP TABLE IF EXISTS inbox_state")
         db.execSQL("DROP TABLE IF EXISTS mesh_approvals")
+        db.execSQL("DROP TABLE IF EXISTS schedules")
         onCreate(db)
     }
 
@@ -172,6 +210,7 @@ class AgentStore(context: Context) :
             db.delete("outbox", null, null)
             db.delete("inbox_state", null, null)
             db.delete("mesh_approvals", null, null)
+            db.delete("schedules", null, null)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -307,6 +346,7 @@ class AgentStore(context: Context) :
         db.beginTransaction()
         try {
             workerIds.forEach { deleteWorker(it) }
+            db.delete("schedules", "device_id=?", arrayOf(deviceId))
             db.delete("devices", "id=?", arrayOf(deviceId))
             db.setTransactionSuccessful()
         } finally {
@@ -340,7 +380,7 @@ class AgentStore(context: Context) :
     fun workers(): List<AgentWorker> =
         readableDatabase.rawQuery(
             "SELECT id, device_id, agent, cwd, title, state, summary, detail, origin, created_at, updated_at, " +
-                "origin_device, origin_worker " +
+                "origin_device, origin_worker, schedule " +
                 "FROM workers ORDER BY updated_at DESC",
             null,
         ).use { c -> buildList { while (c.moveToNext()) add(readWorker(c)) } }
@@ -354,7 +394,7 @@ class AgentStore(context: Context) :
     fun worker(workerId: String): AgentWorker? =
         readableDatabase.rawQuery(
             "SELECT id, device_id, agent, cwd, title, state, summary, detail, origin, created_at, updated_at, " +
-                "origin_device, origin_worker " +
+                "origin_device, origin_worker, schedule " +
                 "FROM workers WHERE id=?",
             arrayOf(workerId),
         ).use { c -> if (c.moveToFirst()) readWorker(c) else null }
@@ -371,6 +411,7 @@ class AgentStore(context: Context) :
      * @param origin 用户手开还是伙伴派
      * @param at 创建时间
      * @param requestedBy 经 agent.ask 开的 Worker 的发起者（哪台设备上哪个 Worker），没有为 null
+     * @param schedule 这个 Worker 是哪条定时任务开的（协议 §7.2），普通 Worker 为 null
      */
     fun insertWorker(
         workerId: String,
@@ -382,6 +423,7 @@ class AgentStore(context: Context) :
         origin: WorkerOrigin,
         at: Long,
         requestedBy: WorkerRequester? = null,
+        schedule: String? = null,
     ) {
         val values = ContentValues().apply {
             put("id", workerId)
@@ -395,6 +437,7 @@ class AgentStore(context: Context) :
                 put("origin_device", it.deviceId)
                 put("origin_worker", it.workerId)
             }
+            put("schedule", schedule)
             put("created_at", at)
             put("updated_at", at)
         }
@@ -414,6 +457,7 @@ class AgentStore(context: Context) :
      * @param detail 失败原因等
      * @param at 状态变更时间
      * @param requestedBy 经 agent.ask 开的 Worker 的发起者；null 表示这次上报没带，保留原值
+     * @param schedule 定时任务 id（协议 §7.2）；null 表示这次上报没带，保留原值
      */
     fun updateWorkerState(
         workerId: String,
@@ -425,6 +469,7 @@ class AgentStore(context: Context) :
         detail: String?,
         at: Long,
         requestedBy: WorkerRequester? = null,
+        schedule: String? = null,
     ) {
         val values = ContentValues().apply {
             put("agent", agent)
@@ -437,6 +482,8 @@ class AgentStore(context: Context) :
                 put("origin_device", it.deviceId)
                 put("origin_worker", it.workerId)
             }
+            // 普通 Worker 的 status 上报不带 schedule，不能把已有值清掉
+            if (schedule != null) put("schedule", schedule)
             put("updated_at", at)
         }
         writableDatabase.update("workers", values, "id=?", arrayOf(workerId))
@@ -555,6 +602,8 @@ class AgentStore(context: Context) :
         },
         createdAt = c.getLong(9),
         updatedAt = c.getLong(10),
+        // 定时任务开的 Worker（协议 §7.2）；普通 Worker 为 null
+        schedule = c.stringOrNull(13),
     )
 
     // ------------------------------------------------------------------- 块
@@ -567,7 +616,7 @@ class AgentStore(context: Context) :
      */
     fun blocks(workerId: String): List<WorkerBlock> =
         readableDatabase.rawQuery(
-            "SELECT block, kind, text, title, status, entries, at_ms, ord FROM blocks " +
+            "SELECT block, kind, text, title, status, entries, at_ms, ord, images FROM blocks " +
                 "WHERE worker_id=? ORDER BY ord ASC",
             arrayOf(workerId),
         ).use { c ->
@@ -584,6 +633,7 @@ class AgentStore(context: Context) :
                             entries = decodeEntries(c.stringOrNull(5)),
                             at = c.getLong(6),
                             order = c.getLong(7),
+                            images = decodeImages(c.stringOrNull(8)),
                         ),
                     )
                 }
@@ -599,7 +649,7 @@ class AgentStore(context: Context) :
      */
     fun block(workerId: String, block: String): BlockData? =
         readableDatabase.rawQuery(
-            "SELECT kind, text, title, status, entries FROM blocks WHERE worker_id=? AND block=?",
+            "SELECT kind, text, title, status, entries, images FROM blocks WHERE worker_id=? AND block=?",
             arrayOf(workerId, block),
         ).use { c ->
             if (!c.moveToFirst()) {
@@ -612,6 +662,7 @@ class AgentStore(context: Context) :
                     title = c.stringOrNull(2),
                     status = c.stringOrNull(3),
                     entries = decodeEntries(c.stringOrNull(4)),
+                    images = decodeImages(c.stringOrNull(5)),
                 )
             }
         }
@@ -631,6 +682,7 @@ class AgentStore(context: Context) :
             put("title", data.title)
             put("status", data.status)
             put("entries", encodeEntries(data.entries))
+            put("images", encodeImages(data.images))
             put("at_ms", at)
         }
         if (db.update("blocks", values, "worker_id=? AND block=?", arrayOf(workerId, data.block)) > 0) return
@@ -646,24 +698,28 @@ class AgentStore(context: Context) :
      * @param workerId Worker id
      * @param block 块 id（用发送序号命名，保证唯一）
      * @param text 发出的文本
+     * @param images 发出的图片 blob id（气泡按 id 从 [AgentImageCache] 取图）
      * @param at 发送时间
      */
-    fun insertPendingUserBlock(workerId: String, block: String, text: String, at: Long) {
-        upsertBlock(workerId, BlockData(block = block, kind = "user", text = text), at)
+    fun insertPendingUserBlock(workerId: String, block: String, text: String, images: List<String>, at: Long) {
+        upsertBlock(workerId, BlockData(block = block, kind = "user", text = text, images = images), at)
     }
 
     /**
      * 删掉内容相同的本地乐观 user 块 —— daemon 用它自己的 `u<k>` 块回执时调用，避免气泡重复。
      *
+     * 文本和图片引用都要一致才删：连着发两条纯图片消息时，先到的回执不会把后一条也带走。
+     *
      * @param workerId Worker id
      * @param text daemon 回执里的文本
+     * @param images daemon 回执里的图片 blob id
      */
-    fun deletePendingUserBlocks(workerId: String, text: String?) {
+    fun deletePendingUserBlocks(workerId: String, text: String?, images: List<String>) {
         if (text == null) return
         writableDatabase.delete(
             "blocks",
-            "worker_id=? AND block LIKE 'u_pending\\_%' ESCAPE '\\' AND text=?",
-            arrayOf(workerId, text),
+            "worker_id=? AND block LIKE 'u_pending\\_%' ESCAPE '\\' AND text=? AND IFNULL(images, '')=?",
+            arrayOf(workerId, text, encodeImages(images) ?: ""),
         )
     }
 
@@ -810,6 +866,110 @@ class AgentStore(context: Context) :
      */
     fun deleteMeshApprovalsOfDevice(deviceId: String) {
         writableDatabase.delete("mesh_approvals", "from_device=? OR target_device=?", arrayOf(deviceId, deviceId))
+    }
+
+    // ------------------------------------------------------------------ 定时任务
+
+    /**
+     * 读出每台设备最近一次的定时任务快照（协议 §7.9）。
+     *
+     * 任务的真身在 daemon 的库里，这里只是让 App 重启、电脑离线时仍能看到上次已知的列表。
+     *
+     * @return 设备 id → 该设备的任务（按任务 id 升序）；没有任务的设备没有这个 key
+     */
+    fun schedules(): Map<String, List<DeviceSchedule>> =
+        readableDatabase.rawQuery(
+            "SELECT device_id, id, title, agent, cwd, prompt, trigger, enabled, worker, " +
+                "next_run, last_run, last_worker, last_error FROM schedules ORDER BY device_id ASC, id ASC",
+            null,
+        ).use { c ->
+            val grouped = LinkedHashMap<String, MutableList<DeviceSchedule>>()
+            while (c.moveToNext()) {
+                val deviceId = c.getString(0)
+                // 触发方式存坏了（或不认识的 kind）就跳过这一行，界面不该显示改不了的任务
+                val schedule = readSchedule(c, 1) ?: continue
+                // 同一个 device_id 的行是挨着的（ORDER BY 保证），逐行追加就行
+                grouped.getOrPut(deviceId) { mutableListOf() } += schedule
+            }
+            grouped
+        }
+
+    /**
+     * 用一份 `schedule.list` 整体替换某台设备的任务 —— 设备推的永远是全量列表（协议 §7.9）。
+     *
+     * 整体替换而不是逐条 upsert：手机上删掉的任务因此不会残留（设备已经不认它了）。
+     *
+     * @param deviceId 设备 id
+     * @param schedules 该设备的全部任务
+     */
+    fun replaceSchedules(deviceId: String, schedules: List<DeviceSchedule>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("schedules", "device_id=?", arrayOf(deviceId))
+            for (schedule in schedules) {
+                db.insertWithOnConflict(
+                    "schedules", null,
+                    scheduleValues(deviceId, schedule),
+                    SQLiteDatabase.CONFLICT_REPLACE,
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /**
+     * 把一条任务编成一行（不含 device_id 的部分由调用方补）。
+     *
+     * @param deviceId 设备 id
+     * @param schedule 任务
+     * @return 行内容
+     */
+    private fun scheduleValues(deviceId: String, schedule: DeviceSchedule): ContentValues = ContentValues().apply {
+        put("device_id", deviceId)
+        put("id", schedule.id)
+        put("title", schedule.title)
+        put("agent", schedule.agent)
+        put("cwd", schedule.cwd)
+        put("prompt", schedule.prompt)
+        // 与协议的 trigger 对象同形，读回时走同一套解析
+        put("trigger", AgentJson.stringify(AgentProtocol.encodeScheduleTrigger(schedule.trigger)))
+        put("enabled", if (schedule.enabled) 1 else 0)
+        put("worker", schedule.worker)
+        put("next_run", schedule.nextRun)
+        put("last_run", schedule.lastRun)
+        put("last_worker", schedule.lastWorker)
+        put("last_error", schedule.lastError)
+    }
+
+    /**
+     * 把游标当前行读成 [DeviceSchedule]。
+     *
+     * @param c 指向 schedules 查询结果的行
+     * @param from 第一个字段（device_id 之后）的列下标
+     * @return 任务；trigger 列损坏或是旧手机不认识的 kind 时返回 null（整条跳过）
+     */
+    private fun readSchedule(c: Cursor, from: Int): DeviceSchedule? {
+        val triggerJson = c.stringOrNull(from + 5) ?: return null
+        val trigger = AgentProtocol.parseScheduleTrigger(
+            runCatching { AgentJson.parse(triggerJson) }.getOrNull(),
+        ) ?: return null
+        return DeviceSchedule(
+            id = c.getString(from),
+            title = c.getString(from + 1),
+            agent = c.getString(from + 2),
+            cwd = c.getString(from + 3),
+            prompt = c.getString(from + 4),
+            trigger = trigger,
+            enabled = c.getLong(from + 6) != 0L,
+            worker = c.stringOrNull(from + 7),
+            nextRun = c.longOrNull(from + 8),
+            lastRun = c.longOrNull(from + 9),
+            lastWorker = c.stringOrNull(from + 10),
+            lastError = c.stringOrNull(from + 11),
+        )
     }
 
     // ------------------------------------------------------------------ 提问
@@ -966,11 +1126,14 @@ class AgentStore(context: Context) :
                     "icon" to it.icon,
                     "ready" to it.ready,
                     "note" to it.note,
+                    // 能不能接入已有会话（协议 §7.2）：不存下来重启后「接入会话」入口就没了
+                    "sessions" to it.sessions,
                 )
             },
             // 与 device.info 同形，旧行读回时按缺省值处理（协议 §7.5）
             "policy" to AgentProtocol.encodeDevicePolicy(info.policy),
             "agent_overrides" to info.agentOverrides.map { AgentProtocol.encodeAgentOverride(it) },
+            "image_input" to info.supportsImages,
         ),
     )
 
@@ -994,6 +1157,7 @@ class AgentStore(context: Context) :
             agents = m.arr("agents").orEmpty().mapNotNull { AgentProtocol.parseAgentInfo(it) },
             policy = AgentProtocol.parseDevicePolicy(m.obj("policy")),
             agentOverrides = m.arr("agent_overrides").orEmpty().mapNotNull { AgentProtocol.parseAgentOverride(it) },
+            supportsImages = m.bool("image_input") ?: false,
         )
     }
 
@@ -1017,6 +1181,30 @@ class AgentStore(context: Context) :
     private fun decodeEntries(json: String?): List<Pair<String, String>>? {
         if (json == null) return null
         return AgentProtocol.parsePlanEntries(runCatching { AgentJson.parse(json) }.getOrNull() as? List<Any?>)
+    }
+
+    /**
+     * 把块的图片 blob id 列表编成 JSON 数组。
+     *
+     * @param images blob id
+     * @return JSON 文本；空列表返回 null（列里就是 NULL）
+     */
+    private fun encodeImages(images: List<String>): String? {
+        if (images.isEmpty()) return null
+        return AgentJson.stringify(images)
+    }
+
+    /**
+     * 把块的图片列解析回 blob id 列表。
+     *
+     * @param json 列内容
+     * @return blob id；空/损坏时返回空列表
+     */
+    private fun decodeImages(json: String?): List<String> {
+        if (json == null) return emptyList()
+        return (runCatching { AgentJson.parse(json) }.getOrNull() as? List<Any?>)
+            .orEmpty()
+            .mapNotNull { it as? String }
     }
 
     /**
@@ -1071,7 +1259,9 @@ class AgentStore(context: Context) :
 
     private companion object {
         const val DB_NAME = "nion_agent.db"
-        const val VERSION = 4
+
+        /** 库版本：5 → 6 加了定时任务表与 workers.schedule 列（协议 §7.9 / §7.2） */
+        const val VERSION = 6
         const val KEY_SERVER_URL = "server_url"
     }
 }

@@ -2,6 +2,8 @@ package com.echonion.nion.ui.task
 
 import com.echonion.nion.ui.components.TaskCheckbox
 import com.echonion.nion.ui.theme.NionAlpha
+import com.echonion.nion.ui.theme.gap
+import com.echonion.nion.ui.theme.NionBorder
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -228,7 +230,7 @@ private fun MainTaskRow(
         else RoundedCornerShape(topStart = NionRadius, topEnd = NionRadius, bottomStart = 0.dp, bottomEnd = 0.dp)
 
     val borderColor = MaterialTheme.colorScheme.primary
-    val borderWidth = with(LocalDensity.current) { 2.dp.toPx() }
+    val borderWidth = with(LocalDensity.current) { NionBorder.toPx() }
 
     // 将 TaskItem 映射为共享数据模型
     val cardModel = remember(task) {
@@ -278,7 +280,7 @@ private fun MainTaskRow(
             .then(
                 when {
                     isGroupSelected -> Modifier.groupBorder(true, isGroupLast, borderColor, borderWidth)
-                    isSelected -> Modifier.border(BorderStroke(2.dp, borderColor), shape)
+                    isSelected -> Modifier.border(BorderStroke(NionBorder, borderColor), shape)
                     else -> Modifier
                 }
             ),
@@ -416,7 +418,7 @@ private fun SubTaskRow(
         RoundedCornerShape(0.dp)
 
     val borderColor = MaterialTheme.colorScheme.primary
-    val borderWidth = with(androidx.compose.ui.platform.LocalDensity.current) { 2.dp.toPx() }
+    val borderWidth = with(androidx.compose.ui.platform.LocalDensity.current) { NionBorder.toPx() }
 
     Row(
         modifier = modifier
@@ -425,7 +427,7 @@ private fun SubTaskRow(
             .then(
                 when {
                     isGroupSelected -> Modifier.groupBorder(false, item.isGroupLast, borderColor, borderWidth)
-                    isSelected -> Modifier.border(BorderStroke(2.dp, borderColor), shape)
+                    isSelected -> Modifier.border(BorderStroke(NionBorder, borderColor), shape)
                     else -> Modifier
                 }
             )
@@ -435,7 +437,7 @@ private fun SubTaskRow(
                 indication = null,
                 onClick = { onClick(task) },
             )
-            .padding(start = indent + 16.dp, end = 16.dp, top = 6.dp, bottom = 6.dp),
+            .padding(start = indent + gap(16.dp), end = gap(16.dp), top = gap(6.dp), bottom = gap(6.dp)),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (isNotebook) {

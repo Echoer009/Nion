@@ -271,4 +271,24 @@ val ArrowUp: ImageVector by lazy { buildLucide("ArrowUp", listOf("m5,12l7,-7l7,7
 /** lucide:external-link */
 val ExternalLink: ImageVector by lazy { buildLucide("ExternalLink", listOf("M15,3h6v6", "M10,14L21,3", "M18,13v6a2,2 0 0,1 -2,2H5a2,2 0 0,1 -2,-2V8a2,2 0 0,1 2,-2h6")) }
 
+
+/** lucide:folder */
+val Folder: ImageVector by lazy { buildLucide("Folder", listOf("M20,20a2,2 0 0,0 2,-2V8a2,2 0 0,0 -2,-2h-7.9a2,2 0 0,1 -1.69,-0.9L9.6,3.9A2,2 0 0,0 7.93,3H4a2,2 0 0,0 -2,2v13a2,2 0 0,0 2,2Z")) }
+
+
+/** lucide:hard-drive */
+val HardDrive: ImageVector by lazy { buildLucide("HardDrive", listOf("M22,12H2", "M5.45,5.11L2,12v6a2,2 0 0,0 2,2h16a2,2 0 0,0 2,-2v-6l-3.45,-6.89A2,2 0 0,0 16.76,4H7.24a2,2 0 0,0 -1.79,1.11z", "M6,16h0.01", "M10,16h0.01")) }
+
+
+/** lucide:shield-check */
+val ShieldCheck: ImageVector by lazy { buildLucide("ShieldCheck", listOf("M20,13c0,5 -3.5,7.5 -7.66,8.95a1,1 0 0,1 -0.67,-0.01C7.5,20.5 4,18 4,13V6a1,1 0 0,1 1,-1c2,0 4.5,-1.2 6.24,-2.72a1.17,1.17 0 0,1 1.52,0C14.51,3.81 17,5 19,5a1,1 0 0,1 1,1z", "m9,12l2,2l4,-4")) }
+
+
+/** lucide:zap */
+val Zap: ImageVector by lazy { buildLucide("Zap", listOf("M4,14a1,1 0 0,1 -0.78,-1.63l9.9,-10.2a0.5,0.5 0 0,1 0.86,0.46l-1.92,6.02A1,1 0 0,0 13,10h7a1,1 0 0,1 0.78,1.63l-9.9,10.2a0.5,0.5 0 0,1 -0.86,-0.46l1.92,-6.02A1,1 0 0,0 11,14z")) }
+
+
+/** lucide:clock */
+val Clock: ImageVector by lazy { buildLucide("Clock", listOf("M22,12A10,10 0 0,1 12,22A10,10 0 0,1 2,12A10,10 0 0,1 22,12Z", "M12,6v6l4,2")) }
+
 }

@@ -67,6 +67,10 @@ import com.echonion.nion.ui.companion.MarkdownText
 import com.echonion.nion.ui.theme.CustomThemeEntry
 import com.echonion.nion.ui.theme.NionColorTheme
 import com.echonion.nion.ui.theme.NionTheme
+import com.echonion.nion.ui.theme.loadUiPrefs
+import com.echonion.nion.ui.theme.NionMotion
+import androidx.compose.ui.platform.compositionContext
+import androidx.compose.ui.platform.createLifecycleAwareWindowRecomposer
 import com.echonion.nion.ui.theme.ThemePalette
 import uniffi.nion_core.StickerData
 import com.echonion.nion.ui.icons.LucideIcons
@@ -218,6 +222,8 @@ class ReminderFloatingService : Service() {
             // 设置 Lifecycle 和 SavedState 树，Compose 才能正常工作
             setViewTreeLifecycleOwner(lifecycleOwner)
             setViewTreeSavedStateRegistryOwner(lifecycleOwner)
+            // 悬浮窗也用装了 NionMotion 的 Recomposer，动画跟着「设置 → 外观 → 动画」走
+            compositionContext = createLifecycleAwareWindowRecomposer(NionMotion, lifecycleOwner.lifecycle)
 
             setContent {
                 // 从 NionApp 获取当前主题设置
@@ -245,7 +251,7 @@ class ReminderFloatingService : Service() {
                 }
                 val stickers = remember { app.core.getStickers() }
 
-                NionTheme(palette = themePalette) {
+                NionTheme(palette = themePalette, ui = loadUiPrefs(app.core)) {
                     FloatingReminderCard(
                         taskTitle = taskTitle,
                         message = message,

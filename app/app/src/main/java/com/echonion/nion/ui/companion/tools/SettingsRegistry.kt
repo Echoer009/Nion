@@ -16,6 +16,9 @@ import com.echonion.nion.ui.music.MusicSettings
 import com.echonion.nion.ui.music.MusicSource
 import com.echonion.nion.ui.settings.CitiesProvider
 import com.echonion.nion.ui.theme.CustomThemeEntry
+import com.echonion.nion.ui.theme.UiSetting
+import com.echonion.nion.ui.bottomNavItems
+import com.echonion.nion.ui.loadNavTabs
 import com.echonion.nion.ui.theme.NionColorTheme
 import org.json.JSONArray
 import org.json.JSONObject
@@ -91,6 +94,9 @@ object SettingsRegistry {
 
     /** 设备设置项 id 的前缀，形如 `device.<设备 id>.<字段>` */
     private const val DEVICE_PREFIX = "device."
+
+    /** 底部导航布局的设置项 id，值格式同 [com.echonion.nion.ui.NavTabs.encode]。 */
+    private const val NAV_TABS_ID = "ui.nav_tabs"
 
     /** 手动指定位置的坐标 key，与设置页写的是同一个（LocationHelper 里是私有常量） */
     private const val MANUAL_LOCATION_KEY = "user_manual_location"
@@ -170,7 +176,8 @@ object SettingsRegistry {
                 core.getSetting("llm_model"),
             ).joinToString(" / ")
             "theme" -> currentThemeName(core)
-            else -> null
+            NAV_TABS_ID -> loadNavTabs(core).encode()
+            else -> UiSetting.byId(id)?.read(core)
         }
     }
 
@@ -251,7 +258,16 @@ object SettingsRegistry {
                 app().notifyDataChanged(setOf(DataType.MUSIC_DATA))
             }
             "agent.server_url" -> AgentHubRegistry.api.setServerUrl(value.trim())
-            else -> {}
+            NAV_TABS_ID -> {
+                core.setSetting("ui_nav_tabs", value.replace(" ", ""))
+                // NionApp 收到 SETTINGS 变更后重读底部导航
+                app().notifyDataChanged(setOf(DataType.SETTINGS))
+            }
+            else -> UiSetting.byId(id)?.let { setting ->
+                core.setSetting(setting.key, value)
+                // NionApp 收到 SETTINGS 变更后重读外观设置，全 App 立即生效
+                app().notifyDataChanged(setOf(DataType.SETTINGS))
+            }
         }
     }
 
@@ -351,7 +367,25 @@ object SettingsRegistry {
             level = SettingLevel.READONLY,
             hint = "用 switch_theme / create_theme / update_colors 等动作修改",
         ),
-    )
+        SettingItem(
+            id = NAV_TABS_ID,
+            title = "底部导航",
+            type = SettingType.TEXT,
+            level = SettingLevel.DIRECT,
+            hint = "底部 tab 的顺序和隐藏：逗号分隔，按从左到右排，前面加 - 表示隐藏；" +
+                bottomNavItems.joinToString("、") { "${it.route}=${it.label}" } +
+                "。例：tasks,schedule,-pomodoro,music,agent,settings；至少留一个不藏",
+        ),
+    ) + UiSetting.entries.map { setting ->
+        SettingItem(
+            id = setting.id,
+            title = setting.title,
+            type = SettingType.ENUM,
+            level = SettingLevel.DIRECT,
+            options = setting.options,
+            hint = "${setting.hint}；默认 ${setting.default}",
+        )
+    }
 
     /**
      * 拼联网搜索服务商的提示：哪些已经配好 key。只报有没有，绝不带上 key 本身。

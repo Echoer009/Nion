@@ -1,6 +1,8 @@
 package com.echonion.nion.ui.components
 
 import com.echonion.nion.ui.theme.NionAlpha
+import com.echonion.nion.ui.theme.gap
+import com.echonion.nion.ui.theme.NionBorder
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
@@ -478,10 +480,10 @@ fun SharedTaskList(
                                     stiffness = Spring.StiffnessMediumLow,
                                 ),
                             )
-                        .padding(vertical = 4.dp)
+                        .padding(vertical = gap(4.dp))
                         .then(
                             if (isSelected) Modifier.border(
-                                BorderStroke(2.dp, MaterialTheme.colorScheme.primary),
+                                BorderStroke(NionBorder, MaterialTheme.colorScheme.primary),
                                 cardShape,
                             ) else Modifier
                         )

@@ -3,6 +3,7 @@ package com.echonion.nion.ui.agent
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Rect
 
 /** Agent 页当前显示的是哪一屏。 */
 sealed interface AgentPage {
@@ -17,9 +18,6 @@ sealed interface AgentPage {
 
     /** 登录与 Team */
     data object Team : AgentPage
-
-    /** 某台设备的设置（权限、配置、操作、修改记录） */
-    data class Device(val id: String) : AgentPage
 }
 
 /**
@@ -29,6 +27,12 @@ sealed interface AgentPage {
 class AgentNav {
     /** 当前屏 */
     var page: AgentPage by mutableStateOf(AgentPage.List)
+
+    /** 抽屉里正在设置的设备 id：非空时设备抽屉变宽、这台设备原地展开成设置（不跳页） */
+    var deviceSettings by mutableStateOf<String?>(null)
+
+    /** 打开 Worker 对话页时被点卡片在窗口里的矩形；对话页从这里长出来、缩回这里（null = 从中央长出） */
+    var workerOrigin by mutableStateOf<Rect?>(null)
 
     /** 「连接电脑」浮层是否展开（叠在列表之上） */
     var showConnect by mutableStateOf(false)

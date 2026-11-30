@@ -3,6 +3,7 @@ package com.echonion.nion.ui.task
 import com.echonion.nion.ui.notebook.NotebookContent
 import com.echonion.nion.ui.notebook.NotebookEditor
 import com.echonion.nion.ui.theme.NionAlpha
+import com.echonion.nion.ui.theme.NionInputBorder
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ExperimentalSharedTransitionApi
@@ -829,7 +830,7 @@ private fun AddNoteOverlay(
                     placeholder = { Text("标题") },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .border(3.dp, MaterialTheme.colorScheme.outline, NionShape)
+                        .border(NionInputBorder, MaterialTheme.colorScheme.outline, NionShape)
                         .focusRequester(focusRequester),
                     shape = NionShape,
                     colors = OutlinedTextFieldDefaults.colors(
@@ -847,7 +848,7 @@ private fun AddNoteOverlay(
                     placeholder = { Text("开始写笔记...") },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .border(3.dp, MaterialTheme.colorScheme.outline, NionShape),
+                        .border(NionInputBorder, MaterialTheme.colorScheme.outline, NionShape),
                     shape = NionShape,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = Color.Transparent,
@@ -1007,7 +1008,7 @@ private fun AddTaskOverlay(
                                 placeholder = { Text("标题") },
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .border(3.dp, MaterialTheme.colorScheme.outline, NionShape)
+                                    .border(NionInputBorder, MaterialTheme.colorScheme.outline, NionShape)
                                     .focusRequester(focusRequester),
                                 shape = NionShape,
                                 colors = OutlinedTextFieldDefaults.colors(
@@ -1030,7 +1031,7 @@ private fun AddTaskOverlay(
                                     placeholder = { Text("描述") },
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .border(3.dp, MaterialTheme.colorScheme.outline, NionShape),
+                                        .border(NionInputBorder, MaterialTheme.colorScheme.outline, NionShape),
                                     shape = NionShape,
                                     colors = OutlinedTextFieldDefaults.colors(
                                         focusedBorderColor = Color.Transparent,

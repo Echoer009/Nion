@@ -183,11 +183,19 @@ fun DualPanelLayout(
     val leftPx = with(LocalDensity.current) { leftPanelWidth.toPx() }
     val rightPx = with(LocalDensity.current) { rightPanelWidth.toPx() }
     val noShape = RoundedCornerShape(0.dp)
+    // graphicsLayer 块不是 Composable，圆角形状要在外面先取出来
+    val panelShape = NionShape
 
     SideEffect {
         state.scope = coroutineScope
+        // 左面板开着时宽度变了（Agent 抽屉长成设备设置）：主内容跟着推到新宽度。
+        // 只在宽度真的变化时贴，拖拽引起的重组不受影响
+        val resized = state.leftWidthPx != leftPx
         state.leftWidthPx = leftPx
         state.rightWidthPx = rightPx
+        if (resized && state.isOpen && state.offset.value > 0f && !state.offset.isRunning) {
+            coroutineScope.launch { state.offset.snapTo(leftPx) }
+        }
     }
 
     Box(modifier = modifier.fillMaxSize()) {
@@ -233,7 +241,7 @@ fun DualPanelLayout(
                     scaleX = 1f - fraction * 0.05f
                     scaleY = 1f - fraction * 0.05f
                     // 主内容卡不做投影：深色沉浸底下阴影突兀（用户要求删除）
-                    shape = if (fraction > 0.01f) NionShape else noShape
+                    shape = if (fraction > 0.01f) panelShape else noShape
                     clip = true
                 }
                 .draggable(

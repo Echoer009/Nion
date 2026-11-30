@@ -18,6 +18,9 @@ import com.echonion.nion.ui.NionApp
 import com.echonion.nion.ui.music.MusicSettings
 import com.echonion.nion.ui.music.MusicSource
 import kotlinx.coroutines.Dispatchers
+import androidx.compose.ui.platform.compositionContext
+import androidx.compose.ui.platform.createLifecycleAwareWindowRecomposer
+import com.echonion.nion.ui.theme.NionMotion
 import kotlinx.coroutines.launch
 
 /**
@@ -92,6 +95,14 @@ class MainActivity : ComponentActivity() {
 
         // 解析初始 intent（app 从通知冷启动时）
         parseIntentExtras(intent)
+
+        // 全 App 动画倍数：把装了 NionMotion 的 Recomposer 挂到内容根上，setContent 的 ComposeView 会用它，
+        // 所有 Compose 动画都按「设置 → 外观 → 动画」缩放；系统里关了动画（缩放 0）时照样全关
+        NionMotion.system = android.provider.Settings.Global.getFloat(
+            contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f,
+        )
+        val contentRoot = findViewById<android.view.View>(android.R.id.content)
+        contentRoot.compositionContext = contentRoot.createLifecycleAwareWindowRecomposer(NionMotion, lifecycle)
 
         setContent {
             NionApp()

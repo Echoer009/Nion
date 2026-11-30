@@ -4,6 +4,8 @@ import android.util.Log
 import com.echonion.nion.ui.companion.tools.ToolRegistry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -372,15 +374,27 @@ object ChatService {
         currentRoute: String? = null,
         onTextDelta: (String) -> Unit,
     ): Result<ChatResponse> = withContext(Dispatchers.IO) {
-        // 本次请求所在协程：用户点「停止」取消它时，用来掐断 HTTP 连接
-        val job = coroutineContext[Job]!!
+        // 用户点「停止」取消本协程时，看门协程立刻收到取消，在 finally 里掐断连接，
+        // 阻塞在 socket 读取上的 IO 线程随即抛异常退出。
+        // 以前用 job.invokeOnCompletion 掐断，但「完成」要等阻塞读取自己返回，也就是等模型说完，
+        // 所以停止要等整段回复流完才生效
+        val guard = StreamGuard(coroutineContext[Job]!!)
+        val watcher = launch {
+            try {
+                awaitCancellation()
+            } finally {
+                guard.cancelAll()
+            }
+        }
         try {
             when (provider.apiType) {
-                ApiType.OPENAI_COMPATIBLE -> chatStreamOpenAI(provider.baseUrl, apiKey, model, messages, currentRoute, job, onTextDelta)
-                ApiType.ANTHROPIC -> chatStreamAnthropic(provider.baseUrl, apiKey, model, messages, currentRoute, job, onTextDelta)
+                ApiType.OPENAI_COMPATIBLE -> chatStreamOpenAI(provider.baseUrl, apiKey, model, messages, currentRoute, guard, onTextDelta)
+                ApiType.ANTHROPIC -> chatStreamAnthropic(provider.baseUrl, apiKey, model, messages, currentRoute, guard, onTextDelta)
             }
         } catch (e: Exception) {
             Result.failure(Exception("流式网络请求异常: ${e.message}", e))
+        } finally {
+            watcher.cancel()
         }
     }
 
@@ -411,7 +425,7 @@ object ChatService {
         model: String,
         messages: List<JSONObject>,
         currentRoute: String? = null,
-        job: Job,
+        guard: StreamGuard,
         onTextDelta: (String) -> Unit,
     ): Result<ChatResponse> {
         val url = "$baseUrl/chat/completions"
@@ -432,7 +446,7 @@ object ChatService {
             .build()
 
         // 执行流式请求，统一处理 HTTP 层错误
-        val response = executeStreamRequest(httpRequest, job)
+        val response = executeStreamRequest(httpRequest, guard)
             .getOrElse { return Result.failure(it) }
 
         // SSE 流式读取的累积状态
@@ -511,7 +525,7 @@ object ChatService {
         model: String,
         messages: List<JSONObject>,
         currentRoute: String? = null,
-        job: Job,
+        guard: StreamGuard,
         onTextDelta: (String) -> Unit,
     ): Result<ChatResponse> {
         val url = "$baseUrl/messages"
@@ -554,7 +568,7 @@ object ChatService {
             .build()
 
         // 执行流式请求，统一处理 HTTP 层错误
-        val response = executeStreamRequest(httpRequest, job)
+        val response = executeStreamRequest(httpRequest, guard)
             .getOrElse { return Result.failure(it) }
 
         // SSE 流式读取的累积状态
@@ -623,13 +637,12 @@ object ChatService {
      * 成功时返回 OkHttp Response（调用方负责关闭），失败时返回异常。
      *
      * @param httpRequest 已构建好的 OkHttp Request
-     * @param job 请求所在协程，被取消（用户点「停止」）时掐断连接
+     * @param guard 本次流式请求的取消看门；连接登记进去，用户点「停止」时被立刻掐断
      * @return 成功返回 Response，失败返回 Exception
      */
-    private fun executeStreamRequest(httpRequest: Request, job: Job): Result<okhttp3.Response> {
+    private fun executeStreamRequest(httpRequest: Request, guard: StreamGuard): Result<okhttp3.Response> {
         val call = streamingClient.newCall(httpRequest)
-        // 阻塞中的读取只有掐断连接才会立刻抛异常退出；协程正常结束时 cancel 是空操作
-        job.invokeOnCompletion { call.cancel() }
+        guard.register(call)
         val response = call.execute()
         if (!response.isSuccessful) {
             val errorBody = response.body?.string() ?: "未知错误"
@@ -1421,5 +1434,27 @@ object ChatService {
         }
         // 规范化序列化，保证 cache_control 字段的 key 顺序稳定
         return JsonCanonicalizer.canonicalize(result)
+    }
+}
+/**
+ * 一次流式请求的取消看门：登记本次用到的 HTTP 连接，用户点「停止」时一次掐断。
+ *
+ * 登记发生在请求线程、掐断发生在看门协程，两边可能交错：掐断先跑完、连接后登记时，
+ * 登记那一刻发现协程已经不活跃就自己掐断，不会漏。
+ *
+ * @param job 请求所在协程
+ */
+private class StreamGuard(private val job: Job) {
+    private val calls = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Call>()
+
+    /** 登记一条连接；协程已被取消时当场掐断。 */
+    fun register(call: okhttp3.Call) {
+        calls.add(call)
+        if (!job.isActive) call.cancel()
+    }
+
+    /** 掐断已登记的全部连接。 */
+    fun cancelAll() {
+        calls.forEach { it.cancel() }
     }
 }

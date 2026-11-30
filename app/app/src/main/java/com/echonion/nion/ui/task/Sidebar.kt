@@ -210,7 +210,7 @@ fun SidebarContent(
                 ) { checklist ->
                     val counts = customCounts[checklist.id] ?: Pair(0, 0)
                     ReorderableItem(state = reorderableState, key = checklist.id) { isDragging ->
-                        val cardShape = remember { NionShape }
+                        val cardShape = NionShape
                         Box(
                             modifier = Modifier
                                 .longPressDraggableHandle(

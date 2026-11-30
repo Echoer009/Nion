@@ -109,6 +109,13 @@ import kotlinx.coroutines.withContext
 import com.echonion.nion.ui.icons.LucideIcons
 import com.echonion.nion.ui.theme.NionRadius
 import com.echonion.nion.ui.theme.NionShape
+import com.echonion.nion.ui.theme.UiSetting
+import com.echonion.nion.ui.NavTabs
+import com.echonion.nion.ui.loadNavTabs
+import com.echonion.nion.ui.navItem
+import com.echonion.nion.ui.saveNavTabs
+import com.echonion.nion.NionApp
+import com.echonion.nion.ui.companion.tools.DataType
 
 /**
  * 设置页面 —— 应用配置中心。
@@ -236,6 +243,23 @@ fun SettingsScreen(
                 onCustomThemeSelect = onCustomThemeSelect,
                 onCustomThemeDelete = onCustomThemeDelete,
                 onCustomThemeRename = onCustomThemeRename,
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // ── 外观区域（区域标题使用 secondary）：圆角、字号、间距、描边、动画 ──
+            Text(
+                "外观",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.secondary,
+            )
+            AppearanceCard(
+                core = core,
+                onChanged = {
+                    // NionApp 收到 SETTINGS 变更后重读外观设置，全 App 立即生效
+                    (app as NionApp).notifyDataChanged(setOf(DataType.SETTINGS))
+                },
             )
 
             Spacer(modifier = Modifier.height(8.dp))
@@ -1757,6 +1781,212 @@ private fun LocationCard(
                             onCitySelect = onCitySelect,
                         )
                     }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 外观卡片：折叠态只有一行（图标 + 「界面样式」+ 当前取值摘要 + 箭头），点开才露出
+ * 圆角、字号、间距、描边、动画五组选择。展开收起的动画、箭头旋转照 [ThemeSelectorCard]。
+ * 选项来自 [UiSetting]，和伙伴的 settings 工具是同一张表。
+ *
+ * @param core 读写设置
+ * @param onChanged 写完设置后触发（通知 NionApp 重读外观）
+ */
+@Composable
+private fun AppearanceCard(core: NionCore, onChanged: () -> Unit) {
+    // 展开/折叠状态
+    var isExpanded by remember { mutableStateOf(false) }
+    // 箭头旋转动画（0° 折叠 → 180° 展开）
+    val arrowRotation by animateFloatAsState(
+        targetValue = if (isExpanded) 180f else 0f,
+        animationSpec = tween(250, easing = FastOutSlowInEasing),
+        label = "appearanceArrowRotation",
+    )
+    // 每项的当前值；点选后先改本地状态，按钮立即高亮
+    var values by remember { mutableStateOf(UiSetting.entries.associateWith { it.read(core) }) }
+    // 底部导航布局；点选后先改本地状态，按钮立即高亮
+    var navTabs by remember { mutableStateOf(loadNavTabs(core)) }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // ── 折叠态标题行（点击展开/折叠） ──
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { isExpanded = !isExpanded }
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    LucideIcons.Settings,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.size(24.dp),
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "界面样式",
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        // 摘要：圆角 12 · 字号 标准 · 间距 标准 · 描边 2 · 动画 标准
+                        UiSetting.entries.joinToString(" · ") { "${it.title} ${values.getValue(it)}" },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                // 展开箭头（带旋转动画）
+                Icon(
+                    LucideIcons.ChevronDown,
+                    contentDescription = if (isExpanded) "收起" else "展开",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .size(24.dp)
+                        .rotate(arrowRotation),
+                )
+            }
+
+            // ── 展开态：五组选择 ──
+            AnimatedVisibility(
+                visible = isExpanded,
+                enter = androidx.compose.animation.expandVertically(
+                    animationSpec = tween(250, easing = FastOutSlowInEasing),
+                    expandFrom = Alignment.Top,
+                ),
+                exit = androidx.compose.animation.shrinkVertically(
+                    animationSpec = tween(200, easing = FastOutSlowInEasing),
+                    shrinkTowards = Alignment.Top,
+                ),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    for (setting in UiSetting.entries) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                setting.title,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            OptionSelector(
+                                options = setting.options,
+                                selected = values.getValue(setting),
+                                onSelect = { option ->
+                                    values = values + (setting to option)
+                                    core.setSetting(setting.key, option)
+                                    onChanged()
+                                },
+                            )
+                        }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            "底部导航（点一下显示 / 隐藏；在底部栏长按 tab 可拖动换位）",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        NavTabsSelector(
+                            tabs = navTabs,
+                            onToggle = { route ->
+                                navTabs = navTabs.withHidden(route, hide = route !in navTabs.hidden)
+                                saveNavTabs(core, navTabs)
+                                onChanged()
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 底部导航的显示开关：按底部栏的顺序列出全部 tab 图标，显示中的用主题色填满，
+ * 点一下切换显示 / 隐藏（栏里最后一个不让藏）。样式同 [OptionSelector]。
+ *
+ * @param tabs 当前底部导航布局
+ * @param onToggle 点了某个 tab，传入 route
+ */
+@Composable
+private fun NavTabsSelector(tabs: NavTabs, onToggle: (String) -> Unit) {
+    Surface(
+        shape = NionShape,
+        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(modifier = Modifier.padding(4.dp)) {
+            for (route in tabs.order) {
+                val item = navItem(route)
+                val shown = route !in tabs.hidden
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(36.dp)
+                        .clip(NionShape)
+                        .background(if (shown) MaterialTheme.colorScheme.primary else Color.Transparent)
+                        .clickable { onToggle(route) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        item.icon,
+                        contentDescription = if (shown) "隐藏${item.label}" else "显示${item.label}",
+                        tint = if (shown) MaterialTheme.colorScheme.onPrimary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 分段选择按钮（照任务详情「不重复 / 每天」的样式），选中的用主题色填满。
+ *
+ * @param options 选项文字
+ * @param selected 当前选中的选项
+ * @param onSelect 点选某个选项时触发
+ */
+@Composable
+private fun OptionSelector(options: List<String>, selected: String, onSelect: (String) -> Unit) {
+    Surface(
+        shape = NionShape,
+        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(modifier = Modifier.padding(4.dp)) {
+            for (option in options) {
+                val isSelected = option == selected
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(36.dp)
+                        .clip(NionShape)
+                        .background(if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent)
+                        .clickable { onSelect(option) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        option,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                        color = if (isSelected) MaterialTheme.colorScheme.onPrimary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
                 }
             }
         }

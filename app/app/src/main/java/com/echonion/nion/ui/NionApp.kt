@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -17,14 +18,15 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsTopHeight
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -34,9 +36,10 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.Alignment
+import kotlinx.coroutines.delay
 import androidx.navigation.NavController
-import androidx.navigation.NavDestination
-import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -73,24 +76,10 @@ import com.echonion.nion.ui.task.taskViewModel
 import com.echonion.nion.ui.theme.CustomThemeEntry
 import com.echonion.nion.ui.theme.NionColorTheme
 import com.echonion.nion.ui.theme.NionTheme
+import com.echonion.nion.ui.theme.loadUiPrefs
 import com.echonion.nion.ui.theme.ThemePalette
 import kotlinx.coroutines.launch
 import com.echonion.nion.ui.icons.LucideIcons
-
-data class BottomNavItem(
-    val route: String,
-    val label: String,
-    val icon: androidx.compose.ui.graphics.vector.ImageVector,
-)
-
-val bottomNavItems = listOf(
-    BottomNavItem("tasks", "任务", LucideIcons.CircleCheck),
-    BottomNavItem("schedule", "日程", LucideIcons.Calendar),
-    BottomNavItem("pomodoro", "专注", LucideIcons.Timer),
-    BottomNavItem("music", "音乐", LucideIcons.Music),
-    BottomNavItem("agent", "Agent", LucideIcons.Sparkle),
-    BottomNavItem("settings", "设置", LucideIcons.Settings),
-)
 
 /** Fade Through 过渡动画：旧页面先淡出，再淡入新页面，中间有短暂空白帧 */
 private val fadeThroughEnter = androidx.compose.animation.fadeIn(
@@ -125,6 +114,12 @@ fun NionApp() {
     var themePalette by remember {
         mutableStateOf(loadThemePalette(core))
     }
+    // 外观设置（圆角、字号、间距、描边、动画），设置页和伙伴的 settings 工具都能改
+    var uiPrefs by remember { mutableStateOf(loadUiPrefs(core)) }
+    // 底部导航的顺序与隐藏（长按 tab 编辑、设置页、伙伴的 settings 工具都能改）
+    var navTabs by remember { mutableStateOf(loadNavTabs(core)) }
+    // 冷启动进第一个没被藏的 tab（「任务」被藏了就不进任务页）
+    val startRoute = remember { navTabs.visible.first().route }
     // 当前激活的预设名称（null 表示使用自定义主题），用于 SettingsScreen 高亮预设卡片
     var currentPresetName by remember {
         mutableStateOf(loadPresetName(core))
@@ -132,6 +127,8 @@ fun NionApp() {
     val dualState = remember { DualPanelState() }
     val viewModel = taskViewModel()
     val coroutineScope = rememberCoroutineScope()
+    /** 全局播放条实测高度（px），用来给音乐页以外的页面垫底 */
+    val miniBarHeightPx = remember { androidx.compose.runtime.mutableIntStateOf(0) }
     val navController = rememberNavController()
 
     // Super Agent 中枢：实现可能尚未注册（并行开发中），null 时 Agent 页显示引导文案
@@ -174,6 +171,8 @@ fun NionApp() {
             if (DataType.SETTINGS in event.types) {
                 themePalette = loadThemePalette(core)
                 currentPresetName = loadPresetName(core)
+                uiPrefs = loadUiPrefs(core)
+                navTabs = loadNavTabs(core)
             }
         }
     }
@@ -229,13 +228,17 @@ fun NionApp() {
         navigateToRoute(navController, "pomodoro")
     }
 
-    NionTheme(palette = themePalette) {
+    NionTheme(palette = themePalette, ui = uiPrefs) {
         // 用 Box 包裹，让悬浮卡片能覆盖在 Scaffold 上方
         Box {
             val navBackStackEntry by navController.currentBackStackEntryAsState()
             val currentDestination = navBackStackEntry?.destination
             val musicVm = com.echonion.nion.ui.music.musicViewModel()
             val currentRoute = currentDestination?.route
+            // 刚把正在看的 tab 藏了：跳到第一个还显示的 tab（深链打开隐藏页不受影响，只在布局变了时检查）
+            LaunchedEffect(navTabs) {
+                if (currentRoute in navTabs.hidden) navigateToRoute(navController, navTabs.visible.first().route)
+            }
             // 音乐播放页展开时，底部导航栏保留但染成沉浸取色（深色配色，
             // 图标/指示自动白化），与播放页渐变无缝衔接
 
@@ -244,6 +247,21 @@ fun NionApp() {
             BackHandler(enabled = dualState.isOpen) {
                 coroutineScope.launch { dualState.closePanel() }
             }
+            // 抽屉一关，设备设置随之收回：下次打开抽屉还是设备列表
+            LaunchedEffect(dualState.isOpen) {
+                if (!dualState.isOpen) agentNav.deviceSettings = null
+            }
+            // Agent 抽屉里展开设备设置时抽屉变宽，只给主内容留一条边
+            val screenWidth = LocalConfiguration.current.screenWidthDp.dp
+            val leftPanelWidth by animateDpAsState(
+                targetValue = when {
+                    currentRoute == "agent" && agentNav.deviceSettings != null -> screenWidth - 48.dp
+                    currentRoute == "pomodoro" -> 300.dp
+                    else -> 260.dp
+                },
+                animationSpec = spring(dampingRatio = 0.9f, stiffness = Spring.StiffnessMediumLow),
+                label = "leftPanelWidth",
+            )
 
             // 音乐沉浸态唯一权威：playerBackdrop 非空。它在点击展开的回调里先行
             // 写入（首帧即歌曲色），由 FullPlayerOverlay 随取色实时更新，并在播放页
@@ -291,6 +309,11 @@ fun NionApp() {
                     ) {
                         NionBottomNavBar(
                             currentDestination = currentDestination,
+                            tabs = navTabs,
+                            onTabsChange = { tabs ->
+                                navTabs = tabs
+                                saveNavTabs(core, tabs)
+                            },
                             onItemClick = { item ->
                                 coroutineScope.launch {
                                     dualState.closePanel()
@@ -315,7 +338,7 @@ fun NionApp() {
                     fallback = appScheme.background,
                 )
                 DualPanelLayout(
-                    leftPanelWidth = if (currentRoute == "pomodoro") 300.dp else 260.dp,
+                    leftPanelWidth = leftPanelWidth,
                     rightPanelWidth = 320.dp,
                     state = dualState,
                     // music 路由左滑呼出音源选择面板（与 tasks 清单/pomodoro 统计同一手势）；
@@ -357,10 +380,7 @@ fun NionApp() {
                                     agentNav.page = AgentPage.Team
                                     dualState.closeLeft()
                                 },
-                                onAgentDeviceSettings = {
-                                    agentNav.page = AgentPage.Device(it)
-                                    dualState.closeLeft()
-                                },
+                                agentNav = agentNav,
                                 onDrag = onDrag,
                                 onDragStopped = onDragStopped,
                                 modifier = modifier,
@@ -380,9 +400,14 @@ fun NionApp() {
                         }
                     },
                 ) {
+                  // 音乐页以外的页面底部给播放条让出位置（每页各自垫，切 tab 时淡出中的音乐页不跟着变高）
+                  val miniBarInset = with(LocalDensity.current) {
+                      if (musicVm.currentTrack != null) miniBarHeightPx.intValue.toDp() else 0.dp
+                  }
+                  Box(Modifier.fillMaxSize()) {
                     NavHost(
                         navController = navController,
-                        startDestination = "tasks",
+                        startDestination = startRoute,
                         modifier = Modifier.fillMaxSize(),
                         enterTransition = { fadeThroughEnter },
                         exitTransition = { fadeThroughExit },
@@ -390,6 +415,7 @@ fun NionApp() {
                         popExitTransition = { fadeThroughExit },
                     ) {
                         composable("tasks") {
+                          Box(Modifier.padding(bottom = miniBarInset)) {
                             TasksRoute(
                                 dualState = dualState,
                                 viewModel = viewModel,
@@ -398,13 +424,17 @@ fun NionApp() {
                                     coroutineScope.launch { dualState.closePanel() }
                                 },
                             )
+                          }
                         }
                         composable("schedule") {
+                          Box(Modifier.padding(bottom = miniBarInset)) {
                             ScheduleRoute(
                                 onOpenCompanion = { dualState.openRight() },
                             )
+                          }
                         }
                         composable("pomodoro") {
+                          Box(Modifier.padding(bottom = miniBarInset)) {
                             FocusRoute(
                                 onOpenCompanion = { dualState.openRight() },
                                 preselectedTaskId = preselectedFocusTaskId,
@@ -418,6 +448,7 @@ fun NionApp() {
                                     autoStartFocus = false
                                 },
                             )
+                          }
                         }
                         // 音乐页：底部导航新增的第五个路由，支持左滑音源面板
                         composable("music") {
@@ -427,6 +458,7 @@ fun NionApp() {
                         }
                         // Super Agent：左抽屉设备列表 + 中间 Worker 列表/详情
                         composable("agent") {
+                          Box(Modifier.padding(bottom = miniBarInset)) {
                             AgentRoute(
                                 hub = agentHub,
                                 nav = agentNav,
@@ -438,8 +470,10 @@ fun NionApp() {
                                 },
                                 onOpenCompanion = { dualState.openRight() },
                             )
+                          }
                         }
                         composable("settings") {
+                          Box(Modifier.padding(bottom = miniBarInset)) {
                             SettingsRoute(
                                 core = core,
                                 app = app,
@@ -451,8 +485,34 @@ fun NionApp() {
                                 },
                                 onOpenCompanion = { dualState.openRight() },
                             )
+                          }
                         }
                     }
+                    // 音乐页以外有歌在放：播放条盖在内容区底边（与音乐页自己那条同一位置、同一外观），
+                    // 切 tab 时看起来是同一条没动（它不在 NavHost 里，不跟页面一起淡入淡出）。
+                    // 回音乐页时等音乐页淡入完（fade through 350ms）再让位，中间不会空一下
+                    var showGlobalBar by remember { mutableStateOf(currentRoute != "music") }
+                    LaunchedEffect(currentRoute) {
+                        if (currentRoute == "music") {
+                            delay(350)
+                            showGlobalBar = false
+                        } else {
+                            showGlobalBar = true
+                        }
+                    }
+                    com.echonion.nion.ui.music.GlobalMiniPlayer(
+                        vm = musicVm,
+                        shown = showGlobalBar,
+                        onHeight = { miniBarHeightPx.intValue = it },
+                        onOpen = {
+                            coroutineScope.launch {
+                                dualState.closePanel()
+                                navigateToRoute(navController, "music")
+                            }
+                        },
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                    )
+                  }
                 }
             }
 
@@ -522,45 +582,6 @@ private fun PlayerImmersiveWrap(
 
 
 /**
- * 底部导航栏。
- *
- * 显示任务、日程、专注、音乐、Agent、设置导航项，根据当前路由高亮选中项。
- *
- * @param currentDestination 当前导航目标，用于判断哪个 tab 被选中
- * @param onItemClick 用户点击导航项时触发，回调传入被点击的 BottomNavItem；
- *   调用方负责关闭侧边面板并执行路由跳转
- */
-@Composable
-private fun NionBottomNavBar(
-    currentDestination: NavDestination?,
-    onItemClick: (BottomNavItem) -> Unit,
-) {
-    NavigationBar(
-        tonalElevation = 3.dp,
-        containerColor = MaterialTheme.colorScheme.surfaceContainer,
-    ) {
-        bottomNavItems.forEach { item ->
-                val isSelected = currentDestination?.hierarchy?.any { it.route == item.route } == true
-                NavigationBarItem(
-                    icon = {
-                        Icon(
-                            item.icon,
-                            contentDescription = item.label,
-                        )
-                    },
-                    selected = isSelected,
-                    onClick = { onItemClick(item) },
-                    colors = NavigationBarItemDefaults.colors(
-                        selectedIconColor = MaterialTheme.colorScheme.primary,
-                        indicatorColor = Color.Transparent,
-                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                    ),
-                )
-            }
-    }
-}
-
-/**
  * DualPanelLayout 的左侧面板内容。
  *
  * 根据当前路由显示不同内容：
@@ -577,7 +598,7 @@ private fun NionBottomNavBar(
  * @param onSelectAgentDevice 用户点设备时触发，传入设备 id（null = 全部）
  * @param onAgentConnect Agent 抽屉点「连接电脑」
  * @param onAgentTeam Agent 抽屉点「Team」
- * @param onAgentDeviceSettings Agent 抽屉长按某台设备，传入设备 id，打开设备设置页
+ * @param agentNav Agent 页导航状态；长按设备时在抽屉里原地展开设置（[AgentNav.deviceSettings]）
  * @param onDrag 侧边栏拖拽回调，由 DualPanelLayout 传入，传递拖拽偏移量
  * @param onDragStopped 侧边栏拖拽结束回调，由 DualPanelLayout 传入
  * @param modifier 由 DualPanelLayout 传入的布局修饰符（含宽度约束）
@@ -592,7 +613,7 @@ private fun NionLeftPanel(
     onSelectAgentDevice: (String?) -> Unit,
     onAgentConnect: () -> Unit,
     onAgentTeam: () -> Unit,
-    onAgentDeviceSettings: (String) -> Unit,
+    agentNav: AgentNav,
     onDrag: (Float) -> Unit,
     onDragStopped: () -> Unit,
     modifier: Modifier,
@@ -618,7 +639,8 @@ private fun NionLeftPanel(
             onSelectDevice = onSelectAgentDevice,
             onConnect = onAgentConnect,
             onTeam = onAgentTeam,
-            onDeviceSettings = onAgentDeviceSettings,
+            settingsDeviceId = agentNav.deviceSettings,
+            onDeviceSettings = { agentNav.deviceSettings = it },
             onSidebarDrag = onDrag,
             onSidebarDragStopped = onDragStopped,
             modifier = modifier,

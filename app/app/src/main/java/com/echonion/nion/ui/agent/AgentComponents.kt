@@ -1,12 +1,30 @@
 package com.echonion.nion.ui.agent
 
+import android.graphics.BitmapFactory
+import android.net.Uri
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionLayout
+import androidx.compose.animation.SharedTransitionScope
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import com.echonion.nion.ui.theme.NionRadius
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,9 +35,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -41,6 +61,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.LineHeightStyle
@@ -58,6 +81,9 @@ import com.echonion.nion.agent.PendingPermission
 import com.echonion.nion.agent.PermissionOption
 import com.echonion.nion.ui.icons.LucideIcons
 import com.echonion.nion.ui.theme.NionShape
+import com.echonion.nion.ui.theme.gap
+import com.echonion.nion.ui.theme.NionBorder
+import com.echonion.nion.ui.theme.NionInputBorder
 import com.echonion.nion.ui.theme.NionAlpha
 
 /**
@@ -149,7 +175,7 @@ private fun DecisionCardLayout(
         modifier = Modifier
             .fillMaxWidth()
             .background(scheme.surfaceContainerLowest, MaterialTheme.shapes.medium)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .padding(horizontal = gap(16.dp), vertical = gap(14.dp)),
     ) {
         Row(verticalAlignment = Alignment.Top) {
             Box(modifier = Modifier.size(24.dp), contentAlignment = Alignment.Center) {
@@ -191,27 +217,160 @@ private fun DecisionCardLayout(
             }
         }
         Spacer(Modifier.height(12.dp))
-        // 选项按钮：顺序沿用协议下发顺序，等宽排开（与新建任务表单底部按钮同款）
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
+        DecisionButtons(options = options, onDecide = onDecide)
+    }
+}
+
+/**
+ * 决策按钮行：平时只有两个按钮 ——「允许」组合按钮 +「拒绝」。
+ * 「允许」主体默认就是总是允许（或设备间的本次都允许）；右边的小箭头点一下，
+ * 组合按钮原地裂成「总是允许 / 允许一次」两个（共享元素，主体留在左边、箭头长成允许一次），
+ * 只有这时才能选允许一次。拒绝只拒这一次。
+ *
+ * 选项不是这几种标准 kind（agent 自定义的）时，照协议顺序把每个选项排成一行。
+ *
+ * @param options 协议下发的选项
+ * @param onDecide 点击回调
+ */
+@OptIn(ExperimentalSharedTransitionApi::class)
+@Composable
+private fun DecisionButtons(options: List<PermissionOption>, onDecide: (PermissionOption) -> Unit) {
+    val always = options.firstOrNull { it.kind == "allow_always" || it.kind == "allow_session" }
+    val once = options.firstOrNull { it.kind == "allow_once" }
+    val reject = options.firstOrNull { it.kind == "reject_once" } ?: options.firstOrNull { it.kind == "reject_always" }
+    val main = always ?: once
+    if (main == null || reject == null) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             options.forEach { option ->
-                PermissionOptionButton(
-                    option = option,
-                    onDecide = onDecide,
-                    modifier = Modifier.weight(1f),
+                PermissionOptionButton(option = option, onDecide = onDecide, modifier = Modifier.weight(1f))
+            }
+        }
+        return
+    }
+    val canSplit = always != null && once != null
+    var split by remember { mutableStateOf(false) }
+    val scheme = MaterialTheme.colorScheme
+    val radius = NionRadius
+    val inner = 4.dp
+    val padding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+
+    SharedTransitionLayout {
+        AnimatedContent(
+            targetState = split,
+            transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(120)) using SizeTransform(clip = false) },
+            label = "decisionSplit",
+        ) { expanded ->
+            val states = mapOf(
+                "main" to rememberSharedContentState("main"),
+                "once" to rememberSharedContentState("once"),
+                "reject" to rememberSharedContentState("reject"),
+            )
+            val shared = { key: String ->
+                Modifier.sharedBounds(
+                    states.getValue(key),
+                    animatedVisibilityScope = this@AnimatedContent,
+                    boundsTransform = { _, _ -> spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow) },
+                    resizeMode = SharedTransitionScope.ResizeMode.RemeasureToBounds,
                 )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(if (expanded) 8.dp else 2.dp),
+            ) {
+                if (expanded) {
+                    DecisionButton(
+                        text = optionLabel(main), filled = true, shape = NionShape, padding = padding,
+                        onClick = { onDecide(main) }, modifier = shared("main").weight(1f),
+                    )
+                    DecisionButton(
+                        text = "允许一次", filled = false, shape = NionShape, padding = padding,
+                        onClick = { onDecide(once!!) }, modifier = shared("once").weight(1f),
+                    )
+                } else {
+                    // 组合按钮：主体与箭头之间只留 2dp 缝，内侧小圆角，看起来是一个按钮
+                    val endShape = if (canSplit) RoundedCornerShape(radius, inner, inner, radius) else NionShape
+                    DecisionButton(
+                        text = "允许", filled = true, shape = endShape, padding = padding,
+                        onClick = { onDecide(main) }, modifier = shared("main").weight(1f),
+                    )
+                    if (canSplit) {
+                        Box(
+                            modifier = shared("once")
+                                .height(44.dp)
+                                .width(40.dp)
+                                .clip(RoundedCornerShape(inner, radius, radius, inner))
+                                .background(scheme.primary)
+                                .clickable { split = true },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                LucideIcons.ChevronDown,
+                                contentDescription = "更多允许方式",
+                                tint = scheme.onPrimary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(6.dp))
+                }
+                TextButton(
+                    onClick = { onDecide(reject) },
+                    shape = NionShape,
+                    contentPadding = padding,
+                    modifier = shared("reject").weight(1f).height(44.dp),
+                ) { Text("拒绝", fontWeight = FontWeight.SemiBold, maxLines = 1) }
             }
         }
     }
 }
 
 /**
- * 单个权限选项按钮 —— 与新建任务表单的「取消 / 添加」同款圆角与字重。
+ * 决策行里的实心按钮：主色（主操作）或 secondaryContainer（次要）。高度固定 44dp，裂开前后不跳。
  *
- * allow_once 用主色实心（主操作），allow_always 用 secondaryContainer（次要操作，
- * 与「新建清单」按钮同色系），reject_* 用文字按钮。
+ * @param text 标签
+ * @param filled true 主色，false 次要色
+ * @param shape 形状（组合按钮的主体内侧是小圆角）
+ * @param padding 内边距
+ * @param onClick 点击回调
+ * @param modifier 宽度与共享元素修饰
+ */
+@Composable
+private fun DecisionButton(
+    text: String,
+    filled: Boolean,
+    shape: Shape,
+    padding: PaddingValues,
+    onClick: () -> Unit,
+    modifier: Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Button(
+        onClick = onClick,
+        shape = shape,
+        colors = if (filled) ButtonDefaults.buttonColors(containerColor = scheme.primary)
+        else ButtonDefaults.buttonColors(
+            containerColor = scheme.secondaryContainer,
+            contentColor = scheme.onSecondaryContainer,
+        ),
+        contentPadding = padding,
+        modifier = modifier.height(44.dp),
+    ) { Text(text, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+}
+
+/** 协议里几种标准 kind 的中文短标签（agent 下发的 name 多为英文长句，放不进按钮）。 */
+private fun optionLabel(option: PermissionOption): String = when (option.kind) {
+    "allow_once" -> "允许"
+    "allow_always" -> "总是允许"
+    "allow_session" -> "本次都允许"
+    "reject_once" -> "拒绝"
+    "reject_always" -> "总是拒绝"
+    else -> option.name
+}
+
+/**
+ * 单个权限选项按钮 —— 只在选项不是标准 kind 时用（见 [DecisionButtons]）。
+ *
+ * allow_once 用主色实心，其他 allow_* 用 secondaryContainer，reject_* 用文字按钮。
  *
  * @param option 权限选项（含 name 与 kind）
  * @param onDecide 点击回调，传入本选项
@@ -224,15 +383,7 @@ private fun PermissionOptionButton(
     modifier: Modifier = Modifier,
 ) {
     val shape = NionShape
-    // 协议里的四种标准 kind 用中文短标签（agent 下发的 name 多为英文长句，放不进三等分按钮）
-    val text = when (option.kind) {
-        "allow_once" -> "允许"
-        "allow_always" -> "总是允许"
-        "allow_session" -> "本次都允许"
-        "reject_once" -> "拒绝"
-        "reject_always" -> "总是拒绝"
-        else -> option.name
-    }
+    val text = optionLabel(option)
     val label: @Composable () -> Unit = {
         Text(text, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
@@ -276,6 +427,8 @@ private fun PermissionOptionButton(
  * @param singleLine 是否单行
  * @param minLines 多行时的最少行数
  * @param isError 是否错误态（边框改用 error 色）
+ * @param keyboardOptions 键盘选项（例如数字键盘、搜索键）
+ * @param keyboardActions 键盘动作（按搜索 / 完成时触发）
  */
 @Composable
 fun AgentFormField(
@@ -286,6 +439,8 @@ fun AgentFormField(
     singleLine: Boolean = true,
     minLines: Int = 1,
     isError: Boolean = false,
+    keyboardOptions: androidx.compose.foundation.text.KeyboardOptions = androidx.compose.foundation.text.KeyboardOptions.Default,
+    keyboardActions: androidx.compose.foundation.text.KeyboardActions = androidx.compose.foundation.text.KeyboardActions.Default,
 ) {
     val scheme = MaterialTheme.colorScheme
     OutlinedTextField(
@@ -294,7 +449,7 @@ fun AgentFormField(
         placeholder = { Text(placeholder) },
         modifier = modifier
             .fillMaxWidth()
-            .border(3.dp, if (isError) scheme.error else scheme.outline, NionShape),
+            .border(NionInputBorder, if (isError) scheme.error else scheme.outline, NionShape),
         shape = NionShape,
         colors = OutlinedTextFieldDefaults.colors(
             focusedBorderColor = Color.Transparent,
@@ -306,6 +461,25 @@ fun AgentFormField(
         singleLine = singleLine,
         minLines = minLines,
         maxLines = if (singleLine) 1 else 6,
+        keyboardOptions = keyboardOptions,
+        keyboardActions = keyboardActions,
+    )
+}
+
+/**
+ * 表单小节名 —— 与新建任务里「优先级」同款（labelLarge + onSurfaceVariant）。
+ * 新建 Worker、接入会话、定时任务表单共用。
+ *
+ * @param text 小节名
+ * @param modifier 外部修饰（例如在行里占满剩余宽度）
+ */
+@Composable
+fun FormSectionLabel(text: String, modifier: Modifier = Modifier) {
+    Text(
+        text,
+        style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = modifier,
     )
 }
 
@@ -375,16 +549,107 @@ fun composerTextStyle(color: Color): TextStyle =
     )
 
 /**
- * 对话输入栏 —— 与伙伴聊天的输入框同款：24dp 圆角、2dp 描边（聚焦主色）、
- * 无底色文本框 + 右侧发送图标（可发时主色）。
+ * 待发送图片的缩略图行 —— 伙伴聊天与 Worker 对话的输入框共用。
+ *
+ * 悬浮在输入框上方、不占布局空间：调用方在 Box 里用 [Modifier.align] + [Modifier.offset]
+ * 摆放（见两处输入框）。每张 64dp 圆角缩略图，右上角一个半透明删除按钮。
+ *
+ * @param uris 待发送的图片
+ * @param onRemove 用户点删除时触发，回调传入被移除的那张
+ * @param modifier 摆放与内边距
+ */
+@Composable
+fun PendingImageRow(uris: List<Uri>, onRemove: (Uri) -> Unit, modifier: Modifier = Modifier) {
+    if (uris.isEmpty()) return
+    Row(
+        modifier = modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        for (uri in uris) {
+            Box {
+                Box(
+                    modifier = Modifier
+                        .size(64.dp)
+                        .clip(NionShape)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                ) {
+                    val context = LocalContext.current
+                    val bitmap = remember(uri) { thumbnailBitmap(context, uri) }
+                    if (bitmap != null) {
+                        Image(
+                            bitmap = bitmap.asImageBitmap(),
+                            contentDescription = "待发送图片",
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Crop,
+                        )
+                    }
+                    // 删除按钮：在缩略图内部右上角，不超出边界
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(4.dp)
+                            .size(18.dp)
+                            .background(Color.Black.copy(alpha = 0.5f), NionShape)
+                            .clickable(onClick = { onRemove(uri) }),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            LucideIcons.X,
+                            contentDescription = "移除图片",
+                            modifier = Modifier.size(10.dp),
+                            tint = Color.White,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 读一张 64dp 缩略图：先只读尺寸再按 256px 采样解码，避免整张大图进内存。
+ *
+ * @param context 任意 Context
+ * @param uri 图片 Uri
+ * @return 位图；读不出来时返回 null（缩略图位置留空）
+ */
+private fun thumbnailBitmap(context: android.content.Context, uri: Uri): android.graphics.Bitmap? =
+    try {
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeStream(stream, null, bounds)
+            val targetSize = 256
+            val minDim = minOf(bounds.outWidth, bounds.outHeight)
+            var sampleSize = 1
+            while (minDim / (sampleSize * 2) >= targetSize) {
+                sampleSize *= 2
+            }
+            context.contentResolver.openInputStream(uri)?.use { s2 ->
+                val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                BitmapFactory.decodeStream(s2, null, opts)
+            }
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+/**
+ * 对话输入栏 —— 与伙伴聊天的输入框同款：统一圆角、2dp 描边（聚焦主色）、
+ * 无底色文本框 + 右侧 [ComposerSendButton]（发送 / 停止）；左侧回形针选图，选好的缩略图悬浮在输入框上方。
  *
  * @param value 当前文本
  * @param onValueChange 文本变化回调
  * @param onSend 点发送时触发
  * @param enabled 是否可输入（Worker 已结束时为 false）
  * @param placeholder 占位提示
+ * @param running Worker 正在干活；为真时发送按钮变成「停止」
+ * @param onStop 点「停止」
  * @param ask Worker 挂起中的提问；非空时题目嵌进输入框顶部（与伙伴输入框同一组件），打字即当前题的自定义回答
  * @param onAskSubmit 交卷
+ * @param images 待发送的图片（压缩前的相册 Uri，只用于缩略图）
+ * @param onPickImage 点回形针时触发
+ * @param onRemoveImage 点缩略图上的删除时触发
+ * @param attachEnabled 这台电脑的 daemon 收不收图片；false 时回形针置灰（点了给提示）
  */
 @Composable
 fun AgentChatInput(
@@ -393,64 +658,140 @@ fun AgentChatInput(
     onSend: () -> Unit,
     enabled: Boolean,
     placeholder: String,
+    running: Boolean,
+    onStop: () -> Unit,
     ask: AskState? = null,
     onAskSubmit: (List<AskAnswer>) -> Unit = {},
+    images: List<Uri> = emptyList(),
+    onPickImage: () -> Unit = {},
+    onRemoveImage: (Uri) -> Unit = {},
+    attachEnabled: Boolean = true,
 ) {
     val scheme = MaterialTheme.colorScheme
     var focused by remember { mutableStateOf(false) }
-    val canSend = enabled && value.isNotBlank()
-    Surface(
-        shape = NionShape,
-        color = scheme.primaryContainer.copy(alpha = if (focused) NionAlpha.BG_HIGHLIGHT else 0f),
-        border = BorderStroke(2.dp, if (focused) scheme.primary else scheme.outline),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-      Column {
-        // 弹簧只作用在提问区：提问出现/提交时输入框向上长高/缩回；打字引起的高度变化不走动画，否则会抖
-        Box(Modifier.animateContentSize(spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow))) {
-            if (ask != null) {
-                AskQuestionsSection(state = ask, onSubmit = onAskSubmit)
-            }
-        }
-        Row(
+    // 选图后即使一个字没打也能发，所以「可发送」要把图片算上
+    val canSend = enabled && (value.isNotBlank() || images.isNotEmpty())
+    // 提问挂起时打的字是回答，不掺图片
+    val paperclipEnabled = enabled && attachEnabled && ask == null
+    Box {
+        // 悬浮缩略图行：绝对定位在输入框上方，横向可滚动，不占布局空间
+        PendingImageRow(
+            uris = images,
+            onRemove = onRemoveImage,
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .align(Alignment.BottomStart)
+                .offset(y = (-72).dp)
+                .padding(start = 16.dp),
+        )
+        Surface(
+            shape = NionShape,
+            color = scheme.primaryContainer.copy(alpha = if (focused) NionAlpha.BG_HIGHLIGHT else 0f),
+            border = BorderStroke(NionBorder, if (focused) scheme.primary else scheme.outline),
+            modifier = Modifier.fillMaxWidth(),
         ) {
-            BasicTextField(
-                value = value,
-                onValueChange = onValueChange,
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(vertical = 10.dp)
-                    .onFocusChanged { focused = it.isFocused },
-                textStyle = composerTextStyle(scheme.onSurface),
-                maxLines = 4,
-                enabled = enabled,
-                decorationBox = { inner ->
-                    Box(Modifier.fillMaxWidth()) {
-                        if (value.isEmpty()) {
-                            Text(
-                                if (ask != null) "也可以直接打字回答" else placeholder,
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = scheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_SUBTITLE),
-                            )
-                        }
-                        inner()
-                    }
-                },
-            )
-            IconButton(onClick = onSend, enabled = canSend) {
-                Icon(
-                    LucideIcons.Send,
-                    contentDescription = "发送",
-                    tint = if (canSend) scheme.primary else scheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_HINT),
-                    modifier = Modifier.size(20.dp),
-                )
+          Column {
+            // 弹簧只作用在提问区：提问出现/提交时输入框向上长高/缩回；打字引起的高度变化不走动画，否则会抖
+            Box(Modifier.animateContentSize(spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow))) {
+                if (ask != null) {
+                    AskQuestionsSection(state = ask, onSubmit = onAskSubmit)
+                }
             }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(
+                    onClick = onPickImage,
+                    enabled = enabled && ask == null,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        LucideIcons.Paperclip,
+                        contentDescription = if (attachEnabled) "选择图片" else "这台电脑的 daemon 还不支持收图片",
+                        tint = when {
+                            !paperclipEnabled -> scheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_HINT)
+                            images.isNotEmpty() -> scheme.primary
+                            else -> scheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_SUBTITLE)
+                        },
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                BasicTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(vertical = 10.dp)
+                        .onFocusChanged { focused = it.isFocused },
+                    textStyle = composerTextStyle(scheme.onSurface),
+                    maxLines = 4,
+                    enabled = enabled,
+                    decorationBox = { inner ->
+                        Box(Modifier.fillMaxWidth()) {
+                            if (value.isEmpty()) {
+                                Text(
+                                    if (ask != null) "也可以直接打字回答" else placeholder,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = scheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_SUBTITLE),
+                                )
+                            }
+                            inner()
+                        }
+                    },
+                )
+                ComposerSendButton(canSend = canSend, running = running, onSend = onSend, onStop = onStop)
+            }
+          } // Column 闭合（提问区 + 输入行）
         }
-      } // Column 闭合（提问区 + 输入行）
+    }
+}
+
+/**
+ * 输入框右侧的发送 / 停止按钮（伙伴与 Worker 对话共用）：34dp、统一圆角 [NionShape]。
+ * 全是实心块、没有描边：没内容 → 浅灰底 + 灰箭头，不可点；有内容 → 主题色底 + 白箭头；
+ * 对方在干活 → 主题色底 + 白方块（停止），不加动画。
+ *
+ * @param canSend 是否有可发送的内容
+ * @param running 对方是否正在回复 / 跑工具
+ * @param onSend 点发送
+ * @param onStop 点停止
+ */
+@Composable
+fun ComposerSendButton(
+    canSend: Boolean,
+    running: Boolean,
+    onSend: () -> Unit,
+    onStop: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val active = running || canSend
+    Box(
+        modifier = Modifier
+            .padding(end = 2.dp)
+            .size(34.dp)
+            .clip(NionShape)
+            .background(if (active) scheme.primary else scheme.onSurfaceVariant.copy(alpha = 0.10f))
+            .clickable(enabled = active, onClick = if (running) onStop else onSend),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (running) {
+            // 停止：实心白色小方块（Lucide 的 Square 是空心描边，压在色块上显得又细又脏）
+            Box(
+                Modifier
+                    .size(12.dp)
+                    .background(scheme.onPrimary, RoundedCornerShape(3.dp))
+                    .semantics { contentDescription = "停止" },
+            )
+        } else {
+            Icon(
+                LucideIcons.ArrowUp,
+                contentDescription = "发送",
+                tint = if (active) scheme.onPrimary else scheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_HINT),
+                modifier = Modifier.size(18.dp),
+            )
+        }
     }
 }
 
@@ -475,7 +816,7 @@ fun AskPromptCard(ask: PendingAsk, worker: AgentWorker?, deviceName: String, onC
                 indication = null,
                 onClick = onClick,
             )
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .padding(horizontal = gap(16.dp), vertical = gap(14.dp)),
         verticalAlignment = Alignment.Top,
     ) {
         Box(modifier = Modifier.size(24.dp), contentAlignment = Alignment.Center) {

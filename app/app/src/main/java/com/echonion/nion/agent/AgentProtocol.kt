@@ -73,6 +73,8 @@ data class BlockData(
     val title: String? = null,
     val status: String? = null,
     val entries: List<Pair<String, String>>? = null,
+    /** user 块的图片 blob id（协议 §7.7） */
+    val images: List<String> = emptyList(),
 )
 
 /**
@@ -100,6 +102,8 @@ data class BlockEvent(
     val status: String? = null,
     val entries: List<Pair<String, String>>? = null,
     val at: Long = 0L,
+    /** user 块的图片 blob id（协议 §7.7） */
+    val images: List<String> = emptyList(),
 )
 
 /**
@@ -323,6 +327,8 @@ object AgentProtocol {
                 policy = msg.obj("policy")?.let { parseDevicePolicy(it) }
                     ?: DevicePolicy(MeshScope.ROOTS, MeshApprove.ASK),
                 agentOverrides = msg.arr("agent_overrides").orEmpty().mapNotNull { parseAgentOverride(it) },
+                // 旧 daemon 不带：这台电脑收不了图片，UI 禁用回形针
+                supportsImages = msg.bool("image_input") ?: false,
             ),
         )
     }
@@ -479,6 +485,8 @@ object AgentProtocol {
             icon = map.str("icon"),
             ready = map.bool("ready") ?: false,
             note = map.str("note"),
+            // 旧 daemon 不带这个字段：按协议 §7.2 当作 false（不显示「接入已有会话」）
+            sessions = map.bool("sessions") ?: false,
         )
     }
 
@@ -516,6 +524,7 @@ object AgentProtocol {
             status = msg.str("status"),
             entries = parsePlanEntries(msg.arr("entries")),
             at = msg.long("at") ?: 0L,
+            images = msg.arr("images").orEmpty().mapNotNull { it.asStringMap()?.str("blob") },
         )
     }
 
@@ -606,6 +615,129 @@ object AgentProtocol {
     )
 
     /**
+     * 编 `session.list` 请求（协议 §7.8）：列这个 agent 在电脑上已有的会话。
+     *
+     * @param req 手机生成的请求 id（`r_<uuid 去横线>`），设备原样带回
+     * @param agent agent id（必须 `ready && sessions`）
+     * @param cwd 只看这个目录下的会话；null / 空串表示不过滤（设备不拿它做 roots 检查，也不传给 ACP）
+     * @return 业务消息
+     */
+    fun encodeSessionList(req: String, agent: String, cwd: String?): Map<String, Any?> = buildMap {
+        put("type", "session.list")
+        put("req", req)
+        put("agent", agent)
+        // 协议里 cwd 是可选的：不给就不过滤，避免设备拿空路径去过 roots 检查而报 out_of_scope
+        if (!cwd.isNullOrBlank()) put("cwd", cwd)
+    }
+
+    /**
+     * 编 `worker.attach` 请求（协议 §7.8）：把电脑上 agent 已有的会话挂成一个 Worker。
+     *
+     * @param worker 手机生成的 Worker id（`w_<uuid 去横线>`）；同 id 重投设备侧幂等
+     * @param agent agent id（必须 `ready && sessions`）
+     * @param sessionId [AgentSession.sessionId] 原样
+     * @param cwd 会话的工作目录（必须仍在设备 roots 之下）
+     * @param title 手机侧卡片标题
+     * @return 业务消息
+     */
+    fun encodeWorkerAttach(
+        worker: String,
+        agent: String,
+        sessionId: String,
+        cwd: String,
+        title: String,
+    ): Map<String, Any?> = mapOf(
+        "type" to "worker.attach",
+        "worker" to worker,
+        "agent" to agent,
+        "session_id" to sessionId,
+        "cwd" to cwd,
+        "title" to title,
+    )
+
+    /**
+     * 编 `schedule.set` 请求（协议 §7.9）：新建或整体替换一条定时任务（同 id 替换）。
+     *
+     * 触发方式编成 `trigger` 对象（`{"kind":"cron","expr":…}` / `{"kind":"at","ms":…}`）：
+     * 以后加 `event` 之类的新 kind 时只多一个分支，不必再改 `schedule` 的其它字段。
+     *
+     * @param req 手机生成的请求 id，设备原样带回
+     * @param schedule 任务（`next_run` / `last_*` 这些设备侧字段不发给设备）
+     * @return 业务消息
+     */
+    fun encodeScheduleSet(req: String, schedule: DeviceSchedule): Map<String, Any?> = mapOf(
+        "type" to "schedule.set",
+        "req" to req,
+        "schedule" to mapOf(
+            "id" to schedule.id,
+            "title" to schedule.title,
+            "agent" to schedule.agent,
+            "cwd" to schedule.cwd,
+            "prompt" to schedule.prompt,
+            "trigger" to encodeScheduleTrigger(schedule.trigger),
+            "enabled" to schedule.enabled,
+            "worker" to schedule.worker,
+        ),
+    )
+
+    /**
+     * 把触发方式编成协议里的 `trigger` 对象（协议 §7.9）。
+     *
+     * 手机 → 设备的 `schedule.set` 与落库的 JSON 列共用它，保证两边形状永远一致。
+     *
+     * @param trigger 触发方式
+     * @return `{"kind":"cron","expr":…}` 或 `{"kind":"at","ms":…}`
+     */
+    fun encodeScheduleTrigger(trigger: ScheduleTrigger): Map<String, Any?> = when (trigger) {
+        is ScheduleTrigger.Cron -> mapOf("kind" to "cron", "expr" to trigger.expr)
+        is ScheduleTrigger.At -> mapOf("kind" to "at", "ms" to trigger.ms)
+    }
+
+    /**
+     * 解析 `trigger` 对象（协议 §7.9）。
+     *
+     * 不认识的 `kind`（比如以后 daemon 加的 `event`）返回 null，由 [parseSchedule] 丢掉整条任务 ——
+     * 旧手机没有编辑这种任务的能力，显示出来只会让用户改坏它。
+     *
+     * @param value 原始 JSON 值
+     * @return 触发方式；kind 未知或字段缺失时返回 null
+     */
+    fun parseScheduleTrigger(value: Any?): ScheduleTrigger? {
+        val map = value.asStringMap() ?: return null
+        return when (map.str("kind")) {
+            "cron" -> map.str("expr")?.let { ScheduleTrigger.Cron(it) }
+            "at" -> map.long("ms")?.let { ScheduleTrigger.At(it) }
+            else -> null
+        }
+    }
+
+    /**
+     * 编 `schedule.delete` 请求（协议 §7.9）。
+     *
+     * @param req 手机生成的请求 id
+     * @param id 要删的任务 id
+     * @return 业务消息
+     */
+    fun encodeScheduleDelete(req: String, id: String): Map<String, Any?> = mapOf(
+        "type" to "schedule.delete",
+        "req" to req,
+        "id" to id,
+    )
+
+    /**
+     * 编 `schedule.run` 请求（协议 §7.9）：立刻跑一次，不改下次触发时间。
+     *
+     * @param req 手机生成的请求 id
+     * @param id 要跑的任务 id
+     * @return 业务消息
+     */
+    fun encodeScheduleRun(req: String, id: String): Map<String, Any?> = mapOf(
+        "type" to "schedule.run",
+        "req" to req,
+        "id" to id,
+    )
+
+    /**
      * 编 `fs.list` 请求（协议 §7.4）。
      *
      * @param req 手机生成的请求 id（`r_<uuid 去横线>`），设备原样带回
@@ -650,6 +782,37 @@ object AgentProtocol {
         "path" to path,
         "data" to Base64.getEncoder().encodeToString(data),
         "append" to append,
+    )
+
+    /**
+     * 编一条 `worker.blob` 分片（协议 §7.7）。
+     *
+     * 一张图按 [AgentHub] 固定的片长切开，`blob` 由手机生成；同片重发幂等，
+     * 顺序不影响设备侧按 `seq` 重组。
+     *
+     * @param worker Worker id
+     * @param blob blob id（`b_<uuid 去横线>`）
+     * @param seq 这一片的序号（0 起）
+     * @param total 总片数
+     * @param mime 媒体类型（手机统一 `image/jpeg`）
+     * @param data 这一片的原始字节，编码成标准 base64（带 padding）
+     * @return 业务消息
+     */
+    fun encodeWorkerBlob(
+        worker: String,
+        blob: String,
+        seq: Int,
+        total: Int,
+        mime: String,
+        data: ByteArray,
+    ): Map<String, Any?> = mapOf(
+        "type" to "worker.blob",
+        "worker" to worker,
+        "blob" to blob,
+        "seq" to seq,
+        "total" to total,
+        "mime" to mime,
+        "data" to Base64.getEncoder().encodeToString(data),
     )
 
     /**
@@ -794,6 +957,70 @@ object AgentProtocol {
     )
 
     /**
+     * 解析 `session.list_result`（协议 §7.8）。
+     *
+     * @param msg 业务消息
+     * @return 会话列表；元素缺 `session_id` 时丢弃该条
+     */
+    fun parseSessionListResult(msg: Map<String, Any?>): List<AgentSession> =
+        msg.arr("sessions").orEmpty().mapNotNull { parseSession(it) }
+
+    /**
+     * 解析一条已有会话（协议 §7.8 `sessions[]`）。
+     *
+     * @param value 原始 JSON 值
+     * @return 会话；缺 `session_id` 时返回 null
+     */
+    fun parseSession(value: Any?): AgentSession? {
+        val map = value.asStringMap() ?: return null
+        return AgentSession(
+            sessionId = map.str("session_id") ?: return null,
+            cwd = map.str("cwd") ?: "",
+            title = map.str("title"),
+            updatedAt = map.long("updated_at"),
+            worker = map.str("worker"),
+        )
+    }
+
+    /**
+     * 解析 `schedule.list`（协议 §7.9）：带 `req` 时是某个请求的回应，不带时是设备触发后的整体推送。
+     *
+     * @param msg 业务消息
+     * @return 该设备的全部任务（设备已按 `id` 排序）；元素缺 `id` 时丢弃该条
+     */
+    fun parseScheduleList(msg: Map<String, Any?>): List<DeviceSchedule> =
+        msg.arr("schedules").orEmpty().mapNotNull { parseSchedule(it) }
+
+    /**
+     * 解析一条定时任务（协议 §7.9 的 schedule 对象 + `next_run` / `last_*`）。
+     *
+     * 手机 → 设备的方向也用它（[encodeScheduleSet] 反向），编辑表单回显时字段一一对应。
+     * `trigger.kind` 不认识（例如以后才有的事件触发）时返回 null，由调用方丢掉整条 ——
+     * 这是 **整条跳过** 而不是"当作没有触发方式"，避免把不认识的任务显示成可编辑的空任务。
+     *
+     * @param value 原始 JSON 值
+     * @return 任务；缺 `id` 或缺/不认识 `trigger` 时返回 null
+     */
+    fun parseSchedule(value: Any?): DeviceSchedule? {
+        val map = value.asStringMap() ?: return null
+        return DeviceSchedule(
+            id = map.str("id") ?: return null,
+            title = map.str("title") ?: "",
+            agent = map.str("agent") ?: "",
+            cwd = map.str("cwd") ?: "",
+            prompt = map.str("prompt") ?: "",
+            trigger = parseScheduleTrigger(map.obj("trigger")) ?: return null,
+            // 设备一定会带 enabled；缺了按"启用"处理，免得界面把任务显示成关掉的
+            enabled = map.bool("enabled") ?: true,
+            worker = map.str("worker"),
+            nextRun = map.long("next_run"),
+            lastRun = map.long("last_run"),
+            lastWorker = map.str("last_worker"),
+            lastError = map.str("last_error"),
+        )
+    }
+
+    /**
      * 解析 `op.error`（协议 §7.4 的失败回应）。
      *
      * @param msg 业务消息
@@ -853,6 +1080,8 @@ object AgentProtocol {
             title = if (append && event.title == null) prev?.title else event.title,
             status = if (append && event.status == null) prev?.status else event.status,
             entries = if (append && event.entries == null) prev?.entries else event.entries,
+            // 图片只在 set 时写入（assistant 的 append 不该把图片清掉）
+            images = if (event.images.isNotEmpty()) event.images else prev?.images.orEmpty(),
         )
     }
 

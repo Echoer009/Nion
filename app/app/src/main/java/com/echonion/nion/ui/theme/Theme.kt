@@ -1,13 +1,18 @@
 package com.echonion.nion.ui.theme
 
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 
 /**
@@ -85,14 +90,25 @@ private fun buildScheme(p: ThemePalette) = lightColorScheme(
  * 支持预设主题（通过 [NionColorTheme.palette()]）和自定义主题（通过 [ThemePalette] 直接传入）。
  *
  * @param palette 当前主题色板，包含所有颜色槽位
+ * @param ui 外观设置（圆角、字号、间距、描边、动画）
  * @param content 主题包裹的 Composable 内容
  */
 @Composable
 fun NionTheme(
     palette: ThemePalette = NionColorTheme.CORAL.palette(),
+    ui: UiPrefs = UiPrefs(),
     content: @Composable () -> Unit,
 ) {
     val colorScheme = buildScheme(palette)
+    // 全 App 统一圆角：形状只在设置变了时重建
+    val shape = remember(ui.cornerRadius) { RoundedCornerShape(ui.cornerRadius.dp) }
+    // 字号：在系统字号倍数上再乘用户设置，所有 sp 文字一起变
+    val density = LocalDensity.current
+    val scaledDensity = remember(density, ui.fontScale) {
+        Density(density.density, density.fontScale * ui.fontScale)
+    }
+    // 动画倍数写进装在 Recomposer 上的 NionMotion，下一帧起所有动画按新倍数走
+    SideEffect { NionMotion.user = ui.motion }
 
     // 提供优先级颜色，让 UI 组件通过 LocalPriorityColors.current 访问
     val priorityColors = PriorityColors(
@@ -116,11 +132,16 @@ fun NionTheme(
     // 优先级颜色通过 CompositionLocal 传递，不污染 MaterialTheme.colorScheme
     androidx.compose.runtime.CompositionLocalProvider(
         LocalPriorityColors provides priorityColors,
+        LocalNionShape provides shape,
+        LocalNionRadius provides ui.cornerRadius.dp,
+        LocalNionSpacing provides ui.spacing,
+        LocalNionBorder provides ui.border.dp,
+        LocalDensity provides scaledDensity,
     ) {
         MaterialTheme(
             colorScheme = colorScheme,
             typography = NionTypography,
-            shapes = NionShapes,
+            shapes = nionShapes(shape),
             content = content,
         )
     }

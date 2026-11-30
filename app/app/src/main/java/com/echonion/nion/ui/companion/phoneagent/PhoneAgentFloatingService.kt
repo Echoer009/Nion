@@ -65,6 +65,10 @@ import com.echonion.nion.R
 import com.echonion.nion.ui.theme.CustomThemeEntry
 import com.echonion.nion.ui.theme.NionColorTheme
 import com.echonion.nion.ui.theme.NionTheme
+import com.echonion.nion.ui.theme.loadUiPrefs
+import com.echonion.nion.ui.theme.NionMotion
+import androidx.compose.ui.platform.compositionContext
+import androidx.compose.ui.platform.createLifecycleAwareWindowRecomposer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -340,6 +344,8 @@ class PhoneAgentFloatingService : Service() {
         val composeView = androidx.compose.ui.platform.ComposeView(this).apply {
             setViewTreeLifecycleOwner(lifecycleOwner)
             setViewTreeSavedStateRegistryOwner(lifecycleOwner)
+            // 悬浮窗也用装了 NionMotion 的 Recomposer，动画跟着「设置 → 外观 → 动画」走
+            compositionContext = createLifecycleAwareWindowRecomposer(NionMotion, lifecycleOwner.lifecycle)
             setContent {
                 // 加载当前主题配色（与 ReminderFloatingService 一致）
                 val app = applicationContext as NionApp
@@ -368,7 +374,7 @@ class PhoneAgentFloatingService : Service() {
                     NionColorTheme.CORAL.palette()
                 }
 
-                NionTheme(palette = themePalette) {
+                NionTheme(palette = themePalette, ui = loadUiPrefs(app.core)) {
                     FloatingPhoneAgentPanel(
                         onMinimize = { toggleMinimize() },
                         onClose = {

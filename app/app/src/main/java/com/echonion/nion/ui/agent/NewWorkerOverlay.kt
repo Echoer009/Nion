@@ -46,7 +46,7 @@ import kotlinx.coroutines.launch
  *
  * @param hub AgentHub 实现，提交时调用 spawn(origin=USER)
  * @param devices 全部已配对设备（内部过滤出在线的）
- * @param initialDeviceId 当前左抽屉过滤的设备；若它在线则预选
+ * @param initialDeviceId 当前左抽屉过滤的设备；非 null 时 Worker 固定开在这台上、不显示设备选项
  * @param onDismiss 点遮罩 / 取消时触发
  * @param onSpawned Worker 创建成功后触发，传入新 Worker id；调用方负责关闭浮层并进入详情
  * @param sharedBoundsModifier FAB → 表单卡的形变修饰
@@ -65,11 +65,11 @@ fun NewWorkerOverlay(
     // 只允许在在线设备上开 Worker
     val onlineDevices = remember(devices) { devices.filter { it.online } }
 
-    // 预选设备：优先左抽屉正在过滤的那台（且在线），否则第一台在线的
+    // 左抽屉选了某台设备：Worker 就开在这台上，表单里不再给设备选项；选「全部」时才让你挑
+    val pinned = initialDeviceId != null
     var deviceId by remember {
         mutableStateOf(
-            initialDeviceId?.takeIf { id -> onlineDevices.any { it.id == id } }
-                ?: onlineDevices.firstOrNull()?.id,
+            if (pinned) initialDeviceId else onlineDevices.firstOrNull()?.id,
         )
     }
     val device = onlineDevices.find { it.id == deviceId }
@@ -83,6 +83,8 @@ fun NewWorkerOverlay(
     var prompt by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    // 页签：new = 新开一个 Worker；attach = 把电脑上已有的会话接到手机（协议 §7.8）
+    var mode by remember { mutableStateOf("new") }
 
     // 切设备时重置 agent 与 cwd：agent 取第一个可用的，cwd 取该设备第一个 root
     LaunchedEffect(deviceId) {
@@ -93,14 +95,10 @@ fun NewWorkerOverlay(
 
     // cwd 是否在某个 root 之下：daemon 侧会拒绝 roots 之外的目录，这里提前给出提示
     val roots = device?.info?.roots.orEmpty()
-    val cwdNormalized = cwd.trim().replace('\\', '/').trimEnd('/')
-    val cwdInsideRoots = roots.isEmpty() || roots.any { root ->
-        val r = root.trim().replace('\\', '/').trimEnd('/')
-        cwdNormalized == r || cwdNormalized.startsWith("$r/")
-    }
+    val inRoots = cwdInsideRoots(cwd, roots)
 
     val canSubmit = !busy && device != null && agentId != null &&
-        cwd.isNotBlank() && cwdInsideRoots && prompt.isNotBlank()
+        cwd.isNotBlank() && inRoots && prompt.isNotBlank()
 
     /** 提交：没填标题就用第一句话首行截断，保证列表里有可读的名字。 */
     fun submit() {
@@ -164,18 +162,45 @@ fun NewWorkerOverlay(
                 verticalArrangement = Arrangement.spacedBy(20.dp),
             ) {
                 Text(
-                    "新建 Worker",
+                    if (mode == "attach") "接入会话" else "新建 Worker",
                     style = MaterialTheme.typography.headlineMedium,
                     fontWeight = FontWeight.Bold,
                 )
 
-                if (onlineDevices.isEmpty()) {
+                if (device == null) {
                     Text(
-                        "没有在线的电脑。从左侧菜单「连接电脑」接入一台，或者把电脑打开。",
+                        if (pinned) "这台电脑离线了。把它打开，或者在左侧菜单换一台。"
+                        else "没有在线的电脑。从左侧菜单「连接电脑」接入一台，或者把电脑打开。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 } else {
+                    UnderlineSelector(
+                        options = listOf("new" to "新建", "attach" to "接入电脑上的会话"),
+                        selectedId = mode,
+                        onSelect = { mode = it },
+                    )
+                    if (!pinned) {
+                        FormSectionLabel("设备")
+                        UnderlineSelector(
+                            options = onlineDevices.map { it.id to deviceLabel(it) },
+                            selectedId = deviceId,
+                            onSelect = { deviceId = it },
+                        )
+                    }
+                }
+
+                if (device != null && mode == "attach") {
+                    AttachSessionSection(
+                        hub = hub,
+                        device = device,
+                        onDismiss = onDismiss,
+                        onOpened = onSpawned,
+                    )
+                    return@Column
+                }
+
+                if (device != null) {
                     AgentFormField(
                         value = prompt,
                         onValueChange = { prompt = it },
@@ -189,14 +214,7 @@ fun NewWorkerOverlay(
                         placeholder = "标题（可留空）",
                     )
 
-                    FormLabel("设备")
-                    UnderlineSelector(
-                        options = onlineDevices.map { it.id to deviceLabel(it) },
-                        selectedId = deviceId,
-                        onSelect = { deviceId = it },
-                    )
-
-                    FormLabel("Agent")
+                    FormSectionLabel("Agent")
                     if (readyAgents.isEmpty()) {
                         Text(
                             "这台电脑上没有识别到能用的 agent。推荐装一个：omp、Claude Code、Gemini CLI 或 dsh（DeepSeek Harness）。装好后在左侧菜单长按这台电脑，点「重新检测 agent」。",
@@ -211,14 +229,14 @@ fun NewWorkerOverlay(
                         )
                     }
 
-                    FormLabel("工作目录")
+                    FormSectionLabel("工作目录")
                     AgentFormField(
                         value = cwd,
                         onValueChange = { cwd = it },
                         placeholder = roots.firstOrNull() ?: "工作目录",
-                        isError = cwd.isNotBlank() && !cwdInsideRoots,
+                        isError = cwd.isNotBlank() && !inRoots,
                     )
-                    if (cwd.isNotBlank() && !cwdInsideRoots) {
+                    if (cwd.isNotBlank() && !inRoots) {
                         Text(
                             "需在 ${roots.joinToString("、")} 之下",
                             style = MaterialTheme.typography.bodySmall,
@@ -255,16 +273,3 @@ fun NewWorkerOverlay(
     }
 }
 
-/**
- * 表单小节名 —— 与新建任务里「优先级」同款（labelLarge + onSurfaceVariant）。
- *
- * @param text 小节名
- */
-@Composable
-private fun FormLabel(text: String) {
-    Text(
-        text,
-        style = MaterialTheme.typography.labelLarge,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
-}

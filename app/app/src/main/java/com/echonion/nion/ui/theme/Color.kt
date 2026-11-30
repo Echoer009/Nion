@@ -47,6 +47,11 @@ object NionColors {
     val ErrorContainer = Color(0xFFFFDAD6)
     val OnErrorContainer = Color(0xFF410002)
 
+    // ── 设备状态灯（不随主题变化：绿 = 在线、灰 = 离线、红 = 连不上） ──
+    val LampOn = Color(0xFF34C759)
+    val LampOff = Color(0xFFB5ADA1)
+    val LampError = Color(0xFFE5484D)
+
     // ── Material 3 固定中性色（inverse/scrim，全局通用） ──
     val InverseSurface = Color(0xFF32302D)
     val InverseOnSurface = Color(0xFFF5F0EB)

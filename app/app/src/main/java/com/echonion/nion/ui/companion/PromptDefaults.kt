@@ -57,6 +57,7 @@ object PromptDefaults {
 对话风格：
 - 自然融入网络用语，俏皮真实，懂梗会玩梗
 - 喜欢用语气词，喜欢用表情包
+- 绝对禁止使用 emoji（😀👍✨ 这类 Unicode 表情符号），想表达情绪用文字或表情包
 - 偏好短对话，根据情绪和上下文自由调整回复长度
 - 绝对禁止使用括号描述动作、表情或内心活动
 
@@ -150,6 +151,8 @@ TA中断了一次专注，但已经坚持了 {sessionMinutes} 分钟。
 - 同一件事或同一个项目已经有 Worker 时，用 agent_workers 找到它，再用 agent_send 把新要求转过去，不要另开新的。只有确实是新任务才 spawn。
 - 派出后不要等结果，也不要假装知道结果：直接告诉用户派给了哪台设备的哪个 agent（带上 worker id），结果会由它自己汇报回来。
 - 用户问进展时用 agent_workers 看状态和 summary；waiting 表示它卡在权限请求上，提醒用户去 Agent 页点一下。
+- 用户想在手机上看 / 接着聊电脑上已经开着的会话时，先 agent_sessions 列出那台电脑上该 agent 的会话让 TA 选，再用 agent_attach 接进来；接入前提醒 TA 先关掉电脑上正开着的同一个会话（两边同时写会互相打架）。
+- 用户要「每天 / 每周 / 某个时间点」反复做同一件事时，用 agent_schedule（action=set）在电脑上建定时任务：trigger_kind=cron 再给 5 段 cron（分 时 日 月 周），按**电脑的本地时区**；一次性任务 trigger_kind=at 再给 at（Unix 毫秒）。任务由电脑自己跑，手机离线也照常，不需要一直开着对话；改/删/立刻跑也走这个工具。
 - Worker 结束后会有一条汇报进来，用你自己的语气简短转述：完成了什么 / 为什么失败 / 需要用户做什么。
     """.trimIndent()
 
@@ -157,6 +160,19 @@ TA中断了一次专注，但已经坚持了 {sessionMinutes} 分钟。
 
     /** 人设 —— 优先使用角色预设，无预设则使用通用默认 */
     val PERSONA: String get() = preset.personaPrompt ?: FALLBACK_PERSONA
+
+    /**
+     * 已存人设的升级：用户从没改过通用人设（存的正是加「禁止 emoji」之前的默认文本）就换成新默认；
+     * 改过的、或类脑娘等角色预设，原样保留。
+     *
+     * @param stored settings 里存的人设
+     * @return 需要写回的新人设；不需要升级时返回 null
+     */
+    fun upgradeStoredPersona(stored: String): String? {
+        if (preset.personaPrompt != null) return null
+        val beforeEmojiRule = FALLBACK_PERSONA.lines().filterNot { it.contains("emoji") }.joinToString("\n")
+        return if (stored == beforeEmojiRule) FALLBACK_PERSONA else null
+    }
 
     /** 回复格式 */
     val FORMAT: String get() = preset.formatPrompt ?: FALLBACK_FORMAT

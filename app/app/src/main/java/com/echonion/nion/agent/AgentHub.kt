@@ -105,6 +105,10 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     private val _workers = MutableStateFlow<List<AgentWorker>>(emptyList())
     override val workers: StateFlow<List<AgentWorker>> = _workers.asStateFlow()
 
+    /** 每台设备最近一次的定时任务（协议 §7.9），设备推一份就整体替换该设备的列表 */
+    private val _schedules = MutableStateFlow<Map<String, List<DeviceSchedule>>>(emptyMap())
+    override val schedules: StateFlow<Map<String, List<DeviceSchedule>>> = _schedules.asStateFlow()
+
     private val _permissions = MutableStateFlow<List<PendingPermission>>(emptyList())
     override val permissions: StateFlow<List<PendingPermission>> = _permissions.asStateFlow()
 
@@ -218,6 +222,7 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
         _serverUrl.value = store.readServerUrl()
         _devices.value = store.devices()
         _workers.value = store.workers()
+        _schedules.value = store.schedules()
         _permissions.value = store.permissions()
         _asks.value = store.asks()
         // 设备端等审批最多 10 分钟，超时按拒绝（协议 §7.6）：更早的卡片已经没人在等，删掉不再显示
@@ -558,20 +563,38 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
             "mesh.approval" -> handleMeshApproval(from, msg)
             // 确认卡片可能要等用户很久，不能占住投递消费协程（它还要 ack 后续投递）
             "settings.request" -> scope.launch { handleSettingsRequest(from, msg) }
-            "fs.list_result", "fs.read_result", "fs.write_result", "shell.exec_result", "op.error" ->
-                completePendingReply(msg)
+            // 定时任务列表：带 req 时是某个请求的回应，不带时是设备触发后的整体推送（协议 §7.9）
+            "schedule.list" -> handleScheduleList(from, msg)
+            "fs.list_result", "fs.read_result", "fs.write_result", "shell.exec_result",
+            "session.list_result", "op.error" -> completePendingReply(msg)
             else -> Log.d(TAG, "忽略未知消息类型：${msg.str("type")}")
         }
     }
 
     /**
-     * 把一条 fs / shell 结果交给正在等待的调用方；未知 req（已超时丢弃）直接忽略。
+     * 把一条 fs / shell / session 结果交给正在等待的调用方；未知 req（已超时丢弃）直接忽略。
      *
      * @param msg 结果业务消息
      */
     private fun completePendingReply(msg: Map<String, Any?>) {
         val req = msg.str("req") ?: return
         pendingReplies.remove(req)?.complete(msg)
+    }
+
+    /**
+     * 处理 `schedule.list`（协议 §7.9）：先整体替换这台设备的任务快照，再交给等 `req` 的调用方。
+     *
+     * 设备每次触发后都会推一份不带 `req` 的列表，所以这里不能只处理"有等待者"的情况 ——
+     * 那份推送是手机唯一的更新来源（电脑那边改了 `last_run` / `last_error` 也靠它同步）。
+     *
+     * @param from 消息来源设备
+     * @param msg 业务消息
+     */
+    private suspend fun handleScheduleList(from: String, msg: Map<String, Any?>) {
+        store.replaceSchedules(from, AgentProtocol.parseScheduleList(msg))
+        reloadSchedules()
+        // 带 req 说明是 set / delete / run 的回应，唤醒等它的协程
+        completePendingReply(msg)
     }
 
     /**
@@ -587,6 +610,8 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
         val prev = store.worker(workerId)
         // 经 agent.ask 开的 Worker 会带 origin，手机据此标注来源（协议 §7.2）
         val requestedBy = AgentProtocol.parseWorkerRequester(msg.obj("origin"))
+        // 定时任务每次触发新开的 Worker 会带 schedule，手机据此标注「定时」
+        val schedule = msg.str("schedule")
         if (prev == null) {
             // 手机重装后 daemon 仍在汇报：用 deliver 的 from 兜底建卡
             store.insertWorker(
@@ -599,6 +624,7 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
                 origin = WorkerOrigin.USER,
                 at = at,
                 requestedBy = requestedBy,
+                schedule = schedule,
             )
         } else {
             store.updateWorkerState(
@@ -611,6 +637,7 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
                 detail = msg.str("detail"),
                 at = at,
                 requestedBy = requestedBy,
+                schedule = schedule,
             )
         }
         // 发起方 Worker 结束了，它的「本次会话都允许」随即失效（协议 §7.6）
@@ -639,7 +666,7 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
         val at = if (event.at > 0) event.at else System.currentTimeMillis()
         if (event.kind == "user") {
             // daemon 用它自己的 u<k> 回执这句话，删掉 send 时插入的本地乐观块，避免两条重复气泡
-            store.deletePendingUserBlocks(event.worker, event.text)
+            store.deletePendingUserBlocks(event.worker, event.text, event.images)
         }
         val merged = AgentProtocol.applyBlockEvent(store.block(event.worker, event.block), event)
         store.upsertBlock(event.worker, merged, at)
@@ -924,6 +951,13 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     // -------------------------------------------------------- 设备文件与命令
 
     /**
+     * 生成手机侧的 Worker id（`w_<uuid 去横线>`，协议 §7.1）：spawn 与 worker.attach 共用。
+     *
+     * @return 新 Worker id
+     */
+    private fun newWorkerId(): String = "w_" + UUID.randomUUID().toString().replace("-", "")
+
+    /**
      * 生成手机侧的请求 id（`r_<uuid 去横线>`，协议 §7.4）。
      *
      * @return 请求 id
@@ -1048,6 +1082,11 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     /** 重读提问表并广播。 */
     private fun reloadAsks() {
         _asks.value = store.asks()
+    }
+
+    /** 重读定时任务快照并广播（每次设备推全量列表后调用）。 */
+    private fun reloadSchedules() {
+        _schedules.value = store.schedules()
     }
 
     // ------------------------------------------------------------- HTTP 封装
@@ -1193,6 +1232,7 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
         _serverUrl.value = normalized
         _devices.value = emptyList()
         _workers.value = emptyList()
+        _schedules.value = emptyMap()
         _permissions.value = emptyList()
         _asks.value = emptyList()
         _meshApprovals.value.forEach { AgentNotifications.cancelMeshApproval(app, it.id) }
@@ -1293,6 +1333,7 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
             reloadWorkers()
             reloadPermissions()
             reloadAsks()
+            reloadSchedules()
             _blocksVersion.update { it + 1 }
             forgetMeshDevice(deviceId)
             // 名单少了一台设备，剩下的都要重签一份（协议 §7.6）
@@ -1434,7 +1475,7 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
         prompt: String,
         origin: WorkerOrigin,
     ): String = withContext(Dispatchers.IO) {
-        val workerId = "w_" + UUID.randomUUID().toString().replace("-", "")
+        val workerId = newWorkerId()
         val now = System.currentTimeMillis()
         store.insertWorker(workerId, deviceId, agent, cwd, title, WorkerState.STARTING, origin, now)
         enqueue(
@@ -1453,16 +1494,123 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     }
 
     /**
-     * 给 Worker 发一句话：先插一条本地乐观 user 块，再进发件箱。
+     * 列出电脑上 agent 已有的会话（协议 §7.8 `session.list`）。
+     *
+     * 设备收到后要临时拉起一次 agent 做 `session/list`（协议给的内部上限是 30 秒），
+     * 所以这里按 [SESSION_LIST_TIMEOUT_MS]（60 秒）等结果，比 fs.* 宽松一档。
+     *
+     * @param deviceId 目标设备
+     * @param agent agent id
+     * @param cwd 只看这个目录下的会话；null 表示不过滤
+     * @return 会话列表，或 [DeviceOpException]（如 agent 不支持会话、cwd 越界）
+     */
+    override suspend fun listSessions(
+        deviceId: String,
+        agent: String,
+        cwd: String?,
+    ): Result<List<AgentSession>> = withContext(Dispatchers.IO) {
+        val req = newRequestId()
+        deviceRequest(
+            deviceId = deviceId,
+            msg = AgentProtocol.encodeSessionList(req, agent, cwd),
+            req = req,
+            timeoutMs = SESSION_LIST_TIMEOUT_MS,
+            parse = AgentProtocol::parseSessionListResult,
+        )
+    }
+
+    /**
+     * 把电脑上已有会话挂成 Worker（协议 §7.8 `worker.attach`）。
+     *
+     * 写法与 [spawn] 一致：先插一张 STARTING 卡再发帧，daemon 回放历史时用普通 `worker.event`
+     * 把整段会话推上来。失败（cwd 越界、会话被别的活 Worker 占着）由 daemon 直接回
+     * `worker.state failed`，卡片上的 detail 会写明原因。
+     *
+     * @param deviceId 目标设备
+     * @param agent agent id
+     * @param sessionId 已有会话的 id
+     * @param cwd 会话的工作目录
+     * @param title 手机侧卡片标题
+     * @return 新 Worker id
+     */
+    override suspend fun attachSession(
+        deviceId: String,
+        agent: String,
+        sessionId: String,
+        cwd: String,
+        title: String,
+    ): String = withContext(Dispatchers.IO) {
+        val workerId = newWorkerId()
+        store.insertWorker(
+            workerId = workerId,
+            deviceId = deviceId,
+            agent = agent,
+            cwd = cwd,
+            title = title,
+            state = WorkerState.STARTING,
+            origin = WorkerOrigin.USER,
+            at = System.currentTimeMillis(),
+        )
+        enqueue(deviceId, AgentProtocol.encodeWorkerAttach(workerId, agent, sessionId, cwd, title))
+        reloadWorkers()
+        workerId
+    }
+
+    /**
+     * 给 Worker 发一句话（可带图片）：先压进缓存、按帧上限切分片，再发 `worker.send`。
+     *
+     * 分片与 `worker.send` 走同一条发件箱，按 id 顺序发出；relay 对同一发送方按接受顺序
+     * 投给接收方，所以 daemon 收到 `worker.send` 时分片通常已经齐了（它还会等最多 2 秒兜底）。
      *
      * @param workerId Worker id
      * @param text 文本
+     * @param images 已压缩的图片（长边 ≤ 2560 的 JPEG）
      */
-    override suspend fun send(workerId: String, text: String) = withContext(Dispatchers.IO) {
+    override suspend fun send(workerId: String, text: String, images: List<OutgoingImage>) = withContext(Dispatchers.IO) {
         val worker = store.worker(workerId) ?: return@withContext
-        val sendId = enqueue(worker.deviceId, mapOf("type" to "worker.send", "worker" to workerId, "text" to text))
-        // 块 id 用发送序号命名，daemon 回执 u<k> 到达时按文本删掉这条乐观块
-        store.insertPendingUserBlock(workerId, "u_pending_$sendId", text, System.currentTimeMillis())
+        if (images.size > MAX_IMAGES_PER_MESSAGE) {
+            throw IllegalArgumentException("一次最多发 $MAX_IMAGES_PER_MESSAGE 张图片")
+        }
+        if (images.isNotEmpty() && store.device(worker.deviceId)?.info?.supportsImages != true) {
+            // 旧 daemon 会忽略 images 字段：图发过去也是白费流量，直接说清楚
+            throw IllegalStateException("这台电脑的 daemon 还不支持收图片，请先升级")
+        }
+        val blobs = mutableListOf<String>()
+        val refs = mutableListOf<Map<String, Any?>>()
+        for (image in images) {
+            if (image.bytes.isEmpty()) continue
+            val blob = "b_" + UUID.randomUUID().toString().replace("-", "")
+            // 先落本地缓存：气泡立刻能显示，daemon 回执里的 blob id 也按它取图
+            AgentImageCache.save(app, blob, image.bytes)
+            val total = (image.bytes.size + IMAGE_CHUNK_BYTES - 1) / IMAGE_CHUNK_BYTES
+            for (seq in 0 until total) {
+                val start = seq * IMAGE_CHUNK_BYTES
+                val end = minOf(start + IMAGE_CHUNK_BYTES, image.bytes.size)
+                enqueue(
+                    worker.deviceId,
+                    AgentProtocol.encodeWorkerBlob(
+                        worker = workerId,
+                        blob = blob,
+                        seq = seq,
+                        total = total,
+                        mime = IMAGE_MIME,
+                        data = image.bytes.copyOfRange(start, end),
+                    ),
+                )
+            }
+            blobs += blob
+            refs += mapOf("blob" to blob, "mime" to IMAGE_MIME)
+        }
+        val message = buildMap<String, Any?> {
+            put("type", "worker.send")
+            put("worker", workerId)
+            put("text", text)
+            // 没有图片时不带这个键，旧 daemon 看到的帧与以前一字不差
+            if (refs.isNotEmpty()) put("images", refs)
+        }
+        val sendId = enqueue(worker.deviceId, message)
+        // 块 id 用发送序号命名，daemon 回执 u<k> 到达时按文本 + 图片删掉这条乐观块
+        store.insertPendingUserBlock(workerId, "u_pending_$sendId", text, blobs, System.currentTimeMillis())
         _blocksVersion.update { it + 1 }
     }
 
@@ -1570,6 +1718,75 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
         reloadAsks()
         _blocksVersion.update { it + 1 }
     }
+
+    /**
+     * 生成定时任务 id（`s_<uuid 去横线>`，协议 §7.9）；新建任务时用，编辑时沿用原 id。
+     *
+     * @return 新的任务 id
+     */
+    override fun newScheduleId(): String = "s_" + UUID.randomUUID().toString().replace("-", "")
+
+    /**
+     * 新建或整体替换一条定时任务（协议 §7.9 `schedule.set`）。
+     *
+     * 成功判定与 fs.* 一样：收到带同一个 `req` 的结果。这里的结果就是 `schedule.list`，
+     * 所以成功时返回的列表也已经是设备的最新全量列表（[schedules] 同步更新）。
+     *
+     * @param deviceId 目标设备
+     * @param schedule 任务
+     * @return 该设备的全部任务，或 [DeviceOpException]（message 即 op.error 的原话）
+     */
+    override suspend fun setSchedule(
+        deviceId: String,
+        schedule: DeviceSchedule,
+    ): Result<List<DeviceSchedule>> = withContext(Dispatchers.IO) {
+        val req = newRequestId()
+        deviceRequest(
+            deviceId = deviceId,
+            msg = AgentProtocol.encodeScheduleSet(req, schedule),
+            req = req,
+            timeoutMs = SCHEDULE_REQUEST_TIMEOUT_MS,
+            parse = AgentProtocol::parseScheduleList,
+        )
+    }
+
+    /**
+     * 删一条定时任务（协议 §7.9 `schedule.delete`）。
+     *
+     * @param deviceId 目标设备
+     * @param id 任务 id
+     * @return 删除后该设备的全部任务，或 [DeviceOpException]
+     */
+    override suspend fun deleteSchedule(deviceId: String, id: String): Result<List<DeviceSchedule>> =
+        withContext(Dispatchers.IO) {
+            val req = newRequestId()
+            deviceRequest(
+                deviceId = deviceId,
+                msg = AgentProtocol.encodeScheduleDelete(req, id),
+                req = req,
+                timeoutMs = SCHEDULE_REQUEST_TIMEOUT_MS,
+                parse = AgentProtocol::parseScheduleList,
+            )
+        }
+
+    /**
+     * 立刻跑一次，不改下次触发时间（协议 §7.9 `schedule.run`）。
+     *
+     * @param deviceId 目标设备
+     * @param id 任务 id
+     * @return 该设备的全部任务（`last_run` 要等触发后设备再推一次才变），或 [DeviceOpException]
+     */
+    override suspend fun runSchedule(deviceId: String, id: String): Result<List<DeviceSchedule>> =
+        withContext(Dispatchers.IO) {
+            val req = newRequestId()
+            deviceRequest(
+                deviceId = deviceId,
+                msg = AgentProtocol.encodeScheduleRun(req, id),
+                req = req,
+                timeoutMs = SCHEDULE_REQUEST_TIMEOUT_MS,
+                parse = AgentProtocol::parseScheduleList,
+            )
+        }
 
     /**
      * 回答一条设备间审批（协议 §7.6）。
@@ -1785,11 +2002,27 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
         /** fs.* 请求等结果的时限（协议 §7.4） */
         const val FS_REQUEST_TIMEOUT_MS = 60_000L
 
+        /** session.list 等结果的时限（协议 §7.8：设备内部最多 30 秒，手机给 60 秒） */
+        const val SESSION_LIST_TIMEOUT_MS = 60_000L
+
+        /** schedule.set / delete / run 等结果的时限（协议 §7.9 未规定，与 fs.* 保持一致） */
+        const val SCHEDULE_REQUEST_TIMEOUT_MS = 60_000L
+
         /** shell.exec 在 timeout_ms 之外额外等待的余量（协议 §7.4） */
         const val EXEC_TIMEOUT_MARGIN_MS = 30_000L
 
         /** 单块读写的字节上限（协议 §7.4） */
         const val FS_CHUNK_MAX = 524288
+
+        /**
+         * 图片分片的原始字节上限（协议 §7.7）。
+         *
+         * base64 后 512 KiB → 密文 ~700 KiB，加 JSON 信封仍在 relay 1 MiB 单帧上限内，留足余量。
+         */
+        const val IMAGE_CHUNK_BYTES = 384 * 1024
+
+        /** 图片统一转成 JPEG（手机侧压缩，daemon 与 agent 都按这个类型处理） */
+        const val IMAGE_MIME = "image/jpeg"
 
         /** shell.exec 的 timeout_ms 上限（协议 §7.4） */
         const val EXEC_TIMEOUT_MAX_MS = 600_000L

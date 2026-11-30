@@ -1,9 +1,12 @@
 package com.echonion.nion.ui.agent
 
+import androidx.compose.ui.graphics.vector.ImageVector
 import com.echonion.nion.agent.AgentDevice
 import com.echonion.nion.agent.ConnState
 import com.echonion.nion.agent.PairError
 import com.echonion.nion.agent.WorkerState
+import com.echonion.nion.ui.icons.BrandIcons
+import com.echonion.nion.ui.icons.LucideIcons
 
 /**
  * 设备展示名：名字在密文的 device.info 里，刚配对还没收到时显示占位。
@@ -12,6 +15,35 @@ import com.echonion.nion.agent.WorkerState
  * @return 电脑名或「新电脑」
  */
 fun deviceLabel(device: AgentDevice?): String = device?.info?.name ?: "新电脑"
+
+/**
+ * 工作目录是否落在某个 root 之下（daemon 会拒绝 roots 之外的目录，表单提前提示）。
+ * 只做字面比较（统一斜杠、去尾斜杠），不解析符号链接；最终以电脑上的检查为准。
+ *
+ * @param cwd 用户填的目录
+ * @param roots 电脑允许的根目录；为空时不限制
+ * @return 在 roots 之下（或没有 roots）时为 true
+ */
+fun cwdInsideRoots(cwd: String, roots: List<String>): Boolean {
+    val c = cwd.trim().replace('\\', '/').trimEnd('/')
+    return roots.isEmpty() || roots.any { root ->
+        val r = root.trim().replace('\\', '/').trimEnd('/')
+        c == r || c.startsWith("$r/")
+    }
+}
+
+/**
+ * 设备图标：按 daemon 申报的系统给品牌标志；刚配对还没收到 device.info 时用通用显示器。
+ *
+ * @param device 设备
+ * @return macOS → Apple、Windows → Windows、Linux → Tux，其余 → 显示器
+ */
+fun deviceIcon(device: AgentDevice?): ImageVector = when (device?.info?.os) {
+    "macos" -> BrandIcons.Apple
+    "windows" -> BrandIcons.Windows
+    "linux" -> BrandIcons.Linux
+    else -> LucideIcons.Monitor
+}
 
 /**
  * 扫码配对失败的中文说明。
