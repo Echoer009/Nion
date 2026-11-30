@@ -359,17 +359,38 @@ pub enum Approve {
     Auto,
 }
 
-/// 设备权限。新配对设备默认 `roots + ask`。
+/// 派生子 Worker 前要不要用户确认（§7.5 / §7.10）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpawnApproval {
+    /// 不问
+    Never,
+    /// 只有子 Worker 跑在别的设备上才问
+    CrossDevice,
+    /// 每次都问（含本机派生）
+    Always,
+}
+
+/// 设备权限。新配对设备默认 `roots + ask + 派生不问`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Policy {
     pub scope: Scope,
     pub approve: Approve,
+    /// 缺省 `never`：旧手机不带这个字段时不打断派生。
+    #[serde(default)]
+    pub spawn: SpawnApproval,
 }
 
 impl Default for Policy {
-    /// 默认最保守：只开放 roots，写和执行要确认。
+    /// 默认最保守：只开放 roots，写和执行要确认；派生子 Worker 不额外确认。
     fn default() -> Self {
-        Self { scope: Scope::Roots, approve: Approve::Ask }
+        Self { scope: Scope::Roots, approve: Approve::Ask, spawn: SpawnApproval::Never }
+    }
+}
+
+impl Default for SpawnApproval {
+    fn default() -> Self {
+        Self::Never
     }
 }
 
@@ -465,7 +486,8 @@ pub enum WorkerState {
     Running,
     Waiting,
     Idle,
-    Stopped,
+    /// 已归档：agent 进程已关，取消归档后可续聊（§7.10）
+    Archived,
     Failed,
 }
 
@@ -511,8 +533,17 @@ pub enum Msg {
     DeviceRefresh,
     #[serde(rename = "device.detect")]
     DeviceDetect,
+    /// `parent` 非空时是用户在主 Worker 详情页手动加的子 Worker（§7.10）。
     #[serde(rename = "worker.spawn")]
-    WorkerSpawn { worker: String, agent: String, cwd: String, title: String, prompt: String },
+    WorkerSpawn {
+        worker: String,
+        agent: String,
+        cwd: String,
+        title: String,
+        prompt: String,
+        #[serde(default)]
+        parent: Option<String>,
+    },
     #[serde(rename = "worker.send")]
     WorkerSend {
         worker: String,
@@ -532,8 +563,18 @@ pub enum Msg {
     WorkerAnswer { worker: String, request_id: String, answers: Option<Vec<AskAnswer>> },
     #[serde(rename = "worker.cancel")]
     WorkerCancel { worker: String },
-    #[serde(rename = "worker.stop")]
-    WorkerStop { worker: String },
+    /// 归档它和本机上的全部子孙（§7.10）。
+    #[serde(rename = "worker.archive")]
+    WorkerArchive { worker: String },
+    /// 只取消归档它自己（§7.10）。
+    #[serde(rename = "worker.unarchive")]
+    WorkerUnarchive { worker: String },
+    /// 删除它和本机上的全部子孙（§7.10）。
+    #[serde(rename = "worker.delete")]
+    WorkerDelete { worker: String },
+    /// 同一父级下的新顺序；`parent=None` 表示顶层（§7.10）。
+    #[serde(rename = "worker.reorder")]
+    WorkerReorder { parent: Option<String>, workers: Vec<String> },
     /// 把 agent 已有的会话挂成 Worker（§7.8）。
     #[serde(rename = "worker.attach")]
     WorkerAttach { worker: String, agent: String, session_id: String, cwd: String, title: String },
@@ -587,7 +628,12 @@ pub enum Msg {
         via: Option<Via>,
     },
     #[serde(rename = "mesh.policy.set")]
-    MeshPolicySet { scope: Scope, approve: Approve },
+    MeshPolicySet {
+        scope: Scope,
+        approve: Approve,
+        #[serde(default)]
+        spawn: SpawnApproval,
+    },
     /// 整体替换 config.toml 的 name / tags / roots / [[agents]]。
     #[serde(rename = "device.config.set")]
     DeviceConfigSet { name: String, tags: Vec<String>, roots: Vec<String>, agents: Vec<AgentOverride> },
@@ -613,6 +659,10 @@ pub enum Msg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worker: Option<String>,
         via: Via,
+        /// 子 Worker 的层级：发起方已经算好父 depth + 1（§7.10）。
+        depth: u32,
+        /// 结果交回后要不要自动归档（§7.10）。
+        keep: bool,
     },
     #[serde(rename = "agent.ask_result")]
     AgentAskResult { req: String, worker: String, state: WorkerState, text: String },
@@ -657,8 +707,29 @@ pub enum Msg {
         /// 定时任务开的 Worker 才有（§7.9）
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schedule: Option<String>,
+        /// 父 Worker id；顶层为 null（§7.10）
+        #[serde(default)]
+        parent: Option<String>,
+        /// 父 Worker 所在设备；顶层为 null
+        #[serde(default)]
+        parent_device: Option<String>,
+        /// 0 / 1 / 2
+        #[serde(default)]
+        depth: u32,
+        /// false = 一次性：本轮结果交回后自动归档
+        #[serde(default = "default_true")]
+        keep: bool,
+        /// 同设备同父级内的顺序，小的在前
+        #[serde(default)]
+        sort: i64,
+        /// 归档时间（毫秒），未归档为 null
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        archived_at: Option<i64>,
         at: i64,
     },
+    /// 这个 Worker 已从设备上删掉（§7.10）。
+    #[serde(rename = "worker.deleted")]
+    WorkerDeleted { worker: String },
     #[serde(rename = "worker.event")]
     WorkerEvent {
         worker: String,
@@ -744,6 +815,11 @@ pub enum Msg {
     },
 }
 
+/// serde 默认值：一次性标记的默认值是 true（老手机不带 keep 时按可复用处理）。
+fn default_true() -> bool {
+    true
+}
+
 /// 当前 Unix 毫秒。
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -788,8 +864,17 @@ mod tests {
         let me = Me { id: "u_x".into(), role: crypto::Role::User, box_pub: None, account: None };
         assert_eq!(serde_json::to_value(&me).unwrap(), serde_json::json!({"id":"u_x","role":"user","box_pub":null,"account":null}));
 
-        let p = Msg::MeshPolicySet { scope: Scope::All, approve: Approve::Auto };
-        assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::json!({"type":"mesh.policy.set","scope":"all","approve":"auto"}));
+        let p = Msg::MeshPolicySet { scope: Scope::All, approve: Approve::Auto, spawn: SpawnApproval::Never };
+        assert_eq!(
+            serde_json::to_value(&p).unwrap(),
+            serde_json::json!({"type":"mesh.policy.set","scope":"all","approve":"auto","spawn":"never"})
+        );
+        // 不带 spawn 的旧形状按 never 解析。
+        let p: Msg = serde_json::from_value(serde_json::json!({
+            "type":"mesh.policy.set","scope":"roots","approve":"ask"
+        }))
+        .unwrap();
+        assert!(matches!(p, Msg::MeshPolicySet { spawn: SpawnApproval::Never, .. }));
 
         let e = Msg::OpError { req: "r_1".into(), code: OpErrorCode::OutOfScope, message: "m".into() };
         assert_eq!(serde_json::to_value(&e).unwrap(), serde_json::json!({"type":"op.error","req":"r_1","code":"out_of_scope","message":"m"}));
@@ -827,10 +912,13 @@ mod tests {
             title: "t".into(),
             worker: None,
             via: via.clone(),
+            depth: 1,
+            keep: true,
         };
         assert_eq!(
             serde_json::to_value(&ask).unwrap(),
-            serde_json::json!({"type":"agent.ask","req":"r_3","agent":"opencode","prompt":"p","title":"t","via":{"worker":"w_1","agent":"omp","title":"t"}})
+            serde_json::json!({"type":"agent.ask","req":"r_3","agent":"opencode","prompt":"p","title":"t",
+                "via":{"worker":"w_1","agent":"omp","title":"t"},"depth":1,"keep":true})
         );
         let s = Msg::SettingsRequest { req: "r_4".into(), action: SettingsAction::List, id: None, value: None, reason: None, via };
         assert_eq!(
@@ -900,5 +988,80 @@ mod tests {
         }))
         .unwrap();
         assert!(matches!(old_info, Msg::DeviceInfo { image_input: false, .. }));
+
+        // worker.state 带全层级字段；archived 取代 stopped（§7.10）。
+        let state = Msg::WorkerStateMsg {
+            worker: "w_1".into(),
+            state: WorkerState::Archived,
+            agent: "omp".into(),
+            cwd: "/r".into(),
+            title: "t".into(),
+            session_id: None,
+            detail: None,
+            summary: None,
+            origin: None,
+            schedule: None,
+            parent: Some("w_p".into()),
+            parent_device: Some("d_x".into()),
+            depth: 1,
+            keep: false,
+            sort: 10,
+            archived_at: Some(7),
+            at: 5,
+        };
+        assert_eq!(
+            serde_json::to_value(&state).unwrap(),
+            serde_json::json!({"type":"worker.state","worker":"w_1","state":"archived","agent":"omp","cwd":"/r","title":"t",
+                "parent":"w_p","parent_device":"d_x","depth":1,"keep":false,"sort":10,"archived_at":7,"at":5})
+        );
+        // 顶层 Worker 不带 parent / parent_device / archived_at；缺 keep / sort 时按 true / 0 解析。
+        let top: Msg = serde_json::from_value(serde_json::json!({
+            "type":"worker.state","worker":"w_1","state":"idle","agent":"a","cwd":"/","title":"t","at":1
+        }))
+        .unwrap();
+        assert!(matches!(top, Msg::WorkerStateMsg {
+            parent: None, parent_device: None, depth: 0, keep: true, sort: 0, archived_at: None, ..
+        }));
+
+        // 归档 / 取消归档 / 删除 / 排序 / 已删除的线上形状。
+        let archive = Msg::WorkerArchive { worker: "w_1".into() };
+        assert_eq!(
+            serde_json::to_value(&archive).unwrap(),
+            serde_json::json!({"type":"worker.archive","worker":"w_1"})
+        );
+        let unarchive = Msg::WorkerUnarchive { worker: "w_1".into() };
+        assert_eq!(
+            serde_json::to_value(&unarchive).unwrap(),
+            serde_json::json!({"type":"worker.unarchive","worker":"w_1"})
+        );
+        let delete = Msg::WorkerDelete { worker: "w_1".into() };
+        assert_eq!(
+            serde_json::to_value(&delete).unwrap(),
+            serde_json::json!({"type":"worker.delete","worker":"w_1"})
+        );
+        let reorder = Msg::WorkerReorder { parent: None, workers: vec!["w_1".into(), "w_2".into()] };
+        assert_eq!(
+            serde_json::to_value(&reorder).unwrap(),
+            serde_json::json!({"type":"worker.reorder","parent":null,"workers":["w_1","w_2"]})
+        );
+        let deleted = Msg::WorkerDeleted { worker: "w_1".into() };
+        assert_eq!(
+            serde_json::to_value(&deleted).unwrap(),
+            serde_json::json!({"type":"worker.deleted","worker":"w_1"})
+        );
+        // 不带 parent 的 worker.spawn 按顶层解析，序列化时不带 parent 键。
+        let spawn: Msg = serde_json::from_value(serde_json::json!({
+            "type":"worker.spawn","worker":"w_1","agent":"a","cwd":"/","title":"t","prompt":"p"
+        }))
+        .unwrap();
+        assert!(matches!(spawn, Msg::WorkerSpawn { parent: None, .. }));
+        assert_eq!(
+            serde_json::to_value(Msg::WorkerSpawn {
+                worker: "w_1".into(), agent: "a".into(), cwd: "/".into(), title: "t".into(),
+                prompt: "p".into(), parent: None,
+            })
+            .unwrap(),
+            serde_json::json!({"type":"worker.spawn","worker":"w_1","agent":"a","cwd":"/","title":"t","prompt":"p","parent":null})
+        );
     }
 }

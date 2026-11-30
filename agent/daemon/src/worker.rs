@@ -21,7 +21,7 @@ use tokio::time::Instant;
 
 use crate::acp::{AcpChild, Incoming};
 use crate::agents::AgentSpec;
-use crate::hub::Ctx;
+use crate::hub::{Ctx, Hub};
 use crate::store::WorkerRow;
 
 /// 流式碎片合并窗口：1.5 秒。
@@ -74,8 +74,10 @@ pub enum WorkerCmd {
     Answer { request_id: String, answers: Option<Vec<AskAnswer>> },
     /// 取消当前这一轮。
     Cancel,
-    /// 结束 Worker（杀进程树）。
-    Stop,
+    /// 归档：撤掉待决请求、关进程树、状态变 archived（§7.10）。
+    Archive,
+    /// 删除前只退出、不落盘也不发状态（删完行之后不能再被写回来）。
+    Release,
     /// 刚经 `worker.attach` 挂上：立刻拉起 agent、`session/load` 并重放历史，然后 idle（§7.8）。
     Attach,
 }
@@ -118,6 +120,8 @@ enum Ev {
 /// 一个 Worker 的运行时状态。
 pub struct Worker {
     ctx: Arc<Ctx>,
+    /// Hub 的句柄：一次性子 Worker 交回结果后要归档自己在意的子孙（§7.10）。测试里可以不传。
+    hub: Option<Arc<Hub>>,
     row: WorkerRow,
     spec: AgentSpec,
     /// agent 是否支持 `session/load`（daemon 重启后恢复会话）。
@@ -150,17 +154,26 @@ pub struct Worker {
     image_capable: Option<bool>,
     /// 正在 `session/load` 里收 agent 重放的历史（只有接入已有会话时才重放，§7.8）。
     replaying: bool,
+    /// 主循环该收尾退出了（一次性子 Worker 自动归档后）。
+    done: bool,
 }
 
 impl Worker {
     /// 从持久化行恢复/新建一个 Worker。
-    pub fn new(ctx: Arc<Ctx>, row: WorkerRow, spec: AgentSpec, load_session_cap: bool) -> Self {
+    pub fn new(
+        ctx: Arc<Ctx>,
+        hub: Option<Arc<Hub>>,
+        row: WorkerRow,
+        spec: AgentSpec,
+        load_session_cap: bool,
+    ) -> Self {
         let state = row.state;
         // 上次留下的排队消息没有 `agent.ask` 标记（请求只活在发起方的内存里），图片只剩文字。
         let queued_asks = row.queue.iter().map(|_| None).collect();
         let queued_images = row.queue.iter().map(|_| Vec::new()).collect();
         Self {
             ctx,
+            hub,
             row,
             spec,
             load_session_cap,
@@ -181,6 +194,7 @@ impl Worker {
             queued_images,
             image_capable: None,
             replaying: false,
+            done: false,
         }
     }
 
@@ -211,6 +225,9 @@ impl Worker {
                 Ev::Msg(None) => self.on_process_exit().await,
                 Ev::Msg(Some(msg)) => self.on_message(msg).await,
             }
+            if self.done {
+                break;
+            }
         }
         self.shutdown();
     }
@@ -225,8 +242,15 @@ impl Worker {
             }
             WorkerCmd::Answer { request_id, answers } => self.on_answer(&request_id, answers).await,
             WorkerCmd::Cancel => self.on_cancel().await,
-            WorkerCmd::Stop => {
-                self.on_stop().await;
+            WorkerCmd::Archive => {
+                self.on_archive().await;
+                return false;
+            }
+            // 删除 Worker：直接退主循环，不发状态、不持久化（行马上就被删掉）。
+            // 攒着的碎片也丢掉：行没了，分配事件序号会失败。
+            WorkerCmd::Release => {
+                self.buf = None;
+                self.close_conn();
                 return false;
             }
             WorkerCmd::Attach => match self.ensure_ready().await {
@@ -290,7 +314,7 @@ impl Worker {
     /// agent 在 `initialize` 里声明了 `agentCapabilities.promptCapabilities.image` 就直接塞
     /// `{type:"image", mimeType, data}`；不支持的 agent 拿不到图，把图片落到本机临时目录，
     /// 在文字前面补一句「用户发了图片：<绝对路径>」，由 agent 自己按路径读（协议 §7.7）。
-    async fn prompt_parts(&self, text: String, images: Vec<ImageData>) -> Result<Value> {
+    async fn prompt_parts(&mut self, text: String, images: Vec<ImageData>) -> Result<Value> {
         if images.is_empty() {
             return Ok(json!([{"type": "text", "text": text}]));
         }
@@ -350,11 +374,11 @@ impl Worker {
         conn.request(id, "initialize", crate::acp::initialize_params()).await?;
         let init = conn.await_response(id, REQUEST_TIMEOUT).await?;
         // 只有声明了图片 prompt 能力的 agent 才塞 image 块，其余走临时文件（协议 §7.7）
-        self.image_capable = Some(
-            init.pointer("/agentCapabilities/promptCapabilities/image")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        );
+        let image_capable = init
+            .pointer("/agentCapabilities/promptCapabilities/image")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.image_capable = Some(image_capable);
         self.conn = Some(conn);
 
         if let Some(session) = self.row.session_id.clone() {
@@ -362,14 +386,9 @@ impl Worker {
                 bail!("agent 不支持恢复会话");
             }
             let id = self.next_req_id();
-            let servers = self.mcp_servers();
+            let params = json!({"sessionId": session, "cwd": cwd, "mcpServers": self.mcp_servers()});
             let conn = self.conn.as_mut().expect("刚放进连接");
-            conn.request(
-                id,
-                "session/load",
-                json!({"sessionId": session, "cwd": cwd, "mcpServers": servers}),
-            )
-            .await?;
+            conn.request(id, "session/load", params).await?;
             let text = if self.row.replay {
                 self.await_replay(id).await?;
                 self.row.replay = false;
@@ -386,9 +405,9 @@ impl Worker {
             self.event(EventKind::System, block, BlockOp::Set, Some(text.to_string()), None, None, None);
         } else {
             let id = self.next_req_id();
-            let servers = self.mcp_servers();
+            let params = json!({"cwd": cwd, "mcpServers": self.mcp_servers()});
             let conn = self.conn.as_mut().expect("刚放进连接");
-            conn.request(id, "session/new", json!({"cwd": cwd, "mcpServers": servers})).await?;
+            conn.request(id, "session/new", params).await?;
             let result = conn.await_response(id, REQUEST_TIMEOUT).await?;
             let session = result
                 .get("sessionId")
@@ -450,6 +469,8 @@ impl Worker {
                 {"name": "NION_MCP_URL", "value": bridge.url},
                 {"name": "NION_MCP_TOKEN", "value": bridge.token},
                 {"name": "NION_MCP_WORKER", "value": self.row.id},
+                // depth=2 的 Worker 拿不到 nion_ask：mcp 子进程据此过滤 tools/list（§8.4）
+                {"name": "NION_MCP_DEPTH", "value": self.row.depth.to_string()},
             ],
         }])
     }
@@ -529,8 +550,14 @@ impl Worker {
         }
     }
 
-    /// `worker.stop`：撤权限、清队列、杀进程树、状态变 stopped。
-    async fn on_stop(&mut self) {
+    /// `worker.archive`：撤权限、清队列、杀进程树、状态变 archived 并写归档时间（§7.10）。
+    async fn on_archive(&mut self) {
+        // 正在跑的一轮先请 agent 取消（尽力而为），再关进程树。
+        if self.running {
+            if let (Some(conn), Some(session)) = (self.conn.as_mut(), self.row.session_id.clone()) {
+                let _ = conn.notify("session/cancel", json!({"sessionId": session})).await;
+            }
+        }
         self.running = false;
         if let Some(perm) = self.perm.take() {
             if let Some(conn) = self.conn.as_mut() {
@@ -544,10 +571,11 @@ impl Worker {
         self.flush_buf();
         self.row.queue.clear();
         self.close_conn();
-        self.emit_state(WorkerState::Stopped, None, None);
-        // 被停掉的这一轮没有完整输出，结果里的 text 留空。
+        self.row.archived_at = Some(now_ms());
+        self.emit_state(WorkerState::Archived, None, None);
+        // 被归档的这一轮没有完整输出，结果里的 text 留空。
         self.turn_ask = None;
-        self.ctx.fail_asks(&self.row.id, WorkerState::Stopped);
+        self.ctx.fail_asks(&self.row.id, WorkerState::Archived);
     }
 
     /// 处理 agent 发来的一条消息（请求 / 通知 / 响应）。
@@ -601,6 +629,16 @@ impl Worker {
         let text = tail_bytes(&self.last_agent);
         if let Some(req) = self.turn_ask.take() {
             self.ctx.report_ask(&self.row.id, &req, WorkerState::Idle, text);
+            // 一次性子 Worker（keep=false）：结果交回后自动归档，只它和它的子孙，不动父（§7.10）。
+            if !self.row.keep {
+                // 子孙在 Hub 的运行时表里，得让 Hub 去关；自己走归档。
+                if let Some(hub) = self.hub.clone() {
+                    hub.archive_descendants(&self.row.id);
+                }
+                self.on_archive().await;
+                self.done = true;
+                return;
+            }
         }
         if let Some((next, images, ask_req)) = self.take_queued() {
             if let Err(e) = self.begin_turn(next, images, ask_req).await {
@@ -995,6 +1033,12 @@ impl Worker {
             summary,
             origin: self.row.origin.clone(),
             schedule: self.row.schedule.clone(),
+            parent: self.row.parent.clone(),
+            parent_device: self.row.parent_device.clone(),
+            depth: self.row.depth,
+            keep: self.row.keep,
+            sort: self.row.sort,
+            archived_at: self.row.archived_at,
             at: now_ms(),
         });
     }
@@ -1141,9 +1185,15 @@ mod tests {
             origin: None,
             schedule: None,
             replay: false,
+            parent: None,
+            parent_device: None,
+            depth: 0,
+            keep: true,
+            sort: 0,
+            archived_at: None,
         };
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(Worker::new(ctx.clone(), row, spec, false).run(rx));
+        tokio::spawn(Worker::new(ctx.clone(), None, row, spec, false).run(rx));
         Fixture { _dir: dir, store, ctx, tx }
     }
 
@@ -1294,7 +1344,7 @@ mod tests {
         // prompt 里是 {type:image} 块（假 agent 回显 mime 与 base64 长度），不走临时文件
         let agent = events(&msgs, "agent");
         let text = agent[0]["text"].as_str().unwrap();
-        assert!(text.starts_with("text:看图 | image:image/jpeg:"), "{text}");
+        assert!(text.ends_with("看图 | image:image/jpeg:8"), "{text}");
         assert!(!text.contains("用户发了图片"), "支持图片的 agent 不该收到路径说明：{text}");
     }
 
@@ -1420,7 +1470,7 @@ mod tests {
         assert!(msgs.iter().filter(|m| m["type"] == "worker.state").count() >= 2);
     }
 
-    /// `worker.stop` 必须杀掉整棵进程树（agent 起的子进程也要死）。
+    /// 归档必须杀掉整棵进程树（agent 起的子进程也要死）。
     #[tokio::test]
     async fn stop_kills_whole_process_tree() {
         let dir = tempfile::tempdir().unwrap();
@@ -1468,9 +1518,15 @@ mod tests {
             origin: None,
             schedule: None,
             replay: false,
+            parent: None,
+            parent_device: None,
+            depth: 0,
+            keep: true,
+            sort: 0,
+            archived_at: None,
         };
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(Worker::new(ctx, row, spec, false).run(rx));
+        tokio::spawn(Worker::new(ctx, None, row, spec, false).run(rx));
         tx.send(WorkerCmd::Send { text: "起个子进程".into(), images: Vec::new() }).unwrap();
 
         // 等假 agent 把孙进程 pid 写出来。
@@ -1487,7 +1543,7 @@ mod tests {
         assert!(!grandchild.is_empty(), "假 agent 没有写出子进程 pid");
         assert!(pid_alive(&grandchild), "子进程本来应该活着");
 
-        tx.send(WorkerCmd::Stop).unwrap();
+        tx.send(WorkerCmd::Archive).unwrap();
         // 整组 SIGKILL 后，子进程被 launchd/init 回收需要一点时间。
         let mut dead = false;
         for _ in 0..100 {
@@ -1497,7 +1553,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(dead, "worker.stop 之后子进程 {} 还活着", grandchild);
+        assert!(dead, "归档之后子进程 {} 还活着", grandchild);
     }
 
     /// pid 是否还活着（`kill -0` 成功即活着）。
@@ -1642,9 +1698,15 @@ mod tests {
             origin: None,
             schedule: None,
             replay: false,
+            parent: None,
+            parent_device: None,
+            depth: 0,
+            keep: true,
+            sort: 0,
+            archived_at: None,
         };
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(Worker::new(ctx, row, spec, false).run(rx));
+        tokio::spawn(Worker::new(ctx, None, row, spec, false).run(rx));
         tx.send(WorkerCmd::Send { text: "只回复 OK 两个字".into(), images: Vec::new() }).unwrap();
 
         let msgs = wait_until_long(&store, "idle", |m| has_state(m, "idle")).await;
@@ -1716,4 +1778,5 @@ mod tests {
             "手机那一轮不能替 agent.ask 回结果：{msgs:#?}"
         );
     }
+
 }

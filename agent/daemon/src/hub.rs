@@ -8,7 +8,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use nion_agent_protocol::crypto::Identity;
 use nion_agent_protocol::{
-    now_ms, AgentInfo, Approve, EventKind, ImageRef, Msg, OpErrorCode, Origin, Policy, Via, WorkerState,
+    now_ms, AgentInfo, EventKind, ImageRef, Msg, OpErrorCode, Origin, Policy, SpawnApproval, Via, WorkerState,
 };
 use tokio::sync::mpsc;
 
@@ -181,6 +181,14 @@ struct NewWorker {
     origin: Option<Origin>,
     /// 定时任务开的时候才有：那条任务的 id。
     schedule: Option<String>,
+    /// 父 Worker id；顶层为 None（§7.10）。
+    parent: Option<String>,
+    /// 父 Worker 所在设备 id；顶层为 None。
+    parent_device: Option<String>,
+    /// 层级 0 / 1 / 2。
+    depth: u32,
+    /// false = 一次性（结果交回后自动归档）。
+    keep: bool,
 }
 
 /// daemon 的运行时中枢。
@@ -345,9 +353,72 @@ impl Hub {
                 let hub = self.clone();
                 tokio::spawn(async move { hub.report_device(true).await });
             }
-            Msg::WorkerSpawn { worker, agent, cwd, title, prompt } => {
-                self.spawn(NewWorker { worker, agent, cwd, title, prompt, ask_req: None, origin: None, schedule: None })
-                    .await;
+            Msg::WorkerSpawn { worker, agent, cwd, title, prompt, parent } => {
+                // 用户在主 Worker 详情页手动加子 Worker：只能同设备、父必须还活着且没到第 3 层（§7.10）。
+                let (parent_device, depth) = match parent.clone() {
+                    None => (None, 0),
+                    Some(p) => match self.ctx.store.load_worker(&p) {
+                        Ok(Some(row)) if row.state == WorkerState::Archived => {
+                            self.failed_row(
+                                worker,
+                                agent,
+                                cwd,
+                                title,
+                                format!("父 Worker {p} 已归档，取消归档后才能加子 Worker"),
+                                None,
+                                Some(p),
+                                row.depth,
+                            );
+                            return;
+                        }
+                        Ok(Some(row)) if row.depth >= 2 => {
+                            self.failed_row(
+                                worker,
+                                agent,
+                                cwd,
+                                title,
+                                format!("父 Worker {p} 已经是第 {} 层，不能再往下加", row.depth),
+                                None,
+                                Some(p),
+                                row.depth,
+                            );
+                            return;
+                        }
+                        Ok(Some(row)) => (Some(self.ctx.identity.id()), row.depth + 1),
+                        Ok(None) => {
+                            self.failed_row(
+                                worker,
+                                agent,
+                                cwd,
+                                title,
+                                format!("没有父 Worker {p}"),
+                                None,
+                                Some(p),
+                                0,
+                            );
+                            return;
+                        }
+                        Err(e) => {
+                            self.failed_row(worker, agent, cwd, title, format!("读父 Worker 失败：{e:#}"), None, Some(p), 0);
+                            return;
+                        }
+                    },
+                };
+                self.spawn(NewWorker {
+                    worker,
+                    agent,
+                    cwd,
+                    title,
+                    prompt,
+                    ask_req: None,
+                    origin: None,
+                    schedule: None,
+                    parent,
+                    parent_device,
+                    depth,
+                    keep: true,
+                })
+                .await;
             }
             Msg::WorkerAttach { worker, agent, session_id, cwd, title } => {
                 self.attach(worker, agent, session_id, cwd, title).await;
@@ -408,15 +479,16 @@ impl Hub {
             Msg::WorkerCancel { worker } => {
                 self.dispatch(&worker, WorkerCmd::Cancel).await;
             }
-            Msg::WorkerStop { worker } => {
-                self.dispatch(&worker, WorkerCmd::Stop).await;
-            }
+            Msg::WorkerArchive { worker } => self.archive(&worker),
+            Msg::WorkerUnarchive { worker } => self.unarchive(&worker),
+            Msg::WorkerDelete { worker } => self.delete(&worker),
+            Msg::WorkerReorder { parent, workers } => self.reorder(parent, workers),
             // 文件与命令可能很慢（几百 MiB 的读写、几十秒的命令），不能挡住 relay 的读循环。
             Msg::FsList { .. } | Msg::FsRead { .. } | Msg::FsWrite { .. } | Msg::ShellExec { .. } => {
                 tokio::spawn(crate::mesh::handle(self.ctx.clone(), msg));
             }
-            Msg::MeshPolicySet { scope, approve } => {
-                let policy = Policy { scope, approve };
+            Msg::MeshPolicySet { scope, approve, spawn } => {
+                let policy = Policy { scope, approve, spawn };
                 match self.ctx.store.set_policy(&policy) {
                     Ok(()) => {
                         let hub = self.clone();
@@ -488,7 +560,7 @@ impl Hub {
         }
     }
 
-    /// 目标设备这一侧处理 `agent.ask`：`approve="ask"` 时先请手机批准，再开 Worker 或续一轮。
+    /// 目标设备这一侧处理 `agent.ask`：只做策略外的转发，审批在 `run_ask` 里按 `spawn` 档位做（§7.10）。
     async fn peer_ask(self: &Arc<Self>, from: String, ask: Msg) {
         let req = peer::req_of(&ask).expect("agent.ask 带 req").to_string();
         let Some(via) = peer::via_of(&ask).cloned() else {
@@ -502,50 +574,25 @@ impl Hub {
             );
             return;
         };
-        let policy = match self.ctx.store.policy() {
-            Ok(policy) => policy,
-            Err(e) => {
-                self.ctx.emit_to(
-                    &from,
-                    &Msg::OpError { req, code: OpErrorCode::Io, message: format!("读设备策略失败：{e:#}") },
-                );
-                return;
-            }
-        };
-        if policy.approve == Approve::Ask {
-            let approval = peer::new_id("a_");
-            let op = match peer::approval_op(&ask) {
-                Ok(op) => op,
-                Err((code, message)) => {
-                    self.ctx.emit_to(&from, &Msg::OpError { req, code, message });
-                    return;
-                }
-            };
-            if !peer::ask_approval(&self.ctx, &approval, &from, &via, op).await {
-                self.ctx.emit_to(
-                    &from,
-                    &Msg::OpError { req, code: OpErrorCode::Denied, message: "手机没有允许这次请求".to_string() },
-                );
-                return;
-            }
-        }
-        let Msg::AgentAsk { agent, cwd, prompt, title, worker, .. } = ask else { return };
+        let Msg::AgentAsk { agent, cwd, prompt, title, worker, depth, keep, .. } = ask else { return };
         let error_req = req.clone();
-        if let Err((code, message)) = self.run_ask(req, from.clone(), agent, cwd, prompt, title, worker, via).await {
+        if let Err((code, message)) =
+            self.run_ask(req, from.clone(), agent, cwd, prompt, title, worker, via, depth, keep).await
+        {
             self.ctx.emit_to(&from, &Msg::OpError { req: error_req, code, message });
         }
     }
 
     /// 本机 Worker 经 MCP 的 `nion_ask`：开新 Worker 或续一轮，结果同样回给本机等待表（§8.4）。
     pub async fn local_ask(self: &Arc<Self>, ask: Msg) -> Result<(), (OpErrorCode, String)> {
-        let Msg::AgentAsk { req, agent, cwd, prompt, title, worker, via, .. } = ask else {
+        let Msg::AgentAsk { req, agent, cwd, prompt, title, worker, via, depth, keep } = ask else {
             unreachable!("local_ask 只接受 agent.ask")
         };
         let me = self.ctx.identity.id();
-        self.run_ask(req, me, agent, cwd, prompt, title, worker, via).await
+        self.run_ask(req, me, agent, cwd, prompt, title, worker, via, depth, keep).await
     }
 
-    /// `agent.ask` 的共用部分：校验 → 登记结果回调 → 开新 Worker / 续一轮。
+    /// `agent.ask` 的共用部分：校验 →（新 Worker 时按策略审批）→ 登记结果回调 → 开新 Worker / 续一轮。
     ///
     /// `from` 是发起方的设备 id；本机发起时就是自己。登记必须先于启动，否则一轮结束得比登记早，
     /// 结果就丢了。
@@ -560,54 +607,96 @@ impl Hub {
         title: String,
         worker: Option<String>,
         via: Via,
+        depth: u32,
+        keep: bool,
     ) -> Result<(), (OpErrorCode, String)> {
-        let Some(worker) = worker else {
-            let cwd = match cwd {
-                Some(cwd) => cwd,
-                None => self
-                    .ctx
-                    .cfg()
-                    .roots
-                    .first()
-                    .cloned()
-                    .ok_or((OpErrorCode::BadRequest, "本机没有配置 roots".to_string()))?,
+        // 最多 3 层（depth 0/1/2）；发起方已经算好父 depth + 1（§7.10）。
+        if depth > 2 {
+            return Err((OpErrorCode::BadRequest, format!("最多 3 层 Worker，depth={depth} 超过上限")));
+        }
+        if let Some(worker) = worker {
+            // 续一轮：只能续这个 Worker 自己派出的子 Worker（§7.10）。
+            let row = match self.ctx.store.load_worker(&worker) {
+                Ok(Some(row)) if row.parent.as_deref() == Some(via.worker.as_str()) => row,
+                Ok(_) => {
+                    return Err((
+                        OpErrorCode::BadRequest,
+                        format!("{worker} 不是 {} 派出的子 Worker", via.worker),
+                    ))
+                }
+                Err(e) => return Err((OpErrorCode::Io, format!("读 Worker 失败：{e:#}"))),
             };
-            let target = crate::mesh::check_dir(&self.ctx, &cwd)?;
-            let cwd = crate::process::validate_cwd(&target.to_string_lossy(), &self.ctx.cfg().roots)
-                .map_err(|e| (OpErrorCode::OutOfScope, format!("{e:#}")))?;
-            if !self.specs().await.iter().any(|spec| spec.id == agent) {
-                return Err((OpErrorCode::BadRequest, format!("未知 agent：{agent}")));
-            }
-            let worker = peer::new_id("w_");
-            self.ctx.add_ask(&worker, req.clone(), from.clone());
-            self.spawn(NewWorker {
-                worker,
-                agent,
-                cwd: cwd.to_string_lossy().into_owned(),
-                title,
-                prompt,
-                ask_req: Some(req),
-                origin: Some(Origin { device: from, worker: via.worker }),
-                schedule: None,
-            })
-            .await;
+            self.ctx.add_ask(&row.id, req.clone(), from);
+            self.dispatch(&row.id, WorkerCmd::Ask { req, text: prompt }).await;
             return Ok(());
+        }
+        // 新开子 Worker 前按本机策略的 spawn 档位决定要不要请手机确认（§7.10）。
+        let me = self.ctx.identity.id();
+        let policy = self
+            .ctx
+            .store
+            .policy()
+            .map_err(|e| (OpErrorCode::Io, format!("读设备策略失败：{e:#}")))?;
+        let cross_device = from != me;
+        let need_approval = match policy.spawn {
+            SpawnApproval::Never => false,
+            SpawnApproval::CrossDevice => cross_device,
+            SpawnApproval::Always => true,
         };
-        // 续一轮：只能是本机经 `agent.ask` 开出来的 Worker（手机开的、不存在的都算参数错误）。
-        let row = match self.ctx.store.load_worker(&worker) {
-            Ok(Some(row)) if row.origin.is_some() => row,
-            Ok(_) => return Err((OpErrorCode::BadRequest, format!("{worker} 不是 agent.ask 开的 Worker"))),
-            Err(e) => return Err((OpErrorCode::Io, format!("读 Worker 失败：{e:#}"))),
+        if need_approval {
+            let op = serde_json::json!({
+                "type": "agent.ask",
+                "agent": agent,
+                "cwd": cwd,
+                "title": title,
+                "prompt": prompt,
+            });
+            let approval = peer::new_id("a_");
+            if !peer::ask_approval(&self.ctx, &approval, &from, &via, op).await {
+                return Err((OpErrorCode::Denied, "手机没有允许这次派生".to_string()));
+            }
+        }
+        let cwd = match cwd {
+            Some(cwd) => cwd,
+            None => self
+                .ctx
+                .cfg()
+                .roots
+                .first()
+                .cloned()
+                .ok_or((OpErrorCode::BadRequest, "本机没有配置 roots".to_string()))?,
         };
-        self.ctx.add_ask(&row.id, req.clone(), from);
-        self.dispatch(&row.id, WorkerCmd::Ask { req, text: prompt }).await;
+        let target = crate::mesh::check_dir(&self.ctx, &cwd)?;
+        let cwd = crate::process::validate_cwd(&target.to_string_lossy(), &self.ctx.cfg().roots)
+            .map_err(|e| (OpErrorCode::OutOfScope, format!("{e:#}")))?;
+        if !self.specs().await.iter().any(|spec| spec.id == agent) {
+            return Err((OpErrorCode::BadRequest, format!("未知 agent：{agent}")));
+        }
+        let worker = peer::new_id("w_");
+        self.ctx.add_ask(&worker, req.clone(), from.clone());
+        self.spawn(NewWorker {
+            worker,
+            agent,
+            cwd: cwd.to_string_lossy().into_owned(),
+            title,
+            prompt,
+            ask_req: Some(req),
+            origin: Some(Origin { device: from.clone(), worker: via.worker.clone() }),
+            schedule: None,
+            parent: Some(via.worker),
+            parent_device: Some(from),
+            depth,
+            keep,
+        })
+        .await;
         Ok(())
     }
 
     /// 启动一个 Worker：先做不依赖探测的校验（agent 在不在表里、cwd 边界）并落盘，
     /// 再交给后台任务等探测结果、拉起进程。这样 relay 读取任务不会被探测卡住。
     async fn spawn(self: &Arc<Self>, new: NewWorker) {
-        let NewWorker { worker, agent, cwd, title, prompt, ask_req, origin, schedule } = new;
+        let NewWorker { worker, agent, cwd, title, prompt, ask_req, origin, schedule, parent, parent_device, depth, keep } =
+            new;
         // 幂等：relay 可能重投同一帧。
         let known = self.workers.lock().unwrap().contains_key(&worker)
             || self.ctx.store.load_worker(&worker).ok().flatten().is_some();
@@ -615,16 +704,27 @@ impl Hub {
             return;
         }
         let Some(spec) = self.specs().await.into_iter().find(|s| s.id == agent) else {
-            self.failed_row(worker, agent.clone(), cwd, title, format!("未知 agent：{agent}"), origin);
+            self.failed_row(
+                worker,
+                agent.clone(),
+                cwd,
+                title,
+                format!("未知 agent：{agent}"),
+                origin,
+                parent,
+                depth,
+            );
             return;
         };
         let cwd_path = match process::validate_cwd(&cwd, &self.ctx.cfg().roots) {
             Ok(path) => path,
             Err(e) => {
-                self.failed_row(worker, agent, cwd, title, format!("{e:#}"), origin);
+                self.failed_row(worker, agent, cwd, title, format!("{e:#}"), origin, parent, depth);
                 return;
             }
         };
+        // 新 Worker 排在同级末尾（§7.10）。
+        let sort = self.ctx.store.next_sort(parent.as_deref()).unwrap_or(0);
 
         let row = WorkerRow {
             id: worker,
@@ -639,6 +739,12 @@ impl Hub {
             origin,
             schedule,
             replay: false,
+            parent,
+            parent_device,
+            depth,
+            keep,
+            sort,
+            archived_at: None,
         };
         if let Err(e) = self.ctx.store.save_worker(&row) {
             eprintln!("[daemon] 保存 Worker 失败：{e:#}");
@@ -673,7 +779,7 @@ impl Hub {
         let (tx, rx) = mpsc::unbounded_channel();
         self.workers.lock().unwrap().insert(row.id.clone(), tx.clone());
         let cap = self.load_session(&row.agent);
-        tokio::spawn(Worker::new(self.ctx.clone(), row, spec, cap).run(rx));
+        tokio::spawn(Worker::new(self.ctx.clone(), Some(self.clone()), row, spec, cap).run(rx));
         // 首条 prompt 走和 worker.send 一样的路径：本轮结束后若还有排队则继续。
         let first = match ask_req {
             Some(req) => WorkerCmd::Ask { req, text: prompt },
@@ -706,8 +812,8 @@ impl Hub {
                 return;
             }
         }
-        if matches!(cmd, WorkerCmd::Stop) {
-            self.stop_row(worker);
+        if matches!(cmd, WorkerCmd::Archive) {
+            self.archive_row(worker);
             return;
         }
         if self.revive(worker, &cmd).await {
@@ -736,25 +842,123 @@ impl Hub {
         let cap = self.load_session(&row.agent);
         let (tx, rx) = mpsc::unbounded_channel();
         self.workers.lock().unwrap().insert(worker.to_string(), tx.clone());
-        tokio::spawn(Worker::new(self.ctx.clone(), row, spec, cap).run(rx));
+        tokio::spawn(Worker::new(self.ctx.clone(), Some(self.clone()), row, spec, cap).run(rx));
         let _ = tx.send(cmd.clone());
         true
     }
 
-    /// 没有运行时也要能响应 `worker.stop`：直接把状态落成 stopped。
-    fn stop_row(&self, worker: &str) {
-        let Ok(Some(mut row)) = self.ctx.store.load_worker(worker) else {
-            self.failed_unknown(worker);
+    /// 归档一个 Worker 和它在本机上的全部子孙（§7.10）：深的先。
+    ///
+    /// 活着的进程交给 Worker 自己走「取消这一轮 → 关进程 → 落 archived」（`WorkerCmd::Archive`）；
+    /// daemon 重启后只剩磁盘状态的，直接改行。跨设备的子孙不在这台机器上，由手机分别下发。
+    fn archive(&self, worker: &str) {
+        let Ok(Some(_)) = self.ctx.store.load_worker(worker) else {
+            eprintln!("[daemon] 归档不存在的 Worker {worker}，忽略");
             return;
         };
-        row.state = WorkerState::Stopped;
+        self.archive_descendants(worker);
+        let tx = self.workers.lock().unwrap().remove(worker);
+        if let Some(tx) = tx {
+            if tx.send(WorkerCmd::Archive).is_ok() {
+                return;
+            }
+        }
+        self.archive_row(worker);
+    }
+
+    /// 只归档本机子孙（一次性子 Worker 自己收尾时用，它自己由 Worker 走归档）。
+    pub(super) fn archive_descendants(&self, worker: &str) {
+        for id in self.ctx.store.descendants(worker).unwrap_or_default() {
+            let tx = self.workers.lock().unwrap().remove(&id);
+            if let Some(tx) = tx {
+                if tx.send(WorkerCmd::Archive).is_ok() {
+                    continue;
+                }
+            }
+            self.archive_row(&id);
+        }
+    }
+
+    /// 没有活着的运行时（daemon 重启过 / 进程早没了）：直接落成 archived。
+    fn archive_row(&self, worker: &str) {
+        let Ok(Some(mut row)) = self.ctx.store.load_worker(worker) else { return };
+        row.state = WorkerState::Archived;
+        row.archived_at = Some(now_ms());
         row.queue.clear();
         row.detail = None;
         if let Err(e) = self.ctx.store.save_worker(&row) {
             eprintln!("[daemon] 保存 Worker 失败：{e:#}");
         }
-        self.ctx.emit(&state_msg(&row, WorkerState::Stopped, None, None));
-        self.ctx.fail_asks(&row.id, WorkerState::Stopped);
+        self.ctx.emit(&state_msg(&row, WorkerState::Archived, None, None));
+        self.ctx.fail_asks(&row.id, WorkerState::Archived);
+    }
+
+    /// 取消归档：只处理它自己（子孙不跟着拉起，避免一次开一堆进程）。
+    fn unarchive(&self, worker: &str) {
+        let Ok(Some(mut row)) = self.ctx.store.load_worker(worker) else { return };
+        if row.state != WorkerState::Archived {
+            return;
+        }
+        row.state = WorkerState::Idle;
+        row.archived_at = None;
+        row.needs_reload = true;
+        // agent 不支持 loadSession 时仍然回空闲，但只能看记录（§7.10）
+        let detail = if self.load_session(&row.agent) {
+            None
+        } else {
+            Some("这个 agent 不能恢复会话，只能查看记录".to_string())
+        };
+        row.detail = detail.clone();
+        if let Err(e) = self.ctx.store.save_worker(&row) {
+            eprintln!("[daemon] 保存 Worker 失败：{e:#}");
+        }
+        self.ctx.emit(&state_msg(&row, WorkerState::Idle, detail, None));
+    }
+
+    /// 删除一个 Worker 和它在本机上的全部子孙（§7.10）：先关进程，再删行，每个回一条 `worker.deleted`。
+    ///
+    /// 关进程用 `WorkerCmd::Release`（只退出、不落盘不发状态），否则删完行之后 Worker 的
+    /// 收尾持久化会把这一行又写回来。不存在的 id 也回 `worker.deleted`，手机据此清掉离线记录。
+    fn delete(&self, worker: &str) {
+        let mut ids = self.ctx.store.descendants(worker).unwrap_or_default();
+        ids.push(worker.to_string());
+        for id in &ids {
+            if let Some(tx) = self.workers.lock().unwrap().remove(id) {
+                let _ = tx.send(WorkerCmd::Release);
+            }
+        }
+        for id in ids {
+            if let Err(e) = self.ctx.store.delete_worker(&id) {
+                eprintln!("[daemon] 删除 Worker {id} 失败：{e:#}");
+                continue;
+            }
+            self.ctx.emit(&Msg::WorkerDeleted { worker: id.clone() });
+            // 还没回报的 agent.ask 一律收尾，不然发起方只能等到超时。
+            self.ctx.fail_asks(&id, WorkerState::Archived);
+        }
+    }
+
+    /// 同一父级下重排（§7.10）：任何一个 id 不是本机 Worker 或父级对不上，整条忽略。
+    /// 未列出的同级 Worker 排在后面，相对顺序不变。
+    fn reorder(&self, parent: Option<String>, workers: Vec<String>) {
+        let Ok(rows) = self.ctx.store.load_workers() else { return };
+        let all_local_same_parent = workers
+            .iter()
+            .all(|id| rows.iter().any(|w| &w.id == id && w.parent == parent));
+        if !all_local_same_parent {
+            eprintln!("[daemon] worker.reorder 里有不属于父级 {parent:?} 的 Worker，整条忽略");
+            return;
+        }
+        if let Err(e) = self.ctx.store.reorder(parent.as_deref(), &workers) {
+            eprintln!("[daemon] 保存 Worker 顺序失败：{e:#}");
+            return;
+        }
+        let Ok(rows) = self.ctx.store.load_workers() else { return };
+        for id in &workers {
+            if let Some(row) = rows.iter().find(|w| &w.id == id) {
+                self.ctx.emit(&state_msg(row, row.state, row.detail.clone(), None));
+            }
+        }
     }
 
     /// 给一个不存在的 / 已结束的 Worker 回 failed。
@@ -762,7 +966,7 @@ impl Hub {
         let loaded = self.ctx.store.load_worker(worker).ok().flatten();
         let detail = match &loaded {
             Some(row) => match row.state {
-                WorkerState::Stopped => "Worker 已停止".to_string(),
+                WorkerState::Archived => "Worker 已归档".to_string(),
                 WorkerState::Failed => row
                     .detail
                     .clone()
@@ -784,6 +988,12 @@ impl Hub {
             origin: None,
             schedule: None,
             replay: false,
+            parent: None,
+            parent_device: None,
+            depth: 0,
+            keep: true,
+            sort: 0,
+            archived_at: None,
         });
         row.state = WorkerState::Failed;
         self.ctx.emit(&state_msg(&row, WorkerState::Failed, Some(detail), None));
@@ -838,6 +1048,8 @@ impl Hub {
         title: String,
         detail: String,
         origin: Option<Origin>,
+        parent: Option<String>,
+        depth: u32,
     ) {
         let mut row = WorkerRow {
             id: worker,
@@ -852,6 +1064,13 @@ impl Hub {
             origin,
             schedule: None,
             replay: false,
+            // 子 Worker 的手动创建失败时 parent_device 就是本机
+            parent_device: parent.as_ref().map(|_| self.ctx.identity.id()),
+            parent,
+            depth,
+            keep: true,
+            sort: 0,
+            archived_at: None,
         };
         self.fail_row(&mut row, detail);
     }
@@ -928,6 +1147,12 @@ fn state_msg(row: &WorkerRow, state: WorkerState, detail: Option<String>, summar
         summary,
         origin: row.origin.clone(),
         schedule: row.schedule.clone(),
+        parent: row.parent.clone(),
+        parent_device: row.parent_device.clone(),
+        depth: row.depth,
+        keep: row.keep,
+        sort: row.sort,
+        archived_at: row.archived_at,
         at: now_ms(),
     }
 }
@@ -1039,6 +1264,7 @@ mod tests {
             cwd: outside.to_string_lossy().into_owned(),
             title: "越界".into(),
             prompt: "hi".into(),
+            parent: None,
         })
         .await;
 
@@ -1066,6 +1292,7 @@ mod tests {
             cwd: root.to_string_lossy().into_owned(),
             title: "未知".into(),
             prompt: "hi".into(),
+            parent: None,
         })
         .await;
 
@@ -1077,9 +1304,9 @@ mod tests {
         assert!(failed["detail"].as_str().unwrap().contains("未知 agent"), "{failed}");
     }
 
-    /// 给已停止的 Worker 发消息 → failed；`device.info` 的字段齐全。
+    /// 给已归档的 Worker 发消息 → failed；`device.info` 的字段齐全。
     #[tokio::test]
-    async fn messages_to_stopped_worker_report_failed() {
+    async fn messages_to_archived_worker_report_failed() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let hub = hub_with_fake(dir.path(), &root);
@@ -1090,7 +1317,7 @@ mod tests {
                 agent: "fake".into(),
                 cwd: root.to_string_lossy().into_owned(),
                 title: "旧的".into(),
-                state: WorkerState::Stopped,
+                state: WorkerState::Archived,
                 session_id: None,
                 queue: Vec::new(),
                 needs_reload: false,
@@ -1098,6 +1325,12 @@ mod tests {
                 origin: None,
                 schedule: None,
                 replay: false,
+                parent: None,
+                parent_device: None,
+                depth: 0,
+                keep: true,
+                sort: 0,
+                archived_at: None,
             })
             .unwrap();
 
@@ -1111,7 +1344,7 @@ mod tests {
             .iter()
             .find(|m| m["type"] == "worker.state" && m["state"] == "failed")
             .expect("停止的 Worker 必须回 failed");
-        assert_eq!(failed["detail"], "Worker 已停止");
+        assert_eq!(failed["detail"], "Worker 已归档");
     }
 
     /// 分片按 seq 重组后随 `worker.send` 进 prompt（乱序 + 重复片都能正确拼回）。
@@ -1126,6 +1359,7 @@ mod tests {
             cwd: root.to_string_lossy().into_owned(),
             title: "图".into(),
             prompt: "hi".into(),
+            parent: None,
         })
         .await;
         wait_until(&hub, "首轮结束", |m| {
@@ -1375,6 +1609,12 @@ mod tests {
                 origin: None,
                 schedule: None,
                 replay: false,
+                parent: None,
+                parent_device: None,
+                depth: 0,
+                keep: true,
+                sort: 0,
+                archived_at: None,
             })
             .unwrap();
     }
@@ -1424,23 +1664,24 @@ mod tests {
         );
     }
 
-    /// 对没有活着的运行时的 Worker 发 `worker.stop`：直接落成 stopped。
+    /// 对没有活着的运行时的 Worker 发 `worker.archive`：直接落成 archived 并写归档时间。
     #[tokio::test]
-    async fn stop_without_runtime_marks_stopped() {
+    async fn archive_without_runtime_marks_archived() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let hub = hub_with_fake(dir.path(), &root);
         save_old_worker(&hub, &root);
 
-        hub.handle(Msg::WorkerStop { worker: "w_old".into() }).await;
+        hub.handle(Msg::WorkerArchive { worker: "w_old".into() }).await;
         let msgs = messages(&hub);
-        assert!(msgs
+        let state = msgs
             .iter()
-            .any(|m| m["type"] == "worker.state" && m["state"] == "stopped"));
-        assert_eq!(
-            hub.ctx.store.load_worker("w_old").unwrap().unwrap().state,
-            WorkerState::Stopped
-        );
+            .find(|m| m["type"] == "worker.state" && m["state"] == "archived")
+            .expect("应回 archived");
+        assert!(state["archived_at"].is_i64(), "{state}");
+        let row = hub.ctx.store.load_worker("w_old").unwrap().unwrap();
+        assert_eq!(row.state, WorkerState::Archived);
+        assert!(row.archived_at.is_some());
     }
 
     /// `device.info` 的设备字段来自配置，只带可用的 agent；没有识别结果时列表为空。
@@ -1531,7 +1772,7 @@ mod tests {
         let Msg::DeviceInfo { policy, .. } = hub.device_info() else { panic!("必须是 device.info") };
         assert_eq!(policy, Policy::default());
 
-        hub.handle(Msg::MeshPolicySet { scope: Scope::All, approve: Approve::Auto }).await;
+        hub.handle(Msg::MeshPolicySet { scope: Scope::All, approve: Approve::Auto, spawn: SpawnApproval::Never }).await;
         let msgs = wait_until(&hub, "带新策略的 device.info", |msgs| {
             msgs.iter().any(|m| m["type"] == "device.info" && m["policy"]["scope"] == "all")
         })
@@ -1672,7 +1913,7 @@ mod tests {
         let hub = hub_with_fake(dir.path(), &root);
         hub.ctx
             .store
-            .set_policy(&Policy { scope: Scope::All, approve: Approve::Auto })
+            .set_policy(&Policy { scope: Scope::All, approve: Approve::Auto, spawn: SpawnApproval::Never })
             .unwrap();
         let via = Via { worker: "w_caller".into(), agent: "fake".into(), title: "调用方".into() };
         let ask = |req: &str, worker: Option<String>, prompt: &str| Msg::AgentAsk {
@@ -1683,6 +1924,8 @@ mod tests {
             title: "远程".into(),
             worker,
             via: via.clone(),
+            depth: 1,
+            keep: true,
         };
 
         hub.handle_device("d_peer".into(), ask("r_1", None, "你好")).await;
@@ -1728,6 +1971,12 @@ mod tests {
                 origin: None,
                 schedule: None,
                 replay: false,
+                parent: None,
+                parent_device: None,
+                depth: 0,
+                keep: true,
+                sort: 0,
+                archived_at: None,
             })
             .unwrap();
         hub.handle_device("d_peer".into(), ask("r_3", Some("w_phone".into()), "接着聊")).await;
@@ -1738,4 +1987,193 @@ mod tests {
         assert_eq!(to.as_deref(), Some("d_peer"));
         assert_eq!(error["code"], "bad_request", "{error}");
     }
+    /// 直接落一行 Worker（带层级字段），不起进程；`parent` 非空时 parent_device 记成本机。
+    fn save_hub_row(hub: &Hub, id: &str, parent: Option<&str>, depth: u32, keep: bool, sort: i64) {
+        hub.ctx
+            .store
+            .save_worker(&WorkerRow {
+                id: id.into(),
+                agent: "fake".into(),
+                cwd: hub.ctx.cfg().roots[0].clone(),
+                title: id.into(),
+                state: WorkerState::Idle,
+                session_id: None,
+                queue: Vec::new(),
+                needs_reload: false,
+                detail: None,
+                origin: None,
+                schedule: None,
+                replay: false,
+                parent: parent.map(str::to_string),
+                parent_device: parent.map(|_| hub.ctx.identity.id()),
+                depth,
+                keep,
+                sort,
+                archived_at: None,
+            })
+            .unwrap();
+    }
+
+    /// 归档父 Worker：本机全部子孙一起归档（写 archived_at），挂着的 agent.ask 回 archived。
+    #[tokio::test]
+    async fn archive_cascades_to_descendants_and_fails_pending_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let hub = hub_with_fake(dir.path(), &root);
+        save_hub_row(&hub, "w_root", None, 0, true, 0);
+        save_hub_row(&hub, "w_c1", Some("w_root"), 1, true, 0);
+        save_hub_row(&hub, "w_c2", Some("w_root"), 1, true, 10);
+        save_hub_row(&hub, "w_g1", Some("w_c1"), 2, true, 0);
+        // 孙 Worker 上还挂着一轮没回报的 agent.ask
+        hub.ctx.add_ask("w_g1", "r_g".into(), "u_test".into());
+
+        hub.handle(Msg::WorkerArchive { worker: "w_root".into() }).await;
+
+        for id in ["w_root", "w_c1", "w_c2", "w_g1"] {
+            let row = hub.ctx.store.load_worker(id).unwrap().unwrap();
+            assert_eq!(row.state, WorkerState::Archived, "{id} 必须跟着归档");
+            assert!(row.archived_at.is_some(), "{id} 要写归档时间");
+        }
+        let msgs = messages(&hub);
+        for id in ["w_root", "w_c1", "w_c2", "w_g1"] {
+            assert!(
+                msgs.iter().any(|m| m["type"] == "worker.state" && m["worker"] == id && m["state"] == "archived"),
+                "{id} 要发一条 archived：{msgs:#?}"
+            );
+        }
+        let result = msgs
+            .iter()
+            .find(|m| m["type"] == "agent.ask_result" && m["req"] == "r_g")
+            .expect("挂着的 agent.ask 必须回结果");
+        assert_eq!(result["state"], "archived");
+    }
+
+    /// 删除：连子孙一起删行，每个回一条 worker.deleted；不存在的 id 也回。
+    #[tokio::test]
+    async fn delete_removes_rows_and_reports_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let hub = hub_with_fake(dir.path(), &root);
+        save_hub_row(&hub, "w_root", None, 0, true, 0);
+        save_hub_row(&hub, "w_c1", Some("w_root"), 1, true, 0);
+
+        hub.handle(Msg::WorkerDelete { worker: "w_root".into() }).await;
+        assert!(hub.ctx.store.load_worker("w_root").unwrap().is_none());
+        assert!(hub.ctx.store.load_worker("w_c1").unwrap().is_none());
+        let msgs = messages(&hub);
+        for id in ["w_root", "w_c1"] {
+            assert!(
+                msgs.iter().any(|m| m["type"] == "worker.deleted" && m["worker"] == id),
+                "{id} 要发 worker.deleted：{msgs:#?}"
+            );
+        }
+
+        // 手机离线时留下的记录：不存在的 id 也要回 deleted，手机才清得掉。
+        hub.handle(Msg::WorkerDelete { worker: "w_nope".into() }).await;
+        assert!(messages(&hub)
+            .iter()
+            .any(|m| m["type"] == "worker.deleted" && m["worker"] == "w_nope"));
+    }
+
+    /// 排序：列出的 id 里有不是这个父级的，整条忽略；合法时重写 sort 并发状态。
+    #[tokio::test]
+    async fn reorder_ignores_foreign_parent_and_rewrites_sort() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let hub = hub_with_fake(dir.path(), &root);
+        save_hub_row(&hub, "w_root", None, 0, true, 0);
+        save_hub_row(&hub, "w_a", Some("w_root"), 1, true, 0);
+        save_hub_row(&hub, "w_b", Some("w_root"), 1, true, 10);
+        save_hub_row(&hub, "w_x", None, 0, true, 10);
+        let sort_of = |id: &str| hub.ctx.store.load_worker(id).unwrap().unwrap().sort;
+
+        // w_x 是顶层，不属于 w_root：整条忽略，顺序不动。
+        hub.handle(Msg::WorkerReorder { parent: Some("w_root".into()), workers: vec!["w_b".into(), "w_x".into()] })
+            .await;
+        assert_eq!((sort_of("w_a"), sort_of("w_b")), (0, 10), "跨父级的 reorder 必须整条忽略");
+
+        hub.handle(Msg::WorkerReorder { parent: Some("w_root".into()), workers: vec!["w_b".into(), "w_a".into()] })
+            .await;
+        assert_eq!((sort_of("w_b"), sort_of("w_a")), (0, 10));
+        assert!(messages(&hub)
+            .iter()
+            .any(|m| m["type"] == "worker.state" && m["worker"] == "w_b"));
+    }
+
+    /// agent.ask 算出来的层级超过 2：新 Worker 不开，回 bad_request。
+    #[tokio::test]
+    async fn ask_beyond_depth_two_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let hub = hub_with_fake(dir.path(), &root);
+        let via = Via { worker: "w_p2".into(), agent: "fake".into(), title: "第 3 层".into() };
+        hub.handle_device(
+            "d_peer".into(),
+            Msg::AgentAsk {
+                req: "r_deep".into(),
+                agent: "fake".into(),
+                cwd: None,
+                prompt: "再派一个".into(),
+                title: "再派一个".into(),
+                worker: None,
+                via,
+                depth: 3,
+                keep: true,
+            },
+        )
+        .await;
+        let (to, error) = wait_outbox(&hub, "depth 超限的 op.error", |_, m| {
+            m["type"] == "op.error" && m["req"] == "r_deep"
+        })
+        .await;
+        assert_eq!(to.as_deref(), Some("d_peer"));
+        assert_eq!(error["code"], "bad_request", "{error}");
+        assert!(hub.ctx.store.load_workers().unwrap().is_empty(), "被拒的派生不该开 Worker");
+    }
+
+    /// keep=false 的一次性子 Worker：这一轮结果交回后自动归档，父不动。
+    #[tokio::test]
+    async fn one_shot_child_archives_after_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let hub = hub_with_fake(dir.path(), &root);
+        save_hub_row(&hub, "w_parent", None, 0, true, 0);
+        hub.local_ask(Msg::AgentAsk {
+            req: "r_shot".into(),
+            agent: "fake".into(),
+            cwd: None,
+            prompt: "一次性任务".into(),
+            title: "一次性".into(),
+            worker: None,
+            via: Via { worker: "w_parent".into(), agent: "fake".into(), title: "父".into() },
+            depth: 1,
+            keep: false,
+        })
+        .await
+        .unwrap();
+
+        let mut child = String::new();
+        for _ in 0..500 {
+            if let Ok(rows) = hub.ctx.store.load_workers() {
+                if let Some(row) = rows.iter().find(|w| w.parent.as_deref() == Some("w_parent")) {
+                    child = row.id.clone();
+                    if row.state == WorkerState::Archived {
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!child.is_empty(), "子 Worker 没开出来");
+        let row = hub.ctx.store.load_worker(&child).unwrap().unwrap();
+        assert_eq!(row.state, WorkerState::Archived, "keep=false 交回结果后要自动归档");
+        assert_eq!(row.depth, 1);
+        assert_eq!(row.parent.as_deref(), Some("w_parent"));
+        assert_eq!(
+            hub.ctx.store.load_worker("w_parent").unwrap().unwrap().state,
+            WorkerState::Idle,
+            "归档子 Worker 不能连累父"
+        );
+    }
+
 }

@@ -1,6 +1,6 @@
 [package]
 name = "nion-daemon"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Nion Super Agent 本机 daemon：用 ACP 驱动本机 agent，并连 relay 接入手机"
 

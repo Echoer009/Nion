@@ -31,14 +31,14 @@ impl Hub {
         }
     }
 
-    /// 这个会话挂在哪个活着的 Worker 上（`stopped` / `failed` 的不算）。
+    /// 这个会话挂在哪个活着的 Worker 上（`archived` / `failed` 的不算）。
     fn attached_worker(&self, agent: &str, session_id: &str) -> Option<String> {
         let rows = self.ctx.store.load_workers().ok()?;
         rows.into_iter()
             .find(|w| {
                 w.agent == agent
                     && w.session_id.as_deref() == Some(session_id)
-                    && !matches!(w.state, WorkerState::Stopped | WorkerState::Failed)
+                    && !matches!(w.state, WorkerState::Archived | WorkerState::Failed)
             })
             .map(|w| w.id)
     }
@@ -92,14 +92,14 @@ impl Hub {
         }
         let spec = match self.session_agent(&agent).await {
             Ok(spec) => spec,
-            Err(detail) => return self.failed_row(worker, agent, cwd, title, detail, None),
+            Err(detail) => return self.failed_row(worker, agent, cwd, title, detail, None, None, 0),
         };
         let cwd_path = match process::validate_cwd(&cwd, &self.ctx.cfg().roots) {
             Ok(path) => path,
-            Err(e) => return self.failed_row(worker, agent, cwd, title, format!("{e:#}"), None),
+            Err(e) => return self.failed_row(worker, agent, cwd, title, format!("{e:#}"), None, None, 0),
         };
         if let Some(other) = self.attached_worker(&agent, &session_id) {
-            return self.failed_row(worker, agent, cwd, title, format!("这个会话已经接入为 {other}"), None);
+            return self.failed_row(worker, agent, cwd, title, format!("这个会话已经接入为 {other}"), None, None, 0);
         }
 
         let row = WorkerRow {
@@ -115,6 +115,13 @@ impl Hub {
             origin: None,
             schedule: None,
             replay: true,
+            // 接入已有会话 = 顶层 Worker
+            parent: None,
+            parent_device: None,
+            depth: 0,
+            keep: true,
+            sort: self.ctx.store.next_sort(None).unwrap_or(0),
+            archived_at: None,
         };
         if let Err(e) = self.ctx.store.save_worker(&row) {
             eprintln!("[daemon] 保存 Worker 失败：{e:#}");
@@ -123,7 +130,7 @@ impl Hub {
         let (tx, rx) = mpsc::unbounded_channel();
         self.workers.lock().unwrap().insert(row.id.clone(), tx.clone());
         // session_agent 已确认支持 loadSession
-        tokio::spawn(Worker::new(self.ctx.clone(), row, spec, true).run(rx));
+        tokio::spawn(Worker::new(self.ctx.clone(), Some(self.clone()), row, spec, true).run(rx));
         let _ = tx.send(WorkerCmd::Attach);
     }
 }

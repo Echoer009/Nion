@@ -58,6 +58,18 @@ pub struct WorkerRow {
     pub schedule: Option<String>,
     /// 刚经 `worker.attach` 挂上、还没 load 过：load 时把 agent 重放的历史转成事件（§7.8）。
     pub replay: bool,
+    /// 父 Worker id；顶层为 None（§7.10）。
+    pub parent: Option<String>,
+    /// 父 Worker 所在设备 id；顶层为 None。
+    pub parent_device: Option<String>,
+    /// 层级 0 / 1 / 2。
+    pub depth: u32,
+    /// false = 一次性：本轮结果交回后自动归档。
+    pub keep: bool,
+    /// 同设备同父级内的顺序，小的在前。
+    pub sort: i64,
+    /// 归档时间（Unix 毫秒）；未归档为 None。
+    pub archived_at: Option<i64>,
 }
 
 /// 数据库句柄；所有方法都在调用线程同步执行。
@@ -99,7 +111,15 @@ impl Store {
                  queue TEXT NOT NULL DEFAULT '[]',
                  needs_reload INTEGER NOT NULL DEFAULT 0,
                  detail TEXT,
-                 origin TEXT
+                 origin TEXT,
+                 schedule TEXT,
+                 replay INTEGER NOT NULL DEFAULT 0,
+                 parent TEXT,
+                 parent_device TEXT,
+                 depth INTEGER NOT NULL DEFAULT 0,
+                 keep INTEGER NOT NULL DEFAULT 1,
+                 sort INTEGER NOT NULL DEFAULT 0,
+                 archived_at INTEGER
              );
              CREATE TABLE IF NOT EXISTS schedules (
                  id TEXT PRIMARY KEY,
@@ -118,6 +138,13 @@ impl Store {
             "ALTER TABLE workers ADD COLUMN origin TEXT",
             "ALTER TABLE workers ADD COLUMN schedule TEXT",
             "ALTER TABLE workers ADD COLUMN replay INTEGER NOT NULL DEFAULT 0",
+            // 层级 / 排序 / 归档（§7.10）：老库只补列，不迁移旧状态。
+            "ALTER TABLE workers ADD COLUMN parent TEXT",
+            "ALTER TABLE workers ADD COLUMN parent_device TEXT",
+            "ALTER TABLE workers ADD COLUMN depth INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE workers ADD COLUMN keep INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE workers ADD COLUMN sort INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE workers ADD COLUMN archived_at INTEGER",
         ] {
             if let Err(e) = conn.execute(ddl, []) {
                 if !e.to_string().contains("duplicate column name") {
@@ -341,14 +368,17 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO workers (id, agent, cwd, title, state, session_id, queue, needs_reload, detail, origin,
-                                  schedule, replay)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                                  schedule, replay, parent, parent_device, depth, keep, sort, archived_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(id) DO UPDATE SET
                  agent = excluded.agent, cwd = excluded.cwd, title = excluded.title,
                  state = excluded.state, session_id = excluded.session_id,
                  queue = excluded.queue, needs_reload = excluded.needs_reload,
                  detail = excluded.detail, origin = excluded.origin,
-                 schedule = excluded.schedule, replay = excluded.replay",
+                 schedule = excluded.schedule, replay = excluded.replay,
+                 parent = excluded.parent, parent_device = excluded.parent_device,
+                 depth = excluded.depth, keep = excluded.keep, sort = excluded.sort,
+                 archived_at = excluded.archived_at",
             params![
                 w.id,
                 w.agent,
@@ -361,7 +391,13 @@ impl Store {
                 w.detail,
                 origin,
                 w.schedule,
-                w.replay as i64
+                w.replay as i64,
+                w.parent,
+                w.parent_device,
+                w.depth as i64,
+                w.keep as i64,
+                w.sort,
+                w.archived_at
             ],
         )
         .context("保存 Worker 失败")?;
@@ -374,7 +410,7 @@ impl Store {
         let mut stmt = conn
             .prepare(
                 "SELECT id, agent, cwd, title, state, session_id, queue, needs_reload, detail, origin,
-                        schedule, replay
+                        schedule, replay, parent, parent_device, depth, keep, sort, archived_at
                  FROM workers ORDER BY id",
             )
             .context("查询 Worker 失败")?;
@@ -395,6 +431,12 @@ impl Store {
                     origin: r.get::<_, Option<String>>(9)?.and_then(|text| serde_json::from_str(&text).ok()),
                     schedule: r.get(10)?,
                     replay: r.get::<_, i64>(11)? != 0,
+                    parent: r.get(12)?,
+                    parent_device: r.get(13)?,
+                    depth: r.get::<_, i64>(14)? as u32,
+                    keep: r.get::<_, i64>(15)? != 0,
+                    sort: r.get(16)?,
+                    archived_at: r.get(17)?,
                 })
             })
             .context("读取 Worker 失败")?;
@@ -403,6 +445,70 @@ impl Store {
             out.push(row.context("读取 Worker 行失败")?);
         }
         Ok(out)
+    }
+
+    /// 取本机上挂在 `id` 下面的全部子孙，深的先（归档 / 删除都按这个顺序处理）。
+    /// 只沿 `parent` 链走，跨设备的子孙不在这台机器的库里。
+    pub fn descendants(&self, id: &str) -> Result<Vec<String>> {
+        let rows = self.load_workers()?;
+        let mut children: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+        for row in &rows {
+            if let Some(parent) = row.parent.as_deref() {
+                children.entry(parent).or_default().push(row.id.as_str());
+            }
+        }
+        let mut out = Vec::new();
+        collect_descendants(&children, id, &mut out);
+        Ok(out)
+    }
+
+    /// 删掉一个 Worker 行（事件序号、待发队列都在这一行里，跟着一起没）。
+    pub fn delete_worker(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM workers WHERE id = ?1", params![id]).context("删除 Worker 失败")?;
+        Ok(())
+    }
+
+    /// 同级末尾的 `sort`：这个父级下现有的最大值 + 10（新 Worker 排在同级最后）。
+    pub fn next_sort(&self, parent: Option<&str>) -> Result<i64> {
+        let rows = self.load_workers()?;
+        let max = rows
+            .iter()
+            .filter(|w| w.parent.as_deref() == parent)
+            .map(|w| w.sort)
+            .max()
+            .unwrap_or(0);
+        Ok(max + 10)
+    }
+
+    /// 按给定顺序重写同一父级下的 `sort`（0, 10, 20 …）；没列出的同级排后面，相对顺序不变。
+    /// 调用方已经校验过 `ids` 全是这个父级的本级 Worker。
+    pub fn reorder(&self, parent: Option<&str>, ids: &[String]) -> Result<()> {
+        let rows = self.load_workers()?;
+        // 同级现有顺序：先按 sort，再按 id，保证结果稳定。
+        let mut siblings: Vec<(String, i64)> = rows
+            .into_iter()
+            .filter(|w| w.parent.as_deref() == parent)
+            .map(|w| (w.id, w.sort))
+            .collect();
+        siblings.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let mut order: Vec<String> = ids.iter().filter(|id| siblings.iter().any(|(s, _)| s == *id)).cloned().collect();
+        for (id, _) in siblings {
+            if !order.contains(&id) {
+                order.push(id);
+            }
+        }
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction().context("开启重排事务失败")?;
+        for (i, id) in order.iter().enumerate() {
+            tx.execute(
+                "UPDATE workers SET sort = ?1 WHERE id = ?2",
+                params![(i as i64) * 10, id],
+            )
+            .context("写 Worker 顺序失败")?;
+        }
+        tx.commit().context("提交 Worker 重排失败")?;
+        Ok(())
     }
 
     /// 插入或整体替换一条定时任务（含运行情况）。
@@ -503,6 +609,20 @@ impl Store {
         )
         .context("写 meta 失败")?;
         Ok(())
+    }
+}
+
+/// 递归收集子孙（后序：先把子树走完再把自己放进结果，所以深的在前）。
+fn collect_descendants(
+    children: &std::collections::HashMap<&str, Vec<&str>>,
+    id: &str,
+    out: &mut Vec<String>,
+) {
+    if let Some(list) = children.get(id) {
+        for child in list {
+            collect_descendants(children, child, out);
+            out.push(child.to_string());
+        }
     }
 }
 
@@ -650,6 +770,12 @@ mod tests {
             origin: Some(Origin { device: "d_peer".into(), worker: "w_peer".into() }),
             schedule: None,
             replay: false,
+            parent: None,
+            parent_device: None,
+            depth: 0,
+            keep: true,
+            sort: 0,
+            archived_at: None,
         };
         {
             let store = Store::open(&path).unwrap();
@@ -667,6 +793,64 @@ mod tests {
         assert_eq!(loaded.origin, Some(Origin { device: "d_peer".into(), worker: "w_peer".into() }));
         assert_eq!(store.next_event_n("w_1").unwrap(), 3);
         assert_eq!(store.next_block_k("w_1").unwrap(), 2);
+    }
+
+    /// 子孙按 parent 链收集，深的先；同父级的 `sort` 重写只动本父级，未列出的排后面。
+    #[test]
+    fn descendants_sort_and_delete_respect_parent_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("daemon.db")).unwrap();
+        let row = |id: &str, parent: Option<&str>, depth: u32, sort: i64| WorkerRow {
+            id: id.into(),
+            agent: "omp".into(),
+            cwd: "/tmp".into(),
+            title: id.into(),
+            state: WorkerState::Idle,
+            session_id: None,
+            queue: Vec::new(),
+            needs_reload: false,
+            detail: None,
+            origin: None,
+            schedule: None,
+            replay: false,
+            parent: parent.map(str::to_string),
+            parent_device: parent.map(|_| "d_self".to_string()),
+            depth,
+            keep: true,
+            sort,
+            archived_at: None,
+        };
+        for r in [
+            row("w_root", None, 0, 0),
+            row("w_a", Some("w_root"), 1, 0),
+            row("w_b", Some("w_root"), 1, 10),
+            row("w_a1", Some("w_a"), 2, 0),
+            row("w_other", None, 0, 10),
+        ] {
+            store.save_worker(&r).unwrap();
+        }
+        // 子孙深的先（孙在子前面）。
+        assert_eq!(store.descendants("w_root").unwrap(), vec!["w_a1", "w_a", "w_b"]);
+        assert!(store.descendants("w_a1").unwrap().is_empty());
+        // 新 Worker 排在同级末尾：顶层最大 10、w_root 下最大 10。
+        assert_eq!(store.next_sort(None).unwrap(), 20);
+        assert_eq!(store.next_sort(Some("w_root")).unwrap(), 20);
+
+        // 只重写 w_root 下面两个的顺序；没列出的（没有）不影响别的父级。
+        store.reorder(Some("w_root"), &["w_b".into(), "w_a".into()]).unwrap();
+        let sort_of = |id: &str| store.load_worker(id).unwrap().unwrap().sort;
+        assert_eq!((sort_of("w_b"), sort_of("w_a")), (0, 10));
+        assert_eq!(sort_of("w_root"), 0, "别的父级不该被动");
+
+        // 未列出的同级排在列出的后面。
+        store.reorder(Some("w_root"), &["w_a".into()]).unwrap();
+        assert_eq!((sort_of("w_a"), sort_of("w_b")), (0, 10));
+
+        // 删除只删这一行。
+        store.delete_worker("w_a").unwrap();
+        assert!(store.load_worker("w_a").unwrap().is_none());
+        assert!(store.load_worker("w_b").unwrap().is_some());
+        assert_eq!(store.descendants("w_root").unwrap(), vec!["w_b"]);
     }
 
     /// 设备名单整份替换、跨重启保留；重新配对（写信任）与解除配对都要清掉它。

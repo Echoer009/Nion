@@ -29,8 +29,8 @@ use crate::peer;
 const PROTOCOL_VERSION: &str = "2025-06-18";
 /// `nion_exec` 的默认超时（毫秒）。
 const EXEC_TIMEOUT_DEFAULT_MS: u64 = 120_000;
-/// `nion_ask` 的默认标题长度（字符）。
-const TITLE_CHARS: usize = 40;
+/// `nion_ask` 的默认标题长度（字符，§8.4）。
+const TITLE_CHARS: usize = 30;
 
 /// 本机桥的地址与 token（只在内存里）。
 #[derive(Clone)]
@@ -201,12 +201,39 @@ async fn run_tool(
             Ok(format_result(&reply).0)
         }
         "nion_ask" => {
-            let target = resolve(ctx, arg(args, "device")?)?;
-            let agent = arg(args, "agent")?.to_string();
+            // 桥侧按 Worker 记录的 depth 兜底拒绝（stdio 侧已经过滤过一次）。
+            // 调用方本机 Worker 的记录：默认 agent、深度与 via 都从这里取（§8.4）。
+            let caller = ctx
+                .store
+                .load_worker(worker)
+                .map_err(|e| (format!("读 Worker 记录失败：{e:#}"), true))?
+                .ok_or_else(|| (format!("本机没有 Worker {worker} 的记录，无法派子 Worker"), true))?;
+            if caller.depth >= 2 {
+                return Err((
+                    "你已经是最深一层 Worker（depth=2），不能再派子 Worker，请自己完成这件事。".to_string(),
+                    true,
+                ));
+            }
             let prompt = arg(args, "prompt")?.to_string();
+            // device 缺省是本机；agent 缺省和调用方相同（D9）。
+            let target = match args.get("device").and_then(Value::as_str).map(str::trim) {
+                Some(name) if !name.is_empty() => resolve(ctx, name)?,
+                _ => Target::Local,
+            };
+            let agent = match args.get("agent").and_then(Value::as_str).map(str::trim) {
+                Some(name) if !name.is_empty() => name.to_string(),
+                _ => caller.agent.clone(),
+            };
             let cwd = args.get("cwd").and_then(Value::as_str).map(str::to_string);
             let worker_id = args.get("worker").and_then(Value::as_str).map(str::to_string);
-            let title = title_of(&prompt);
+            let keep = args.get("keep").and_then(Value::as_bool).unwrap_or(true);
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| title_of(&prompt));
             let via = via_for(ctx, worker)?;
             let req = peer::new_id("r_");
             let timeout = peer::with_approval(peer::ASK_TIMEOUT);
@@ -218,6 +245,9 @@ async fn run_tool(
                 title,
                 worker: worker_id,
                 via,
+                // 子 Worker 的层级：父 depth + 1（§7.10）
+                depth: caller.depth + 1,
+                keep,
             };
             let reply = match &target {
                 Target::Local => {
@@ -233,9 +263,12 @@ async fn run_tool(
             match reply {
                 Msg::AgentAskResult { worker, state, text, .. } => {
                     let failed = state == WorkerState::Failed;
-                    Ok(format!("Worker {worker}（{}）：\n{text}", state_text(state)))
-                        .map_err(|e: String| (e, true))
-                        .and_then(|text| if failed { Err((text, true)) } else { Ok(text) })
+                    let text = format!("Worker {worker}（{}）：\n{text}", state_text(state));
+                    if failed {
+                        Err((text, true))
+                    } else {
+                        Ok(text)
+                    }
                 }
                 other => Err(format_result(&other)),
             }
@@ -320,12 +353,11 @@ fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, (String, bool)> {
         .ok_or_else(|| (format!("缺少参数 {key}"), true))
 }
 
-/// `nion_ask` 的标题：提示词第一行，最多 `TITLE_CHARS` 个字。
+/// `nion_ask` 的默认标题：prompt 前 `TITLE_CHARS` 个字（§8.4）。
 fn title_of(prompt: &str) -> String {
-    let line = prompt.lines().next().unwrap_or("").trim();
-    let title: String = line.chars().take(TITLE_CHARS).collect();
+    let title: String = prompt.trim().chars().take(TITLE_CHARS).collect();
     if title.is_empty() {
-        "远程任务".to_string()
+        "子任务".to_string()
     } else {
         title
     }
@@ -418,8 +450,8 @@ fn with_via(ctx: &Ctx, message: Msg, worker: &str) -> Result<Msg, (String, bool)
         Msg::ShellExec { req, cwd, command, timeout_ms, .. } => {
             Msg::ShellExec { req, cwd, command, timeout_ms, via: Some(via) }
         }
-        Msg::AgentAsk { req, agent, cwd, prompt, title, worker, .. } => {
-            Msg::AgentAsk { req, agent, cwd, prompt, title, worker, via }
+        Msg::AgentAsk { req, agent, cwd, prompt, title, worker, depth, keep, .. } => {
+            Msg::AgentAsk { req, agent, cwd, prompt, title, worker, via, depth, keep }
         }
         other => other,
     })
@@ -540,7 +572,7 @@ fn state_text(state: WorkerState) -> &'static str {
         WorkerState::Running => "运行中",
         WorkerState::Waiting => "等待确认",
         WorkerState::Idle => "已完成",
-        WorkerState::Stopped => "已停止",
+        WorkerState::Archived => "已归档",
         WorkerState::Failed => "失败",
     }
 }
@@ -558,9 +590,11 @@ pub fn stdio() -> Result<()> {
     let url = std::env::var("NION_MCP_URL").context("缺少 NION_MCP_URL")?;
     let token = std::env::var("NION_MCP_TOKEN").context("缺少 NION_MCP_TOKEN")?;
     let worker = std::env::var("NION_MCP_WORKER").context("缺少 NION_MCP_WORKER")?;
+    // 调用方的层级：depth=2 时 tools/list 不返回 nion_ask（§8.4）
+    let depth = std::env::var("NION_MCP_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    serve_stdio(stdin.lock(), stdout.lock(), &url, &token, &worker)
+    serve_stdio(stdin.lock(), stdout.lock(), &url, &token, &worker, depth)
 }
 
 /// stdio 主循环（独立出来是为了测试）。
@@ -570,6 +604,7 @@ pub fn serve_stdio(
     url: &str,
     token: &str,
     worker: &str,
+    depth: u32,
 ) -> Result<()> {
     for line in input.lines() {
         let line = line.context("读 MCP 请求失败")?;
@@ -597,11 +632,25 @@ pub fn serve_stdio(
                 },
             }),
             "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
-            "tools/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tools() } }),
+            "tools/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tools(depth) } }),
             "tools/call" => {
                 let params = request.get("params").cloned().unwrap_or(Value::Null);
                 let tool = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                // depth=2 的 Worker 没有派生工具：tools/list 里没列出来，强行调用也直接回工具错误。
+                if tool == "nion_ask" && depth >= 2 {
+                    let error = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": "你已经是最深一层 Worker（depth=2），不能再派子 Worker，请自己完成这件事。" }],
+                            "isError": true,
+                        },
+                    });
+                    writeln!(output, "{error}").context("写 MCP 响应失败")?;
+                    output.flush().context("刷新 MCP 响应失败")?;
+                    continue;
+                }
                 let body = json!({ "worker": worker, "tool": tool, "args": args }).to_string();
                 let reply = match post(url, token, &body) {
                     Ok(reply) => reply,
@@ -652,9 +701,11 @@ fn post(url: &str, token: &str, body: &str) -> Result<Value> {
     serde_json::from_str(body).context("桥的响应不是 JSON")
 }
 
-/// 七个 `nion_* 工具的定义（JSON Schema，描述给人看的中文）。
-fn tools() -> Value {
-    json!([
+/// 七个 `nion_*` 工具的定义（JSON Schema，描述给人看的中文）。
+///
+/// `depth=2` 的 Worker 拿不到 `nion_ask`：它已经是最深一层，再派就超过 3 层了。
+fn tools(depth: u32) -> Value {
+    let mut tools = json!([
         {
             "name": "nion_devices",
             "description": "列出这台电脑所属设备网里的设备（id、名字、系统），标出哪台是本机。",
@@ -720,17 +771,19 @@ fn tools() -> Value {
         },
         {
             "name": "nion_ask",
-            "description": "让某台设备上的一个 agent 干一件事，等它这一轮跑完并拿回输出。续聊时把上次返回的 worker 传回来。",
+            "description": "派一个子 Worker 去做一件独立的事，等它这一轮做完拿回输出。拆任务时给每个子任务各调一次（并行就同时多次调用），拿到结果后自己汇总。做一次就不需要的子任务用 keep=false，它交回结果后会自动归档；还要接着派活用 keep=true（默认）。续聊时把上次返回的 worker 传回来，只能续自己派出的子 Worker。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "device": { "type": "string", "description": "设备 id 或名字" },
-                    "agent": { "type": "string", "description": "agent id，例如 omp、claude-acp" },
-                    "prompt": { "type": "string", "description": "交给那个 agent 的话" },
+                    "prompt": { "type": "string", "description": "交给子 Worker 的任务" },
+                    "title": { "type": "string", "description": "标题（给手机列表看），默认取 prompt 前 30 个字" },
+                    "device": { "type": "string", "description": "在哪台设备上跑，默认本机" },
+                    "agent": { "type": "string", "description": "agent id，默认和当前 Worker 相同" },
                     "cwd": { "type": "string", "description": "工作目录，默认那台设备的第一个 roots" },
                     "worker": { "type": "string", "description": "续聊时填上次返回的 worker id" },
+                    "keep": { "type": "boolean", "description": "true（默认）做完回空闲可继续派活；false 结果交回后自动归档" },
                 },
-                "required": ["device", "agent", "prompt"],
+                "required": ["prompt"],
                 "additionalProperties": false,
             },
         },
@@ -749,7 +802,13 @@ fn tools() -> Value {
                 "additionalProperties": false,
             },
         },
-    ])
+    ]);
+    if depth >= 2 {
+        if let Some(list) = tools.as_array_mut() {
+            list.retain(|tool| tool["name"] != "nion_ask");
+        }
+    }
+    tools
 }
 
 #[cfg(test)]
@@ -757,7 +816,7 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    use nion_agent_protocol::{Approve, EntryKind, Policy, Scope};
+    use nion_agent_protocol::{Approve, EntryKind, Policy, Scope, SpawnApproval};
     use serde_json::json;
 
     use crate::config::Config;
@@ -848,7 +907,7 @@ mod tests {
         + "\n";
 
         let mut output = Vec::new();
-        serve_stdio(Cursor::new(requests), &mut output, &url, "TOK", "w_1").unwrap();
+        serve_stdio(Cursor::new(requests), &mut output, &url, "TOK", "w_1", 0).unwrap();
         let lines: Vec<Value> =
             String::from_utf8(output).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(lines.len(), 4, "通知不能回：{lines:#?}");
@@ -952,7 +1011,7 @@ mod tests {
 
         // 本机写文件不需要 `via`，也不需要审批：直接在本机执行。
         ctx.store
-            .set_policy(&Policy { scope: Scope::All, approve: Approve::Auto })
+            .set_policy(&Policy { scope: Scope::All, approve: Approve::Auto, spawn: SpawnApproval::Never })
             .unwrap();
         let file = dir.path().join("local.txt");
         let text = run_tool(
@@ -1018,7 +1077,7 @@ mod tests {
         store
             .set_trust(&Trust { user_id: "u_test".into(), user_box_pub: "BOX".into() })
             .unwrap();
-        store.set_policy(&Policy { scope: Scope::Roots, approve: Approve::Auto }).unwrap();
+        store.set_policy(&Policy { scope: Scope::Roots, approve: Approve::Auto, spawn: SpawnApproval::Never }).unwrap();
         let (wake, _rx) = tokio::sync::mpsc::unbounded_channel();
         let ctx = Arc::new(Ctx::new(
             cfg,
@@ -1067,6 +1126,12 @@ mod tests {
                 origin: None,
                 schedule: None,
                 replay: false,
+                parent: None,
+                parent_device: None,
+                depth: 0,
+                keep: true,
+                sort: 0,
+                archived_at: None,
             })
             .unwrap();
 
@@ -1114,4 +1179,34 @@ mod tests {
         assert!(text.contains(&worker), "续聊结果要带同一个 worker：{text}");
         assert!(text.contains("假 agent"), "{text}");
     }
+    /// depth=2 的 Worker：tools/list 不返回 nion_ask，强行调用回工具错误（不过桥）。
+    #[test]
+    fn depth_two_worker_has_no_nion_ask() {
+        let requests = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                   "params": {"name": "nion_ask", "arguments": {"prompt": "再派一个"}}}),
+        ]
+        .iter()
+        .map(|r| r.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        let mut output = Vec::new();
+        // 桥地址故意不可用：depth=2 时根本不该发请求过去。
+        serve_stdio(Cursor::new(requests), &mut output, "http://127.0.0.1:1", "TOK", "w_1", 2).unwrap();
+        let lines: Vec<Value> =
+            String::from_utf8(output).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let tools = lines[0]["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 6, "{tools:#?}");
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert!(!names.contains(&"nion_ask"), "{names:?}");
+        assert_eq!(lines[1]["result"]["isError"], true);
+        assert!(
+            lines[1]["result"]["content"][0]["text"].as_str().unwrap().contains("depth=2"),
+            "{}",
+            lines[1]
+        );
+    }
+
 }

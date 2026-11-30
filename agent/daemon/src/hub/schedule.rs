@@ -123,8 +123,8 @@ impl Hub {
                 .load_worker(worker)
                 .map_err(|e| format!("读 Worker 失败：{e:#}"))?
                 .ok_or_else(|| "目标 Worker 已经不在了".to_string())?;
-            if matches!(row.state, WorkerState::Stopped | WorkerState::Failed) {
-                return Err("目标 Worker 已经结束".to_string());
+            if matches!(row.state, WorkerState::Archived | WorkerState::Failed) {
+                return Err("目标 Worker 已经归档或失败".to_string());
             }
             self.dispatch(worker, WorkerCmd::Send { text: s.prompt.clone(), images: Vec::new() }).await;
             return Ok(worker.clone());
@@ -154,6 +154,11 @@ impl Hub {
             ask_req: None,
             origin: None,
             schedule: Some(s.id.clone()),
+            // 定时任务开的是顶层 Worker（§7.10）
+            parent: None,
+            parent_device: None,
+            depth: 0,
+            keep: true,
         })
         .await;
         Ok(worker)

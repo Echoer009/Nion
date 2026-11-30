@@ -243,13 +243,16 @@ relay → 客户端：
 | `pair.confirm` | `pair_secret, name` | 见 §5。`name` 是手机名 |
 | `device.refresh` | — | 重发 `device.info`，并为每个已知 Worker 发一次 `worker.state` |
 | `device.detect` | — | 重新识别 agent（§8），完成后发 `device.info` |
-| `worker.spawn` | `worker, agent, cwd, title, prompt` | `worker` 由手机生成（`w_<uuid 去横线>`）；`agent` 是 `device.info.agents[].id` |
+| `worker.spawn` | `worker, agent, cwd, title, prompt, parent?` | `worker` 由手机生成（`w_<uuid 去横线>`）；`agent` 是 `device.info.agents[].id`。带 `parent` 时是用户在主 Worker 详情页手动加的子 Worker（§7.10）：`parent` 必须是本机未归档的 Worker 且 `depth < 2`，否则新 Worker 直接 `failed` |
 | `worker.send` | `worker, text, images[]?` | 正在跑一轮时排队，本轮结束后发出。`images` 是图片引用（§7.7），不带就是纯文字 |
 | `worker.blob` | `worker, blob, seq, total, mime, data` | 图片分片（§7.7），必须在引用它的 `worker.send` 之前发出 |
 | `worker.decide` | `worker, request_id, option_id` | 回答一次权限请求 |
 | `worker.answer` | `worker, request_id, answers` | 回答一次提问。`answers=null` 表示拒绝回答 |
 | `worker.cancel` | `worker` | 取消当前这一轮（ACP `session/cancel`） |
-| `worker.stop` | `worker` | 结束 Worker，状态变 `stopped` |
+| `worker.archive` | `worker` | 归档它和本机上的全部子孙（§7.10） |
+| `worker.unarchive` | `worker` | 只取消归档它自己，回 `idle`（§7.10） |
+| `worker.delete` | `worker` | 删除它和本机上的全部子孙（§7.10），每个回一条 `worker.deleted` |
+| `worker.reorder` | `parent, workers[]` | `parent` 为 null 表示顶层。`workers` 是这个父级下本机 Worker 的新顺序（§7.10） |
 | `worker.attach` | `worker, agent, session_id, cwd, title` | 把本机 agent 已有的会话挂成 Worker（§7.8）；`worker` 由手机生成 |
 | `session.list` | `req, agent, cwd?` | 列这个 agent 在本机已有的会话（§7.8） |
 | `schedule.set` | `req, schedule` | 新建或整体替换一条定时任务（§7.9） |
@@ -270,7 +273,8 @@ relay → 客户端：
 | type | 字段 | 说明 |
 |---|---|---|
 | `device.info` | `name, os, arch, hostname, daemon_version, home, roots[], tags[], agents[], policy, agent_overrides[], image_input` | 配对成功、每次连上 relay、收到 `device.refresh` / `device.detect` / `mesh.policy.set` / `device.config.set` 后发 |
-| `worker.state` | `worker, state, agent, cwd, title, session_id?, detail?, summary?, at` | 同 v1 |
+| `worker.state` | `worker, state, agent, cwd, title, session_id?, detail?, summary?, at, parent?, parent_device?, depth, keep, sort, archived_at?` | 层级字段见 §7.10 |
+| `worker.deleted` | `worker` | 这个 Worker 已从设备上删掉（§7.10），手机删本地记录 |
 | `worker.event` | `worker, n, block, kind, op, text?, title?, status?, entries?, images[]?, at` | 同 v1（§9）；`images` 只有 user 块带（§7.7） |
 | `worker.permission` | `worker, request_id, title, detail?, options[], at` | 同 v1 |
 | `worker.permission_resolved` | `worker, request_id, option_id?` | 同 v1 |
@@ -292,7 +296,7 @@ relay → 客户端：
 `agents[]` 元素：`{"id","name","version":str|null,"icon":url|null,"ready":true,"note":null|"…","sessions":bool}`。
 `sessions=true` 表示这个 agent 在 `initialize` 里同时声明了 `loadSession` 和 `sessionCapabilities.list`，手机才对它显示「接入已有会话」；旧 daemon 不带，按 `false` 处理。
 `ready=false` 时 `note` 写原因；手机只允许对 `ready=true` 的 agent spawn。
-`os`：`macos` / `windows` / `linux`。`state`：`starting` / `running` / `waiting` / `idle` / `stopped` / `failed`（含义同 v1）。
+`os`：`macos` / `windows` / `linux`。`state`：`starting` / `running` / `waiting` / `idle` / `failed` / `archived`。`archived` 取代 v1 的 `stopped`：agent 进程已关，取消归档后可续聊（§7.10）。
 
 `image_input`：这台 daemon 收不收 `worker.blob` / `worker.send.images`（§7.7）。旧 daemon 不带这个字段，手机按 `false` 处理并禁用输入框的回形针。
 
@@ -342,7 +346,7 @@ relay → 客户端：
 
 两者都只由手机下发（只接受已配对 user 的消息），设备处理完立即生效并重发一次 `device.info`。
 
-**策略** `mesh.policy.set {scope, approve}`：`scope` 取 `roots` / `all`，`approve` 取 `ask` / `auto`。设备存进本地数据库（不写 `config.toml`）；新配对的设备默认 `{"scope":"roots","approve":"ask"}`。
+**策略** `mesh.policy.set {scope, approve, spawn}`：`scope` 取 `roots` / `all`，`approve` 取 `ask` / `auto`，`spawn` 取 `never` / `cross_device` / `always`（派生子 Worker 前要不要问，§7.10；缺省 `never`）。设备存进本地数据库（不写 `config.toml`）；新配对的设备默认 `{"scope":"roots","approve":"ask","spawn":"never"}`。手机端「全局默认 + 每台设备覆盖」在手机上合成生效值后下发，设备只认生效值。
 
 **配置** `device.config.set {name, tags[], roots[], agents[]}`：整体替换 `config.toml` 中对应四项（`relay` 不变）。`agents[]` 元素即 `config.toml` 的 `[[agents]]`：`{"id","name":str|null,"command":[…],"env":{…}}`。`agents` 与原值不同时，设备随后重新识别 agent（同 `device.detect`）。roots 变化只影响之后的 Worker 和 §7.4 请求。
 
@@ -371,8 +375,8 @@ payload = {"v":1,"user":"u_…","user_sign_pub":"…","issued_at":<ms>,
 | type | 字段 | 说明 |
 |---|---|---|
 | `fs.list` / `fs.read` / `fs.write` / `shell.exec` | 同 §7.4，另加 `via` | 结果同 §7.4，回给发送方设备 |
-| `agent.ask` | `req, agent, cwd?, prompt, title, worker?, via` | 在本机开一个 Worker（`worker` 为空）或往 `worker` 续一轮；`cwd` 为空用第一个 root |
-| `agent.ask_result` | `req, worker, state, text` | 这一轮结束（`idle` / `failed` / `stopped`）时回给发送方；`text` 是本轮 agent 输出拼接，最多 64 KiB（超出保留结尾） |
+| `agent.ask` | `req, agent, cwd?, prompt, title, worker?, via, depth, keep` | 在本机开一个子 Worker（`worker` 为空）或往 `worker` 续一轮；`cwd` 为空用第一个 root。新 Worker 的 `parent = via.worker`、`parent_device` = 发送方设备、`depth` 原样（发送方已算好父 depth + 1，> 2 → `op.error bad_request`）、`keep` 原样（§7.10） |
+| `agent.ask_result` | `req, worker, state, text` | 这一轮结束（`idle` / `failed` / `archived`）时回给发送方；`text` 是本轮 agent 输出拼接，最多 64 KiB（超出保留结尾） |
 | `fs.*_result` / `shell.exec_result` / `op.error` | 同 §7.4 | 回给发请求的设备 |
 
 - `via = {"worker":"w_…","agent":"omp","title":"…"}`：发起请求的是本机哪个 Worker，供审批卡片和会话级放行使用。
@@ -380,7 +384,7 @@ payload = {"v":1,"user":"u_…","user_sign_pub":"…","issued_at":<ms>,
 - 范围检查同 §7.4，按**目标设备**的 `scope`。`agent.ask` 的 `cwd` 同样检查。
 - `op.error.code` 新增 `denied`（用户拒绝）。
 
-**审批**：目标设备 `approve="ask"` 时，`fs.write`、`shell.exec`、`agent.ask` 先发 `mesh.approval` 给手机，等 `mesh.approval.decide`：`allow=true` 才执行，否则回 `op.error denied`。`fs.list` / `fs.read` 不审批。`approve="auto"` 时直接执行。
+**审批**：目标设备 `approve="ask"` 时，`fs.write`、`shell.exec` 先发 `mesh.approval` 给手机，等 `mesh.approval.decide`：`allow=true` 才执行，否则回 `op.error denied`。`fs.list` / `fs.read` 不审批。`approve="auto"` 时直接执行。`agent.ask` 不看 `approve`，改看目标设备的 `spawn_approval`（§7.10）：`cross_device` / `always` 时审批，`never` 时直接执行。
 
 ```json
 {"type":"mesh.approval","approval":"a_…","from":"d_…","via":{"worker":"w_…","agent":"omp","title":"…"},
@@ -429,7 +433,7 @@ payload = {"v":1,"user":"u_…","user_sign_pub":"…","issued_at":<ms>,
 - `agent` 不认识或 `sessions=false` → `op.error bad_request`。`cwd` 给了就必须过 §7.4 的 roots 检查（不看 `scope`，Worker 的 cwd 一律只认 roots），否则 `op.error out_of_scope`，并作为 ACP `session/list` 的 `cwd` 过滤条件；不给就不过滤。
 - daemon 临时拉起 agent（cwd 用请求的 `cwd`，没给用 home）→ `initialize` → `session/list`，按 `nextCursor` 翻页，最多 10 页、200 条，然后杀掉进程。整个过程超过 30 秒 → `op.error io`。
 - 只返回 `cwd` 在某个 root 之下的会话（挂不上的不给手机看），按 `updated_at` 倒序。
-- 元素：`{"session_id","cwd","title":str|null,"updated_at":Unix 毫秒|null,"worker":"w_…"|null}`。`worker` 非空表示这个会话已经挂成了本机的那个 Worker（状态不是 `stopped` / `failed`），手机直接跳过去，不再重复挂。
+- 元素：`{"session_id","cwd","title":str|null,"updated_at":Unix 毫秒|null,"worker":"w_…"|null}`。`worker` 非空表示这个会话已经挂成了本机的那个 Worker（状态不是 `archived` / `failed`），手机直接跳过去，不再重复挂。
 
 **挂会话** `worker.attach {worker, agent, session_id, cwd, title}`：
 
@@ -454,7 +458,7 @@ payload = {"v":1,"user":"u_…","user_sign_pub":"…","issued_at":<ms>,
 - `trigger` 按 `kind` 区分（以后的事件触发会是新的 `kind`，旧端不认识的整条跳过）：
   - `{"kind":"cron","expr":"…"}`：5 段标准 cron（分 时 日 月 周，周 0 或 7 都是周日，支持 `*`、`,`、`-`、`/`），按**电脑的本地时区**。
   - `{"kind":"at","ms":…}`：一次性触发的 Unix 毫秒。
-- `worker=null`：每次触发开一个新 Worker，`title` 是「<任务标题> · MM-dd HH:mm」，`worker.state` 带 `schedule`。`worker` 非空：每次往那个 Worker `worker.send` 这条 `prompt`（正在跑一轮就排队）；那个 Worker 已经 `stopped` / `failed` / 不存在 → 这次不跑，记 `last_error`。
+- `worker=null`：每次触发开一个新 Worker，`title` 是「<任务标题> · MM-dd HH:mm」，`worker.state` 带 `schedule`。`worker` 非空：每次往那个 Worker `worker.send` 这条 `prompt`（正在跑一轮就排队）；那个 Worker 已经 `archived` / `failed` / 不存在 → 这次不跑，记 `last_error`。
 - `enabled=false`：保留但不触发。
 
 `schedule.list.schedules[]` 元素（设备 → 手机）= 上面的对象 + `{"next_run":ms|null,"last_run":ms|null,"last_worker":"w_…"|null,"last_error":str|null}`，按 `id` 排序。
@@ -468,6 +472,36 @@ payload = {"v":1,"user":"u_…","user_sign_pub":"…","issued_at":<ms>,
 - `kind:"at"` 跑过一次后 `enabled=false`、`next_run=null`。
 - 失败（agent 不可用、Worker 起不来）记进 `last_error`，下次照常触发；成功清掉 `last_error`。
 - 每次触发后发一次不带 `req` 的 `schedule.list`。
+
+### 7.10 Worker 层级、排序、归档
+
+**字段**（`worker.state` 每次都带全）：
+
+| 字段 | 说明 |
+|---|---|
+| `parent` | 父 Worker id；顶层为 null |
+| `parent_device` | 父 Worker 所在设备 id；顶层为 null。跨设备子 Worker 的 `parent_device` ≠ 本设备，手机把它显示在父 Worker 所在设备的分组下，卡片标注实际运行设备 |
+| `depth` | 0 / 1 / 2。顶层 0，最多 2 |
+| `keep` | false 表示一次性：经 `nion_ask` 派出、本轮结果交回后 daemon 自动归档它（不级联到父） |
+| `sort` | 同一设备、同一 `parent` 下的顺序，小的在前。新 Worker 排在同级末尾 |
+| `archived_at` | 归档时间（毫秒），未归档为 null |
+
+`origin`（§7.6）保留不变：本机 `nion_ask` 派出的子 Worker `origin = {device: 本机, worker: 父}`。
+
+**归档** `worker.archive {worker}`：对它和本机上 `parent` 链指向它的全部子孙（深的先），逐个：正在跑的先 `session/cancel`，关掉 agent 进程，挂着的权限请求与提问作废（回 `worker.permission_resolved` / `worker.ask_resolved`，对 `agent.ask` 发起方回 `agent.ask_result state=archived`），状态 `archived`，写 `archived_at`，发 `worker.state`。别的设备上的子孙由手机展开后分别发 `worker.archive`。
+
+**取消归档** `worker.unarchive {worker}`：只处理它自己。状态 `idle`，`archived_at=null`，下一次 `worker.send` 时拉起进程并 `session/load`；agent 不支持 `loadSession` 时状态仍 `idle`，`detail` 写「这个 agent 不能恢复会话，只能查看记录」，`worker.send` 让它变 `failed`。
+
+**删除** `worker.delete {worker}`：同归档的范围与关进程步骤，然后删除 Worker、事件、待发消息，逐个发 `worker.deleted {worker}`。不存在的 id 也回 `worker.deleted`（手机据此清掉离线时留下的记录）。
+
+**排序** `worker.reorder {parent, workers[]}`：`workers` 里每个都必须是本机 Worker 且 `parent` 等于请求的 `parent`，否则整条忽略。daemon 按数组顺序重写 `sort`（0, 10, 20 …），对每个发 `worker.state`。未列出的同级 Worker 排在后面，相对顺序不变。拖动只改顺序，不改 `parent`。
+
+**派生**：
+- agent 经 MCP `nion_ask`（§8.4）派子 Worker：子 `depth` = 父 `depth` + 1，父 `depth` = 2 时 `nion_ask` 不出现在 `tools/list` 里，强行调用回工具错误。
+- 用户在主 Worker 详情页手动加：`worker.spawn` 带 `parent`，只能同设备，`keep=true`。
+- 审批按本机策略的 `spawn`：`never` 不问；`cross_device` 只在子 Worker 跑在别的设备上时由**目标设备**发 `mesh.approval`；`always` 本机派生也发 `mesh.approval`（`from` 为本机 id，`op` 为 `{"type":"agent.ask","agent","cwd","title","prompt"}`）。用户手动加的不审批。
+
+**系统提示**：daemon 不另加前言；什么时候拆任务、怎么用 `keep`，都写在 `nion_ask` 的工具描述里。
 
 ## 8 daemon 的 ACP 行为
 
@@ -493,7 +527,7 @@ payload = {"v":1,"user":"u_…","user_sign_pub":"…","issued_at":<ms>,
 ### 8.2 Worker
 
 - 每个 Worker 一个 agent 子进程、一个 ACP session。`initialize` 声明 `clientCapabilities: {"elicitation":{"form":{}}}`，不提供 fs / terminal（这些请求回 JSON-RPC 错误）。
-- `session/request_permission` → `worker.permission`，等 `worker.decide` / `worker.cancel` / `worker.stop`；取消时回 `{"outcome":{"outcome":"cancelled"}}`。
+- `session/request_permission` → `worker.permission`，等 `worker.decide` / `worker.cancel` / `worker.archive`；取消时回 `{"outcome":{"outcome":"cancelled"}}`。
 - daemon 重启后：`loadSession=true` 的 Worker 在下一次 `worker.send` 时重新拉起并 `session/load`；不支持的标 `failed`。
 - `cwd` 必须在某个 `roots[]` 之下且存在，否则 `failed`。
 
@@ -511,7 +545,7 @@ ACP v1 的 `elicitation/create`（`mode:"form"`，`requestedSchema` 是扁平 JS
 
 `question` 取属性的 `title`，没有就取 `description`，再没有用整个请求的 `message`。`recommended` 取 `default` 对应的下标。
 回答时 daemon 反向填回 `content`：选项值、伴生字段写 `custom`；纯文本题写 `custom`（数字题按数字解析）。
-`answers=null` → `{"action":"decline"}`；Worker 被 cancel / stop → `{"action":"cancel"}`。
+`answers=null` → `{"action":"decline"}`；Worker 被 cancel / archive → `{"action":"cancel"}`。
 agent 不声明 elicitation（如 Gemini CLI）时不会提问，只会走权限请求。
 
 ### 8.4 MCP：agent 使用别的设备
@@ -524,7 +558,8 @@ daemon 给它启动的每个 Worker 挂一个 stdio MCP 服务器，agent 由此
   [{"name":"nion","command":"<daemon 可执行文件绝对路径>","args":["mcp"],
     "env":[{"name":"NION_MCP_URL","value":"http://127.0.0.1:<port>"},
            {"name":"NION_MCP_TOKEN","value":"<token>"},
-           {"name":"NION_MCP_WORKER","value":"w_…"}]}]
+           {"name":"NION_MCP_WORKER","value":"w_…"},
+           {"name":"NION_MCP_DEPTH","value":"0"}]}]
   ```
 - `nion-daemon mcp`：MCP stdio 服务器（换行分隔 JSON-RPC，`protocolVersion` 回 `2025-06-18`），只做转发：`tools/list` 返回下表；`tools/call` → `POST <URL>/call`（`Authorization: Bearer <token>`，body `{"worker","tool","args"}`）→ 桥回 `{"text":"…","is_error":bool}` → MCP 结果 `{"content":[{"type":"text","text":…}],"isError":…}`。
 - 桥按 `NION_MCP_WORKER` 填 `via`（Worker 的 agent 与 title 取自 daemon 自己的记录）。
@@ -536,7 +571,7 @@ daemon 给它启动的每个 Worker 挂一个 stdio MCP 服务器，agent 由此
 | `nion_read` | `device, path, offset?, limit?` | `fs.read`，`data` 按 UTF-8 有损解码成文本返回，带 `size` / `eof` |
 | `nion_write` | `device, path, content, append?` | `fs.write`，`content` 是文本，超过 512 KiB 由桥分块 |
 | `nion_exec` | `device, command, cwd?, timeout_ms?` | `shell.exec`；`cwd` 为空用目标设备 home，`timeout_ms` 默认 120000 |
-| `nion_ask` | `device, agent, prompt, cwd?, worker?` | `agent.ask`；返回 `worker` 与本轮输出，续聊时把 `worker` 传回来 |
+| `nion_ask` | `prompt, title?, device?, agent?, cwd?, worker?, keep?` | 派子 Worker（§7.10）：`device` 默认本机，`agent` 默认和调用方相同，`keep` 默认 true，`title` 默认取 `prompt` 前 30 字。返回 `worker` 与本轮输出；续聊时把 `worker` 传回来，只能续自己派出的子 Worker。父 depth = 2 时不提供 |
 | `nion_settings` | `action, id?, value?, reason?` | `settings.request`，只能碰 `device.` 设置项 |
 
 - `device` 填名单里的 id 或名字（名字不区分大小写）；找不到 → 工具错误，文本列出可用设备。

@@ -501,7 +501,7 @@ mod tests {
     /// 允许整台机器。
     fn allow_all(ctx: &Ctx) {
         ctx.store
-            .set_policy(&Policy { scope: Scope::All, approve: Approve::Ask })
+            .set_policy(&Policy { scope: Scope::All, approve: Approve::Ask, spawn: nion_agent_protocol::SpawnApproval::Never })
             .unwrap();
     }
 
