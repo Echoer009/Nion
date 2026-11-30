@@ -450,7 +450,33 @@ object AgentProtocol {
         return DevicePolicy(
             scope = if (map.str("scope") == "all") MeshScope.ALL else MeshScope.ROOTS,
             approve = if (map.str("approve") == "auto") MeshApprove.AUTO else MeshApprove.ASK,
+            spawn = parseSpawnApproval(map.str("spawn")) ?: SpawnApproval.NEVER,
         )
+    }
+
+    /**
+     * 解析派生审批档位（协议 §7.5 `spawn`）。
+     *
+     * @param raw never / cross_device / always
+     * @return 对应枚举；缺省或未知返回 null
+     */
+    fun parseSpawnApproval(raw: String?): SpawnApproval? = when (raw) {
+        "never" -> SpawnApproval.NEVER
+        "cross_device" -> SpawnApproval.CROSS_DEVICE
+        "always" -> SpawnApproval.ALWAYS
+        else -> null
+    }
+
+    /**
+     * 派生审批档位的线上取值（也用于手机本地存储）。
+     *
+     * @param value 档位
+     * @return never / cross_device / always
+     */
+    fun spawnApprovalName(value: SpawnApproval): String = when (value) {
+        SpawnApproval.NEVER -> "never"
+        SpawnApproval.CROSS_DEVICE -> "cross_device"
+        SpawnApproval.ALWAYS -> "always"
     }
 
     /**
@@ -629,6 +655,83 @@ object AgentProtocol {
         // 协议里 cwd 是可选的：不给就不过滤，避免设备拿空路径去过 roots 检查而报 out_of_scope
         if (!cwd.isNullOrBlank()) put("cwd", cwd)
     }
+
+    /**
+     * 编 `worker.spawn`（协议 §7.1）。
+     *
+     * @param parent 父 Worker id：用户在主 Worker 详情页手动加子 Worker 时带（§7.10）；普通新建为 null，不带这个键
+     * @return 业务消息
+     */
+    fun encodeWorkerSpawn(
+        worker: String,
+        agent: String,
+        cwd: String,
+        title: String,
+        prompt: String,
+        parent: String? = null,
+    ): Map<String, Any?> = buildMap {
+        put("type", "worker.spawn")
+        put("worker", worker)
+        put("agent", agent)
+        put("cwd", cwd)
+        put("title", title)
+        put("prompt", prompt)
+        if (parent != null) put("parent", parent)
+    }
+
+    /**
+     * 编只带一个 Worker id 的指令（`worker.archive` / `worker.unarchive` / `worker.delete` / `worker.cancel`，协议 §7.10）。
+     *
+     * @param type 消息类型
+     * @param worker Worker id
+     * @return 业务消息
+     */
+    fun encodeWorkerCommand(type: String, worker: String): Map<String, Any?> =
+        mapOf("type" to type, "worker" to worker)
+
+    /**
+     * 编 `worker.reorder`（协议 §7.10）：同一父级下的新顺序。
+     *
+     * @param parent 父 Worker；顶层为 null（键照样带上，值为 null）
+     * @param workers 新顺序
+     * @return 业务消息
+     */
+    fun encodeWorkerReorder(parent: String?, workers: List<String>): Map<String, Any?> =
+        mapOf("type" to "worker.reorder", "parent" to parent, "workers" to workers)
+
+    /**
+     * `worker.state` 里的层级字段（协议 §7.10）。daemon 每次都带全，所以直接覆盖本地值。
+     *
+     * @property parent 父 Worker id
+     * @property parentDevice 父 Worker 所在设备
+     * @property depth 层级 0..2
+     * @property keep false = 一次性
+     * @property sort 同父级内顺序
+     * @property archivedAt 归档时间
+     */
+    data class WorkerHierarchy(
+        val parent: String?,
+        val parentDevice: String?,
+        val depth: Int,
+        val keep: Boolean,
+        val sort: Long,
+        val archivedAt: Long?,
+    )
+
+    /**
+     * 从 `worker.state` 里取层级字段。
+     *
+     * @param msg 业务消息
+     * @return 层级字段；缺省按顶层、保留、排序 0 处理
+     */
+    fun parseWorkerHierarchy(msg: Map<String, Any?>): WorkerHierarchy = WorkerHierarchy(
+        parent = msg.str("parent"),
+        parentDevice = msg.str("parent_device"),
+        depth = (msg.long("depth") ?: 0L).toInt(),
+        keep = msg["keep"] as? Boolean ?: true,
+        sort = msg.long("sort") ?: 0L,
+        archivedAt = msg.long("archived_at"),
+    )
 
     /**
      * 编 `worker.attach` 请求（协议 §7.8）：把电脑上 agent 已有的会话挂成一个 Worker。
@@ -842,17 +945,19 @@ object AgentProtocol {
         "type" to "mesh.policy.set",
         "scope" to policy.scope.wire(),
         "approve" to policy.approve.wire(),
+        "spawn" to spawnApprovalName(policy.spawn),
     )
 
     /**
      * 把设备权限编成协议里的形状（`mesh.policy.set` 与 `device.info.policy` 同形，协议 §7.5）。
      *
      * @param policy 设备权限
-     * @return `{"scope","approve"}`
+     * @return `{"scope","approve","spawn"}`
      */
     fun encodeDevicePolicy(policy: DevicePolicy): Map<String, Any?> = mapOf(
         "scope" to policy.scope.wire(),
         "approve" to policy.approve.wire(),
+        "spawn" to spawnApprovalName(policy.spawn),
     )
 
     /**
@@ -1032,7 +1137,7 @@ object AgentProtocol {
     /**
      * 把协议里的 state 字符串转成枚举。
      *
-     * @param raw starting / running / waiting / idle / stopped / failed
+     * @param raw starting / running / waiting / idle / failed / archived
      * @return 对应枚举；未知取值返回 null（调用方忽略该消息）
      */
     fun parseWorkerState(raw: String?): WorkerState? = when (raw) {
@@ -1040,8 +1145,8 @@ object AgentProtocol {
         "running" -> WorkerState.RUNNING
         "waiting" -> WorkerState.WAITING
         "idle" -> WorkerState.IDLE
-        "stopped" -> WorkerState.STOPPED
         "failed" -> WorkerState.FAILED
+        "archived" -> WorkerState.ARCHIVED
         else -> null
     }
 

@@ -678,8 +678,8 @@ class CompanionViewModel(
         WorkerState.RUNNING -> "正在跑"
         WorkerState.WAITING -> "卡在权限请求上（等用户去 Agent 页拍板）"
         WorkerState.IDLE -> "这一轮结束了，等下一句话"
-        WorkerState.STOPPED -> "已停止"
         WorkerState.FAILED -> "失败"
+        WorkerState.ARCHIVED -> "已归档（进程已关，用户可在手机上取消归档接着聊）"
     }
 
     /**

@@ -377,15 +377,17 @@ class AgentProtocolTest {
     @Test
     fun `mesh policy set 编码`() {
         assertEquals(
-            mapOf("type" to "mesh.policy.set", "scope" to "roots", "approve" to "ask"),
+            mapOf("type" to "mesh.policy.set", "scope" to "roots", "approve" to "ask", "spawn" to "never"),
             AgentJson.parse(
                 AgentJson.stringify(AgentProtocol.encodeMeshPolicySet(DevicePolicy(MeshScope.ROOTS, MeshApprove.ASK))),
             ),
         )
         assertEquals(
-            mapOf("type" to "mesh.policy.set", "scope" to "all", "approve" to "auto"),
+            mapOf("type" to "mesh.policy.set", "scope" to "all", "approve" to "auto", "spawn" to "cross_device"),
             AgentJson.parse(
-                AgentJson.stringify(AgentProtocol.encodeMeshPolicySet(DevicePolicy(MeshScope.ALL, MeshApprove.AUTO))),
+                AgentJson.stringify(
+                    AgentProtocol.encodeMeshPolicySet(DevicePolicy(MeshScope.ALL, MeshApprove.AUTO, SpawnApproval.CROSS_DEVICE)),
+                ),
             ),
         )
     }
@@ -730,5 +732,22 @@ class AgentProtocolTest {
         )
         assertTrue(info.info.agents[0].sessions)
         assertFalse(info.info.agents[1].sessions)
+    }
+
+    /**
+     * worker.state 的层级字段（§7.10）：缺省必须按顶层 / 保留处理，否则旧格式的上报会把 Worker 挂错或误当一次性。
+     */
+    @Test
+    fun `worker state 层级字段解析`() {
+        val full = AgentProtocol.parseWorkerHierarchy(
+            mapOf("parent" to "w_p", "parent_device" to "d_1", "depth" to 2L, "keep" to false, "sort" to 30L, "archived_at" to 99L),
+        )
+        assertEquals(AgentProtocol.WorkerHierarchy("w_p", "d_1", 2, false, 30L, 99L), full)
+        assertEquals(
+            AgentProtocol.WorkerHierarchy(null, null, 0, true, 0L, null),
+            AgentProtocol.parseWorkerHierarchy(mapOf("parent" to null)),
+        )
+        assertEquals(WorkerState.ARCHIVED, AgentProtocol.parseWorkerState("archived"))
+        assertEquals(null, AgentProtocol.parseWorkerState("stopped"))
     }
 }

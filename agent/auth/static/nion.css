@@ -50,8 +50,9 @@ h1 { margin: 0 0 4px; font-size: 24px; font-weight: 600; }
 h2 { margin: 24px 0 8px; font-size: 15px; font-weight: 600; color: var(--muted); }
 p { margin: 8px 0; color: var(--muted); }
 a { color: var(--primary); }
-.brand { display: flex; align-items: center; gap: 10px; margin-bottom: 20px; color: var(--primary); font-weight: 700; letter-spacing: 0.5px; }
-.brand-dot { width: 12px; height: 12px; border-radius: 50%; background: var(--primary); }
+.brand { display: flex; align-items: center; gap: 14px; margin-bottom: 20px; color: var(--primary); font-weight: 700; letter-spacing: 0.5px; }
+/* 品牌位的小家伙（mascot.js）；它跳、被拽时会伸出这块，卡片不裁切 */
+.brand .nion-mascot { width: 48px; height: 48px; }
 .tabs { display: flex; gap: 8px; margin: 20px 0 12px; }
 .tab {
   flex: 1;

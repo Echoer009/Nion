@@ -17,22 +17,6 @@ import com.echonion.nion.ui.icons.LucideIcons
 fun deviceLabel(device: AgentDevice?): String = device?.info?.name ?: "新电脑"
 
 /**
- * 工作目录是否落在某个 root 之下（daemon 会拒绝 roots 之外的目录，表单提前提示）。
- * 只做字面比较（统一斜杠、去尾斜杠），不解析符号链接；最终以电脑上的检查为准。
- *
- * @param cwd 用户填的目录
- * @param roots 电脑允许的根目录；为空时不限制
- * @return 在 roots 之下（或没有 roots）时为 true
- */
-fun cwdInsideRoots(cwd: String, roots: List<String>): Boolean {
-    val c = cwd.trim().replace('\\', '/').trimEnd('/')
-    return roots.isEmpty() || roots.any { root ->
-        val r = root.trim().replace('\\', '/').trimEnd('/')
-        c == r || c.startsWith("$r/")
-    }
-}
-
-/**
  * 设备图标：按 daemon 申报的系统给品牌标志；刚配对还没收到 device.info 时用通用显示器。
  *
  * @param device 设备
@@ -63,7 +47,8 @@ fun pairErrorText(error: PairError): String = when (error) {
 }
 
 /**
- * 把 Unix 毫秒时间戳格式化成「刚刚 / 3 分钟前 / 2 小时前 / 5 天前」。
+ * 把 Unix 毫秒时间戳格式化成紧凑的相对时间「now / 3m / 2h / 5d / 2mo」。
+ * 用单位符号代替「分钟前 / 天前」：列表副信息只要一眼能比新旧，不需要整句中文。
  *
  * @param ts 时间戳（Unix 毫秒），null 表示未知
  * @param now 当前时间（Unix 毫秒），测试时可注入固定值
@@ -73,11 +58,11 @@ fun relativeTime(ts: Long?, now: Long = System.currentTimeMillis()): String {
     if (ts == null) return ""
     val diff = now - ts
     return when {
-        diff < 60_000L -> "刚刚"
-        diff < 3_600_000L -> "${diff / 60_000L} 分钟前"
-        diff < 86_400_000L -> "${diff / 3_600_000L} 小时前"
-        diff < 30L * 86_400_000L -> "${diff / 86_400_000L} 天前"
-        else -> "${diff / (30L * 86_400_000L)} 个月前"
+        diff < 60_000L -> "now"
+        diff < 3_600_000L -> "${diff / 60_000L}m"
+        diff < 86_400_000L -> "${diff / 3_600_000L}h"
+        diff < 30L * 86_400_000L -> "${diff / 86_400_000L}d"
+        else -> "${diff / (30L * 86_400_000L)}mo"
     }
 }
 
@@ -92,8 +77,20 @@ fun workerStateLabel(state: WorkerState): String = when (state) {
     WorkerState.RUNNING -> "进行中"
     WorkerState.WAITING -> "等待你拍板"
     WorkerState.IDLE -> "空闲"
-    WorkerState.STOPPED -> "已结束"
     WorkerState.FAILED -> "失败"
+    WorkerState.ARCHIVED -> "已归档"
+}
+
+/**
+ * 派生审批档位的中文短标签（协议 §7.10），设置页与设备面板共用。
+ *
+ * @param value 档位
+ * @return 不问 / 跨设备才问 / 每次都问
+ */
+fun spawnApprovalLabel(value: com.echonion.nion.agent.SpawnApproval): String = when (value) {
+    com.echonion.nion.agent.SpawnApproval.NEVER -> "不问"
+    com.echonion.nion.agent.SpawnApproval.CROSS_DEVICE -> "跨设备才问"
+    com.echonion.nion.agent.SpawnApproval.ALWAYS -> "每次都问"
 }
 
 /**

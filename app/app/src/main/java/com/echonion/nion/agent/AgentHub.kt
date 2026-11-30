@@ -105,6 +105,12 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     private val _workers = MutableStateFlow<List<AgentWorker>>(emptyList())
     override val workers: StateFlow<List<AgentWorker>> = _workers.asStateFlow()
 
+    /** 派生审批全局默认与设备覆盖（协议 §7.10），只存手机，合成后随 mesh.policy.set 下发 */
+    private val _spawnDefault = MutableStateFlow(SpawnApproval.NEVER)
+    override val spawnApprovalDefault: StateFlow<SpawnApproval> = _spawnDefault.asStateFlow()
+    private val _spawnOverrides = MutableStateFlow<Map<String, SpawnApproval>>(emptyMap())
+    override val spawnApprovalOverrides: StateFlow<Map<String, SpawnApproval>> = _spawnOverrides.asStateFlow()
+
     /** 每台设备最近一次的定时任务（协议 §7.9），设备推一份就整体替换该设备的列表 */
     private val _schedules = MutableStateFlow<Map<String, List<DeviceSchedule>>>(emptyMap())
     override val schedules: StateFlow<Map<String, List<DeviceSchedule>>> = _schedules.asStateFlow()
@@ -220,6 +226,8 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
         sendSeq = store.readCounter(COUNTER_SEND_ID)
         rosterIssuedAt = store.readCounter(COUNTER_ROSTER_AT)
         _serverUrl.value = store.readServerUrl()
+        _spawnDefault.value = store.readSpawnApprovalDefault()
+        _spawnOverrides.value = store.readSpawnApprovalOverrides()
         _devices.value = store.devices()
         _workers.value = store.workers()
         _schedules.value = store.schedules()
@@ -553,8 +561,12 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
                 reloadDevices()
                 // 改名 / 换系统要重签名单，设备才知道该用哪个名字（协议 §7.6）
                 if (previous?.name != message.name || previous?.os != message.os) issueRoster()
+                // 设备上的派生审批与手机合成的生效值不一致（新配对默认 never、手机改过全局等）→ 补发一次
+                val spawn = _spawnOverrides.value[from] ?: _spawnDefault.value
+                if (message.info.policy.spawn != spawn) pushSpawnApproval(from)
             }
             "worker.state" -> handleWorkerState(from, msg)
+            "worker.deleted" -> handleWorkerDeleted(msg)
             "worker.event" -> handleWorkerEvent(from, msg)
             "worker.permission" -> handleWorkerPermission(from, msg)
             "worker.permission_resolved" -> handlePermissionResolved(msg)
@@ -606,6 +618,8 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     private suspend fun handleWorkerState(from: String, msg: Map<String, Any?>) {
         val workerId = msg.str("worker") ?: return
         val state = AgentProtocol.parseWorkerState(msg.str("state")) ?: return
+        // 用户已删、等设备回执期间，迟到的 worker.state 不能让它复活
+        if (store.isPendingDelete(workerId)) return
         val at = msg.long("at") ?: System.currentTimeMillis()
         val prev = store.worker(workerId)
         // 经 agent.ask 开的 Worker 会带 origin，手机据此标注来源（协议 §7.2）
@@ -640,8 +654,10 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
                 schedule = schedule,
             )
         }
-        // 发起方 Worker 结束了，它的「本次会话都允许」随即失效（协议 §7.6）
-        if (state == WorkerState.STOPPED) dropMeshSessionAllowance(prev?.deviceId ?: from, workerId)
+        // 层级、排序、归档字段 daemon 每次都带全，直接覆盖（协议 §7.10）
+        store.updateWorkerHierarchy(workerId, AgentProtocol.parseWorkerHierarchy(msg))
+        // 发起方 Worker 归档了，它的「本次会话都允许」随即失效（协议 §7.6）
+        if (state == WorkerState.ARCHIVED) dropMeshSessionAllowance(prev?.deviceId ?: from, workerId)
         // 伙伴派的 Worker 结算（进入 idle/failed）→ 持久化一条汇报，等伙伴界面订阅时补发
         val origin = prev?.origin ?: WorkerOrigin.USER
         val settled = state == WorkerState.IDLE || state == WorkerState.FAILED
@@ -1357,7 +1373,9 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
      * @param policy 新的设备权限
      */
     override suspend fun setPolicy(deviceId: String, policy: DevicePolicy): Unit = withContext(Dispatchers.IO) {
-        enqueue(deviceId, AgentProtocol.encodeMeshPolicySet(policy))
+        // spawn 一律用手机合成的生效值（覆盖 ?: 全局），调用方只改 scope / approve
+        val spawn = _spawnOverrides.value[deviceId] ?: _spawnDefault.value
+        enqueue(deviceId, AgentProtocol.encodeMeshPolicySet(policy.copy(spawn = spawn)))
     }
 
     /**
@@ -1478,17 +1496,40 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
         val workerId = newWorkerId()
         val now = System.currentTimeMillis()
         store.insertWorker(workerId, deviceId, agent, cwd, title, WorkerState.STARTING, origin, now)
-        enqueue(
-            deviceId,
-            mapOf(
-                "type" to "worker.spawn",
-                "worker" to workerId,
-                "agent" to agent,
-                "cwd" to cwd,
-                "title" to title,
-                "prompt" to prompt,
+        enqueue(deviceId, AgentProtocol.encodeWorkerSpawn(workerId, agent, cwd, title, prompt))
+        reloadWorkers()
+        workerId
+    }
+
+    /**
+     * 在主 Worker 下手动加子 Worker（协议 §7.10）：同设备，本地先插一张带 parent 的 STARTING 卡。
+     *
+     * @param parentId 父 Worker id
+     * @return 新 Worker id
+     */
+    override suspend fun spawnChild(
+        parentId: String,
+        agent: String,
+        cwd: String,
+        title: String,
+        prompt: String,
+    ): String = withContext(Dispatchers.IO) {
+        val parent = store.worker(parentId) ?: error("找不到主 Worker")
+        val workerId = newWorkerId()
+        store.insertWorker(workerId, parent.deviceId, agent, cwd, title, WorkerState.STARTING, WorkerOrigin.USER, System.currentTimeMillis())
+        // 先本地挂到父下面、排在最后，daemon 回 worker.state 时用它算的 sort 覆盖
+        store.updateWorkerHierarchy(
+            workerId,
+            AgentProtocol.WorkerHierarchy(
+                parent = parentId,
+                parentDevice = parent.deviceId,
+                depth = parent.depth + 1,
+                keep = true,
+                sort = Long.MAX_VALUE / 2,
+                archivedAt = null,
             ),
         )
+        enqueue(parent.deviceId, AgentProtocol.encodeWorkerSpawn(workerId, agent, cwd, title, prompt, parent = parentId))
         reloadWorkers()
         workerId
     }
@@ -1674,49 +1715,149 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     }
 
     /**
-     * 结束 Worker：本地先标 STOPPED 并清掉它的权限卡与提问，消息进发件箱。
+     * 给一批 Worker 发同一种级联指令：每台设备只发「它那里最上层」的那些，设备自己负责它本机的子孙。
      *
-     * @param workerId Worker id
+     * 选了父又选了子时，子不再单独发（父会带上它）；跨设备的子孙父不在那台设备上，所以单独给那台设备发。
+     *
+     * @param workers 已展开子孙的 Worker
+     * @param type worker.archive / worker.delete
      */
-    override suspend fun stop(workerId: String) = withContext(Dispatchers.IO) {
-        val worker = store.worker(workerId) ?: return@withContext
-        enqueue(worker.deviceId, mapOf("type" to "worker.stop", "worker" to workerId))
-        store.updateWorkerState(
-            workerId = workerId,
-            agent = worker.agent,
-            cwd = worker.cwd,
-            title = worker.title,
-            state = WorkerState.STOPPED,
-            summary = worker.summary,
-            detail = worker.detail,
-            at = System.currentTimeMillis(),
-        )
-        store.deletePermissionsOfWorker(workerId)
-        store.asks().filter { it.workerId == workerId }.forEach {
+    private suspend fun enqueueCascade(workers: List<AgentWorker>, type: String) {
+        val ids = workers.associateBy { it.id }
+        for (w in workers) {
+            val parent = w.parentId?.let { ids[it] }
+            if (parent != null && parent.deviceId == w.deviceId) continue
+            enqueue(w.deviceId, AgentProtocol.encodeWorkerCommand(type, w.id))
+        }
+    }
+
+    /**
+     * 清掉一个 Worker 挂着的权限卡、提问与通知、会话级放行（归档和删除共用）。
+     *
+     * @param w Worker
+     */
+    private fun dropPendingOf(w: AgentWorker) {
+        store.deletePermissionsOfWorker(w.id)
+        store.asks().filter { it.workerId == w.id }.forEach {
             AgentNotifications.cancelAsk(app, it.workerId, it.requestId)
         }
-        store.deleteAsksOfWorker(workerId)
-        dropMeshSessionAllowance(worker.deviceId, workerId)
+        store.deleteAsksOfWorker(w.id)
+        dropMeshSessionAllowance(w.deviceId, w.id)
+    }
+
+    /**
+     * 归档（协议 §7.10）：本地先把它们和子孙标 ARCHIVED，再按设备发 `worker.archive`。
+     *
+     * @param workerIds 选中的 Worker
+     */
+    override suspend fun archive(workerIds: Collection<String>) = withContext(Dispatchers.IO) {
+        val targets = workersWithDescendants(workerIds, store.workers()).filter { it.state != WorkerState.ARCHIVED }
+        val now = System.currentTimeMillis()
+        enqueueCascade(targets, "worker.archive")
+        targets.forEach {
+            store.setWorkerArchived(it.id, WorkerState.ARCHIVED, now)
+            dropPendingOf(it)
+        }
         reloadWorkers()
         reloadPermissions()
         reloadAsks()
     }
 
     /**
-     * 从列表里删掉一个已结束的 Worker 及其块（只删本地，不打扰 daemon）。
+     * 取消归档（协议 §7.10）：只处理给出的这些，本地先回 IDLE。
      *
-     * @param workerId Worker id
+     * @param workerIds 选中的 Worker
      */
-    override suspend fun forget(workerId: String) = withContext(Dispatchers.IO) {
-        store.asks().filter { it.workerId == workerId }.forEach {
-            AgentNotifications.cancelAsk(app, it.workerId, it.requestId)
+    override suspend fun unarchive(workerIds: Collection<String>) = withContext(Dispatchers.IO) {
+        for (id in workerIds) {
+            val w = store.worker(id) ?: continue
+            if (w.state != WorkerState.ARCHIVED) continue
+            enqueue(w.deviceId, AgentProtocol.encodeWorkerCommand("worker.unarchive", id))
+            store.setWorkerArchived(id, WorkerState.IDLE, null)
         }
-        store.worker(workerId)?.let { dropMeshSessionAllowance(it.deviceId, workerId) }
+        reloadWorkers()
+    }
+
+    /**
+     * 删除（协议 §7.10）：本地先标删除中（列表立刻不显示），再按设备发 `worker.delete`；
+     * 收到 `worker.deleted` 才真正删掉记录与块。
+     *
+     * @param workerIds 选中的 Worker
+     */
+    override suspend fun delete(workerIds: Collection<String>) = withContext(Dispatchers.IO) {
+        val targets = workersWithDescendants(workerIds, store.workers())
+        enqueueCascade(targets, "worker.delete")
+        targets.forEach {
+            store.markPendingDelete(it.id)
+            dropPendingOf(it)
+        }
+        reloadWorkers()
+        reloadPermissions()
+        reloadAsks()
+    }
+
+    /**
+     * 设备回执 `worker.deleted`：真正删掉记录、块、权限与提问。
+     *
+     * @param msg 业务消息
+     */
+    private fun handleWorkerDeleted(msg: Map<String, Any?>) {
+        val workerId = msg.str("worker") ?: return
+        store.worker(workerId)?.let { dropPendingOf(it) }
         store.deleteWorker(workerId)
         reloadWorkers()
         reloadPermissions()
         reloadAsks()
         _blocksVersion.update { it + 1 }
+    }
+
+    /**
+     * 同父级重排（协议 §7.10）：本地先写顺序让列表立刻定住，再发 `worker.reorder`。
+     *
+     * @param deviceId Worker 所在设备
+     * @param parentId 父 Worker；顶层为 null
+     * @param orderedIds 新顺序
+     */
+    override suspend fun reorder(deviceId: String, parentId: String?, orderedIds: List<String>) =
+        withContext(Dispatchers.IO) {
+            store.writeWorkerOrder(orderedIds)
+            enqueue(deviceId, AgentProtocol.encodeWorkerReorder(parentId, orderedIds))
+            reloadWorkers()
+        }
+
+    /**
+     * 改派生审批全局默认，并给每台跟随全局的设备重发策略。
+     *
+     * @param value 新档位
+     */
+    override suspend fun setSpawnApprovalDefault(value: SpawnApproval) = withContext(Dispatchers.IO) {
+        store.writeSpawnApprovalDefault(value)
+        _spawnDefault.value = value
+        store.devices().filter { it.id !in _spawnOverrides.value }.forEach { pushSpawnApproval(it.id) }
+    }
+
+    /**
+     * 改某台设备的派生审批覆盖（null = 跟随全局），并给它重发策略。
+     *
+     * @param deviceId 设备 id
+     * @param value 覆盖档位
+     */
+    override suspend fun setSpawnApprovalOverride(deviceId: String, value: SpawnApproval?) = withContext(Dispatchers.IO) {
+        val next = _spawnOverrides.value.toMutableMap().apply { if (value == null) remove(deviceId) else put(deviceId, value) }
+        store.writeSpawnApprovalOverrides(next)
+        _spawnOverrides.value = next
+        pushSpawnApproval(deviceId)
+    }
+
+    /**
+     * 按「覆盖 ?: 全局」算出这台设备的生效档位，和它现有的 scope / approve 一起下发 mesh.policy.set。
+     *
+     * @param deviceId 设备 id
+     */
+    private suspend fun pushSpawnApproval(deviceId: String) {
+        val current = store.device(deviceId)?.info?.policy ?: DevicePolicy(MeshScope.ROOTS, MeshApprove.ASK)
+        val spawn = _spawnOverrides.value[deviceId] ?: _spawnDefault.value
+        enqueue(deviceId, AgentProtocol.encodeMeshPolicySet(current.copy(spawn = spawn)))
     }
 
     /**

@@ -137,8 +137,22 @@ enum class MeshScope { ROOTS, ALL }
 /** 写文件、执行命令是否要用户确认（protocol §7.5）。 */
 enum class MeshApprove { ASK, AUTO }
 
-/** 设备权限。旧 daemon 不上报时按默认值 ROOTS + ASK。 */
-data class DevicePolicy(val scope: MeshScope, val approve: MeshApprove)
+/**
+ * 派生子 Worker 前要不要问用户（protocol §7.5 `spawn`、§7.10）。
+ * NEVER 不问；CROSS_DEVICE 只在子 Worker 跑在别的设备上时问；ALWAYS 每次都问。
+ */
+enum class SpawnApproval { NEVER, CROSS_DEVICE, ALWAYS }
+
+/**
+ * 设备权限。旧 daemon 不上报时按默认值 ROOTS + ASK + NEVER。
+ *
+ * @property spawn 设备上生效的派生审批档位：手机用「全局默认 + 这台设备的覆盖」合成后下发
+ */
+data class DevicePolicy(
+    val scope: MeshScope,
+    val approve: MeshApprove,
+    val spawn: SpawnApproval = SpawnApproval.NEVER,
+)
 
 /** config.toml 的一条 [[agents]]：覆盖识别结果或追加自定义 agent。 */
 data class AgentOverride(
@@ -222,8 +236,11 @@ data class AgentDevice(
     val info: DeviceInfo?,
 )
 
-/** Worker 状态，与协议 state 取值一一对应。 */
-enum class WorkerState { STARTING, RUNNING, WAITING, IDLE, STOPPED, FAILED }
+/**
+ * Worker 状态，与协议 state 取值一一对应（protocol §7.2）。
+ * ARCHIVED：agent 进程已关、卡片在归档区；取消归档后回 IDLE，下次发言时恢复会话。
+ */
+enum class WorkerState { STARTING, RUNNING, WAITING, IDLE, FAILED, ARCHIVED }
 
 /** Worker 是谁开的：用户在 Agent 页手动开，还是伙伴（Router）派的。 */
 enum class WorkerOrigin { USER, ROUTER }
@@ -255,7 +272,43 @@ data class AgentWorker(
      * 标题按 id 去 [AgentHubApi.schedules] 里找。
      */
     val schedule: String? = null,
-)
+    /** 父 Worker id（protocol §7.10）；顶层为 null */
+    val parentId: String? = null,
+    /** 父 Worker 所在设备；跨设备子 Worker 与 [deviceId] 不同，列表按它放进父的分组。顶层为 null */
+    val parentDeviceId: String? = null,
+    /** 层级：顶层 0，最多 2 */
+    val depth: Int = 0,
+    /** false = 一次性子 Worker：结果交回后 daemon 自动归档 */
+    val keep: Boolean = true,
+    /** 同设备、同父级内的手动顺序，小的在前 */
+    val sort: Long = 0,
+    /** 归档时间（毫秒）；未归档为 null，归档区按它倒序 */
+    val archivedAt: Long? = null,
+) {
+    /** 列表里归到哪台设备的分组：跨设备子 Worker 跟着父走（D13），其余就是自己的设备。 */
+    val groupDeviceId: String get() = parentDeviceId ?: deviceId
+}
+
+/**
+ * 收集一批 Worker 和它们在本地已知的全部子孙（归档 / 删除连带子孙，协议 §7.10）。
+ * 跨设备的子孙也算：它们的 parent 链指回选中的 Worker。
+ *
+ * @param roots 选中的 Worker id
+ * @param all 全部 Worker
+ * @return 去重后的 Worker，父在前（广度优先）
+ */
+fun workersWithDescendants(roots: Collection<String>, all: List<AgentWorker>): List<AgentWorker> {
+    val byParent = all.groupBy { it.parentId }
+    val byId = all.associateBy { it.id }
+    val out = LinkedHashMap<String, AgentWorker>()
+    val queue = ArrayDeque(roots.mapNotNull { byId[it] })
+    while (queue.isNotEmpty()) {
+        val w = queue.removeFirst()
+        if (out.put(w.id, w) != null) continue
+        queue.addAll(byParent[w.id].orEmpty())
+    }
+    return out.values.toList()
+}
 
 /**
  * 电脑上 agent 已有的一条会话（协议 §7.8 `session.list_result.sessions[]`）。
@@ -498,6 +551,16 @@ interface AgentHubApi {
     suspend fun spawn(deviceId: String, agent: String, cwd: String, title: String, prompt: String, origin: WorkerOrigin): String
 
     /**
+     * 在主 Worker 下手动加一个子 Worker（protocol §7.10，`worker.spawn` 带 `parent`）。
+     *
+     * 子 Worker 跑在父 Worker 所在设备上；父已归档或已是第 3 层时 daemon 会让新 Worker 直接 failed。
+     *
+     * @param parentId 父 Worker id
+     * @return 新 Worker id
+     */
+    suspend fun spawnChild(parentId: String, agent: String, cwd: String, title: String, prompt: String): String
+
+    /**
      * 列出这个 agent 在电脑上已有的会话（协议 §7.8 `session.list`）。
      *
      * 设备会临时拉起 agent 做一次 `session/list`（最多 30 秒），手机再等最多 60 秒。
@@ -579,14 +642,46 @@ interface AgentHubApi {
     /** 回答一次提问；answers 为 null 表示拒绝回答。 */
     suspend fun answer(workerId: String, requestId: String, answers: List<AskAnswer>?)
 
-    /** 取消当前这一轮。 */
+    /** 打断当前这一轮（ACP session/cancel），Worker 回空闲。 */
     suspend fun cancel(workerId: String)
 
-    /** 结束 Worker。 */
-    suspend fun stop(workerId: String)
+    /**
+     * 归档这些 Worker 和它们的全部子孙（protocol §7.10 `worker.archive`）。
+     *
+     * 本地先乐观标 ARCHIVED；子孙在别的设备上时分别给那台设备发一条。
+     */
+    suspend fun archive(workerIds: Collection<String>)
 
-    /** 从列表里删除一个已结束（stopped / failed）的 Worker 及其块。 */
-    suspend fun forget(workerId: String)
+    /** 取消归档（只处理给出的这些，不带子孙），回 IDLE，下次发言时恢复会话。 */
+    suspend fun unarchive(workerIds: Collection<String>)
+
+    /**
+     * 删除这些 Worker 和它们的全部子孙（protocol §7.10 `worker.delete`），设备与手机两边都删。
+     *
+     * 本地先隐藏，收到设备的 `worker.deleted` 再真正删掉记录。
+     */
+    suspend fun delete(workerIds: Collection<String>)
+
+    /**
+     * 同设备、同父级内重排（protocol §7.10 `worker.reorder`）。
+     *
+     * @param deviceId Worker 所在设备
+     * @param parentId 父 Worker；顶层为 null
+     * @param orderedIds 这个父级下的新顺序
+     */
+    suspend fun reorder(deviceId: String, parentId: String?, orderedIds: List<String>)
+
+    /** 派生审批的全局默认（只存在手机上，合成后随 mesh.policy.set 下发）。 */
+    val spawnApprovalDefault: StateFlow<SpawnApproval>
+
+    /** 每台设备的派生审批覆盖；没有 key = 跟随全局。 */
+    val spawnApprovalOverrides: StateFlow<Map<String, SpawnApproval>>
+
+    /** 改全局默认，并把新的生效值下发给所有跟随全局的设备。 */
+    suspend fun setSpawnApprovalDefault(value: SpawnApproval)
+
+    /** 改某台设备的覆盖（null = 跟随全局），并下发生效值。 */
+    suspend fun setSpawnApprovalOverride(deviceId: String, value: SpawnApproval?)
 
     /** 回答一条 [MeshApproval]。DEVICE_OP 回 mesh.approval.decide；SETTING 唤醒等它的 [confirmForDevice]。 */
     suspend fun decideMesh(approvalId: String, decision: MeshDecision)

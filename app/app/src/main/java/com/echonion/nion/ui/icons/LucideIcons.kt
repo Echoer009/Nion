@@ -291,4 +291,10 @@ val Zap: ImageVector by lazy { buildLucide("Zap", listOf("M4,14a1,1 0 0,1 -0.78,
 /** lucide:clock */
 val Clock: ImageVector by lazy { buildLucide("Clock", listOf("M22,12A10,10 0 0,1 12,22A10,10 0 0,1 2,12A10,10 0 0,1 22,12Z", "M12,6v6l4,2")) }
 
+/** lucide:archive（Worker 归档） */
+val Archive: ImageVector by lazy { buildLucide("Archive", listOf("M3,3h18a1,1 0 0,1 1,1v3a1,1 0 0,1 -1,1H3a1,1 0 0,1 -1,-1V4a1,1 0 0,1 1,-1Z", "M4,8v11a2,2 0 0,0 2,2h12a2,2 0 0,0 2,-2V8", "M10,12h4")) }
+
+/** lucide:archive-restore（Worker 取消归档） */
+val ArchiveRestore: ImageVector by lazy { buildLucide("ArchiveRestore", listOf("M3,3h18a1,1 0 0,1 1,1v3a1,1 0 0,1 -1,1H3a1,1 0 0,1 -1,-1V4a1,1 0 0,1 1,-1Z", "M4,8v11a2,2 0 0,0 2,2h2", "M20,8v11a2,2 0 0,1 -2,2h-2", "m9,15l3,-3l3,3", "M12,12v9")) }
+
 }

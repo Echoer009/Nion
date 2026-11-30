@@ -103,6 +103,8 @@ import androidx.compose.ui.zIndex
 import androidx.activity.compose.BackHandler
 import kotlinx.coroutines.launch
 import com.echonion.nion.ui.components.DualPanelState
+import com.echonion.nion.ui.components.SelectionAction
+import com.echonion.nion.ui.components.SelectionTopBar
 import com.echonion.nion.ui.components.TaskDetailOverlay
 import com.echonion.nion.ui.components.SharedTaskList
 import java.time.LocalDate
@@ -602,7 +604,14 @@ private fun TaskScreenContent(
                 SelectionTopBar(
                     selectedCount = viewModel.selectedTaskIds.size,
                     onClearSelection = { viewModel.clearSelection() },
-                    onDeleteSelected = { viewModel.deleteSelectedTasks() },
+                    actions = listOf(
+                        SelectionAction(
+                            icon = LucideIcons.Trash2,
+                            contentDescription = "删除选中",
+                            tint = MaterialTheme.colorScheme.error,
+                            onClick = { viewModel.deleteSelectedTasks() },
+                        ),
+                    ),
                 )
             } else {
                 TopAppBar(
@@ -1365,35 +1374,6 @@ private fun EmptyTaskView(modifier: Modifier = Modifier) {
             Text("点击 + 添加第一个任务", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun SelectionTopBar(
-    selectedCount: Int,
-    onClearSelection: () -> Unit,
-    onDeleteSelected: () -> Unit,
-) {
-    TopAppBar(
-        navigationIcon = {
-            IconButton(onClick = onClearSelection) {
-                Icon(LucideIcons.X, contentDescription = "取消选择")
-            }
-        },
-        title = {
-            Text(
-                "已选择 $selectedCount 项",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-            )
-        },
-        actions = {
-            IconButton(onClick = onDeleteSelected) {
-                Icon(LucideIcons.Trash2, contentDescription = "删除选中", tint = MaterialTheme.colorScheme.error)
-            }
-        },
-        colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-    )
 }
 
 /**

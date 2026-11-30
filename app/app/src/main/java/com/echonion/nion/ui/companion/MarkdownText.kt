@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.sp
 import uniffi.nion_core.StickerData
 import com.echonion.nion.ui.companion.sticker.StickerService
 import com.echonion.nion.ui.icons.LucideIcons
+import androidx.compose.foundation.shape.RoundedCornerShape
 import com.echonion.nion.ui.theme.NionShape
 
 private const val TAG = "MarkdownText"
@@ -1001,7 +1002,8 @@ private fun StickerAwareText(
                                     // 未揭示：实心主题色色块，完全遮盖下方文字
                                     MaterialTheme.colorScheme.primary
                                 },
-                                NionShape,
+                                // 固定小圆角：遮罩只有一行字高，用全局圆角会变成药丸形
+                                RoundedCornerShape(4.dp),
                             )
                             .run {
                                 if (!isRevealed) {

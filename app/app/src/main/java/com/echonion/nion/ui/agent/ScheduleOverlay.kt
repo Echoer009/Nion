@@ -50,7 +50,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.echonion.nion.agent.AgentDevice
 import com.echonion.nion.agent.AgentHubApi
-import com.echonion.nion.agent.AgentWorker
 import com.echonion.nion.agent.DeviceSchedule
 import com.echonion.nion.agent.ScheduleTrigger
 import com.echonion.nion.ui.theme.NionAlpha
@@ -69,17 +68,15 @@ private sealed interface SchedulePage {
  * 标题栏不被遮住，以下的内容盖一层半透明遮罩。
  *
  * 抽屉里两页，左右换场，高度跟着内容平滑变化：
- * - 列表：这台电脑的全部定时任务（名字、什么时候跑、下次 / 上次、开关），点一行进编辑，底部「新建」。
- * - 编辑：[ScheduleEditorFields] + 底部「取消 / 保存」；已有任务多出「现在跑一次」「删除」（点两下）。
+ * - 列表：这台电脑的全部定时任务（名字、什么时候跑、开关），点一行进编辑，标题旁 + 新建。
+ * - 编辑：左上返回 + [ScheduleEditorFields] + 底部「保存」；已有任务多出「现在跑一次」「删除」（点两下）两个方块。
  *
  * 任务存在电脑上、由电脑到点执行（协议 §7.9），所以电脑离线时只能看最后一次同步到的列表，不能改。
  *
  * @param hub AgentHub
  * @param devices 全部已配对设备
- * @param workers 全部 Worker（「接着一个对话」的候选，以及点「上次」跳过去）
  * @param initialDeviceId 左抽屉选中的设备；null 时卡片里给设备选项
- * @param onDismiss 点遮罩 / 关闭时触发
- * @param onOpenWorker 点「上次」那一行的 Worker 时触发，传入 Worker id；调用方关浮层并进对话页
+ * @param onDismiss 点遮罩时触发
  * @param scrimModifier 挂在遮罩上（调用方用来做遮罩的进出场）
  * @param sheetModifier 挂在抽屉上（调用方用来做从上往下拉出 / 收回）
  */
@@ -87,10 +84,8 @@ private sealed interface SchedulePage {
 fun ScheduleOverlay(
     hub: AgentHubApi,
     devices: List<AgentDevice>,
-    workers: List<AgentWorker>,
     initialDeviceId: String?,
     onDismiss: () -> Unit,
-    onOpenWorker: (String) -> Unit,
     scrimModifier: Modifier = Modifier,
     sheetModifier: Modifier = Modifier,
 ) {
@@ -114,11 +109,11 @@ fun ScheduleOverlay(
             .padding(top = TopAppBarDefaults.TopAppBarExpandedHeight)
             .imePadding(),
     ) {
+        // 抽屉下面不压暗：遮罩透明，只负责「点外面收起」（编辑页点外面先退回列表，避免误触丢掉填了一半的表单）
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .then(scrimModifier)
-                .background(MaterialTheme.colorScheme.scrim.copy(alpha = NionAlpha.OVERLAY_SCRIM))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -137,8 +132,8 @@ fun ScheduleOverlay(
                 ),
             // 顶边贴着标题栏，只有下面两个角是圆的
             shape = RoundedCornerShape(bottomStart = 24.dp, bottomEnd = 24.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            tonalElevation = 6.dp,
+            // 和底部导航栏同色；标题栏在抽屉开着时也换成这个色（见 AgentTopBar 的 joined），三者连成一体
+            color = MaterialTheme.colorScheme.surfaceContainer,
         ) {
             AnimatedContent(
                 targetState = page,
@@ -164,18 +159,14 @@ fun ScheduleOverlay(
                             device = device,
                             pinned = pinned,
                             schedules = schedules,
-                            workers = workers,
                             onSelectDevice = { deviceId = it },
                             onEdit = { page = SchedulePage.Edit(it) },
-                            onOpenWorker = onOpenWorker,
-                            onDismiss = onDismiss,
                         )
                         is SchedulePage.Edit -> if (device != null) {
                             ScheduleEditPage(
                                 hub = hub,
                                 device = device,
                                 base = current.base,
-                                workers = workers.filter { it.deviceId == device.id },
                                 onDone = { page = SchedulePage.List },
                             )
                         }

@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -42,7 +44,8 @@ import com.echonion.nion.agent.AgentDevice
 import com.echonion.nion.agent.AgentHubApi
 import com.echonion.nion.agent.DEFAULT_SERVER_URL
 import com.echonion.nion.agent.PairException
-import com.echonion.nion.ui.theme.NionAlpha
+import com.echonion.nion.ui.icons.LucideIcons
+import androidx.compose.material3.Icon
 import com.echonion.nion.ui.theme.NionShape
 
 /** 配对进行到哪一步。 */
@@ -93,7 +96,6 @@ fun ConnectComputerOverlay(hub: AgentHubApi, nav: AgentNav, onPaired: (String) -
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.scrim.copy(alpha = NionAlpha.OVERLAY_SCRIM))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -112,8 +114,8 @@ fun ConnectComputerOverlay(hub: AgentHubApi, nav: AgentNav, onPaired: (String) -
                     onClick = {},
                 ),
             shape = NionShape,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            tonalElevation = 6.dp,
+            // 白卡：背后列表已模糊，卡片本身不再叠一层深米色，平面、干净
+            color = MaterialTheme.colorScheme.surfaceContainerLowest,
         ) {
             Column(
                 modifier = Modifier
@@ -139,14 +141,14 @@ fun ConnectComputerOverlay(hub: AgentHubApi, nav: AgentNav, onPaired: (String) -
                                 color = MaterialTheme.colorScheme.primary,
                             )
                             Text(
-                                "  正在连接…",
+                                "  连接中…",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                         is PairStep.Done -> {
                             Text(
-                                "已连接。电脑报上名字和可用的 agent 后，就能在上面开 Worker 了。",
+                                "已连接",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -180,8 +182,9 @@ fun ConnectComputerOverlay(hub: AgentHubApi, nav: AgentNav, onPaired: (String) -
 }
 
 /**
- * 安装引导：电脑浏览器打开 echonion.org/pc → 下载双击 → 扫弹出的二维码。
- * 双击包只连 echonion；自部署服务器时改为显示一行安装命令（带 NION_RELAY，电脑和手机连同一台服务器）。
+ * 安装引导：一行下载地址（echonion.org/pc，点它复制）；装好后点下面的「扫码」扫电脑弹出的二维码。
+ * 自部署服务器时换成系统切换 + 一行安装命令（带 NION_RELAY，电脑和手机连同一台服务器）。
+ * 不写步骤说明：下载图标 + 地址、扫码按钮本身就是两步。
  *
  * @param serverUrl 当前服务器地址
  */
@@ -189,22 +192,7 @@ fun ConnectComputerOverlay(hub: AgentHubApi, nav: AgentNav, onPaired: (String) -
 private fun InstallGuide(serverUrl: String) {
     val context = LocalContext.current
     if (serverUrl == DEFAULT_SERVER_URL) {
-        Text(
-            "1. 在电脑浏览器里打开",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
         CopyableLine("echonion.org/pc", monospace = false) { copyText(context, "https://echonion.org/pc") }
-        Text(
-            "下载 Nion，双击打开。",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Text(
-            "2. 电脑上会弹出一个二维码，点「扫码」扫它。",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
         return
     }
     var os by remember { mutableStateOf("unix") }
@@ -213,31 +201,16 @@ private fun InstallGuide(serverUrl: String) {
     } else {
         "curl -fsSL https://echonion.org/pc/install.sh | NION_RELAY=$serverUrl sh"
     }
-    Text(
-        "1. 你用的是自己的服务器，在电脑上运行这行命令装好 Nion 电脑端：",
-        style = MaterialTheme.typography.bodyMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
     UnderlineSelector(
         options = listOf("unix" to "macOS / Linux", "windows" to "Windows"),
         selectedId = os,
         onSelect = { os = it },
     )
     CopyableLine(command, monospace = true) { copyText(context, command) }
-    Text(
-        "点命令可复制。",
-        style = MaterialTheme.typography.labelSmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_SECONDARY),
-    )
-    Text(
-        "2. 电脑上会弹出一个二维码，点「扫码」扫它。",
-        style = MaterialTheme.typography.bodyMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
 }
 
 /**
- * 一行可点击复制的文字（网址或命令），圆角浅底。
+ * 一行可点击复制的文字（网址或命令）：左边下载图标，右边复制图标，整行点击复制。
  *
  * @param text 显示的文字
  * @param monospace 命令用等宽字体
@@ -245,18 +218,29 @@ private fun InstallGuide(serverUrl: String) {
  */
 @Composable
 private fun CopyableLine(text: String, monospace: Boolean, onCopy: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
     val base = MaterialTheme.typography.bodySmall
-    Text(
-        text,
-        style = if (monospace) base.copy(fontFamily = FontFamily.Monospace) else MaterialTheme.typography.titleMedium,
-        color = MaterialTheme.colorScheme.onSurface,
+    Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(NionShape)
-            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+            // 白卡上的浅米色条：和卡片拉开一档，看得出这一行能点
+            .background(scheme.surfaceContainer)
             .clickable(onClick = onCopy)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-    )
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(LucideIcons.Download, contentDescription = null, tint = scheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(10.dp))
+        Text(
+            text,
+            style = if (monospace) base.copy(fontFamily = FontFamily.Monospace) else MaterialTheme.typography.titleMedium,
+            color = scheme.onSurface,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(10.dp))
+        Icon(LucideIcons.Copy, contentDescription = "复制", tint = scheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
+    }
 }
 
 /**
@@ -279,6 +263,8 @@ private fun OverlayButtons(dismissText: String?, confirmText: String, onDismiss:
                 onClick = onDismiss,
                 modifier = Modifier.weight(1f),
                 shape = NionShape,
+                // 取消用中性灰字，不跟主按钮抢橙色
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
             ) { Text(dismissText, fontWeight = FontWeight.SemiBold) }
         }
         Button(

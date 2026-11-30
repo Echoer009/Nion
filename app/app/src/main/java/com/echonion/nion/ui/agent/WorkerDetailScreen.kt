@@ -75,6 +75,7 @@ import androidx.compose.ui.unit.sp
 import com.echonion.nion.agent.AgentHubApi
 import com.echonion.nion.agent.AgentImageCache
 import com.echonion.nion.agent.AgentWorker
+import com.echonion.nion.agent.workersWithDescendants
 import com.echonion.nion.agent.MAX_IMAGES_PER_MESSAGE
 import com.echonion.nion.agent.WorkerBlock
 import com.echonion.nion.agent.WorkerState
@@ -96,6 +97,8 @@ import kotlinx.coroutines.launch
  * @param worker 当前 Worker 快照（状态会随 hub.workers 更新传入）
  * @param deviceName 设备展示名
  * @param onBack 用户点返回箭头/系统返回时触发，回到列表
+ * @param onOpenWorker 点「来自 <父>」或子 Worker 弹窗里的某一项时触发，传入要打开的 Worker id
+ * @param onAddChild 点菜单「+ 子 Worker」时触发：调用方弹出子 Worker 表单（[NewWorkerOverlay] 带 parent）
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -104,6 +107,8 @@ fun WorkerDetailScreen(
     worker: AgentWorker,
     deviceName: String,
     onBack: () -> Unit,
+    onOpenWorker: (String) -> Unit,
+    onAddChild: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -126,6 +131,17 @@ fun WorkerDetailScreen(
     var input by remember { mutableStateOf("") }
     var sendError by remember { mutableStateOf<String?>(null) }
     var menuExpanded by remember { mutableStateOf(false) }
+    // 子 Worker 弹窗 / 删除确认 / 归档正在跑的确认 是否打开
+    var showChildren by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf(false) }
+    var confirmArchive by remember { mutableStateOf(false) }
+
+    // 层级（协议 §7.10）：父 Worker 与全部子孙（含已归档的一次性子 Worker）
+    val allWorkers by hub.workers.collectAsState()
+    val parentWorker = worker.parentId?.let { id -> allWorkers.firstOrNull { it.id == id } }
+    val descendants = remember(allWorkers, worker.id) {
+        workersWithDescendants(listOf(worker.id), allWorkers).drop(1)
+    }
     // 待发送的图片（相册 Uri，只用于上方缩略图；发送时才压缩）
     var pendingImages by remember { mutableStateOf<List<Uri>>(emptyList()) }
     // 正在压缩 / 入队：避免连点发送把同一批图发两遍
@@ -174,8 +190,9 @@ fun WorkerDetailScreen(
         }
     }
 
-    // Worker 已结束：不再接受新消息（协议规定之后的消息都会回 failed）
-    val canSend = worker.state != WorkerState.STOPPED && worker.state != WorkerState.FAILED
+    // 已归档 / 失败：不再接受新消息（归档的先取消归档才能接着聊）
+    val archived = worker.state == WorkerState.ARCHIVED
+    val canSend = !archived && worker.state != WorkerState.FAILED
     val busy = worker.state == WorkerState.STARTING || worker.state == WorkerState.RUNNING
 
     Scaffold(
@@ -197,16 +214,43 @@ fun WorkerDetailScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Text(
-                            buildString {
-                                if (scheduleTitle != null) append("⏰ ").append(scheduleTitle).append(" · ")
-                                append("$deviceName · ${worker.agent} · ${workerStateLabel(worker.state)}")
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            // 定时开出来的对话：闹钟图标 + 任务名打头，和列表卡片同一种标记（不用 emoji）
+                            if (scheduleTitle != null) {
+                                Icon(
+                                    LucideIcons.AlarmClock,
+                                    contentDescription = "定时任务",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                            }
+                            Text(
+                                buildString {
+                                    if (scheduleTitle != null) append(scheduleTitle).append(" · ")
+                                    append("$deviceName · ${worker.agent} · ${workerStateLabel(worker.state)}")
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        // 子 Worker：副标题下面一行「来自 <父>」，点一下跳回主 Worker
+                        if (parentWorker != null) {
+                            Text(
+                                "来自 ${parentWorker.title}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = { onOpenWorker(parentWorker.id) },
+                                ),
+                            )
+                        }
                     }
                 },
                 actions = {
@@ -220,26 +264,53 @@ fun WorkerDetailScreen(
                             shape = NionShape,
                             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                         ) {
+                            // 打断：只停这一轮，Worker 回空闲（正在跑 / 等审批时才有）
+                            if (worker.isBusy) {
+                                DropdownMenuItem(
+                                    text = { Text("打断") },
+                                    onClick = {
+                                        menuExpanded = false
+                                        runAction { hub.cancel(worker.id) }
+                                    },
+                                )
+                            }
+                            // 手动加子 Worker：最多 3 层（depth 0/1 才能再加），归档的不能加
+                            if (worker.depth < 2 && !archived) {
+                                DropdownMenuItem(
+                                    text = { Text("+ 子 Worker") },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onAddChild()
+                                    },
+                                )
+                            }
+                            // 全部子孙（含已归档的一次性子 Worker）
+                            if (descendants.isNotEmpty()) {
+                                DropdownMenuItem(
+                                    text = { Text("子 Worker（${descendants.size}）") },
+                                    onClick = {
+                                        menuExpanded = false
+                                        showChildren = true
+                                    },
+                                )
+                            }
                             DropdownMenuItem(
-                                text = { Text("停止这一轮") },
-                                // 只有正在跑/等审批的一轮才有意义
-                                enabled = busy || worker.state == WorkerState.WAITING,
+                                text = { Text(if (archived) "取消归档" else "归档") },
                                 onClick = {
                                     menuExpanded = false
-                                    runAction { hub.cancel(worker.id) }
+                                    when {
+                                        archived -> runAction { hub.unarchive(listOf(worker.id)) }
+                                        // 有正在跑的（自己或子孙）先确认：归档会打断它们
+                                        (listOf(worker) + descendants).any { it.isBusy } -> confirmArchive = true
+                                        else -> runAction { hub.archive(listOf(worker.id)) }
+                                    }
                                 },
                             )
                             DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        "结束 Worker",
-                                        color = if (canSend) MaterialTheme.colorScheme.error else Color.Unspecified,
-                                    )
-                                },
-                                enabled = canSend,
+                                text = { Text("删除", color = MaterialTheme.colorScheme.error) },
                                 onClick = {
                                     menuExpanded = false
-                                    runAction { hub.stop(worker.id) }
+                                    confirmDelete = true
                                 },
                             )
                         }
@@ -319,7 +390,11 @@ fun WorkerDetailScreen(
                         }
                     },
                     enabled = canSend && !sending,
-                    placeholder = if (canSend) "说点什么..." else "Worker 已结束",
+                    placeholder = when {
+                        canSend -> "说点什么..."
+                        archived -> "已归档，取消归档后可以接着聊"
+                        else -> "Worker 失败了"
+                    },
                     running = worker.state == WorkerState.STARTING || worker.state == WorkerState.RUNNING,
                     onStop = { runAction { hub.cancel(worker.id) } },
                     ask = askState,
@@ -346,7 +421,6 @@ fun WorkerDetailScreen(
         if (blocks.isEmpty()) {
             AgentEmptyView(
                 title = "还没有消息",
-                hint = "说句话让它开始",
                 modifier = Modifier.padding(innerPadding),
             )
         } else {
@@ -390,6 +464,42 @@ fun WorkerDetailScreen(
                 }
             }
         }
+    }
+
+    if (showChildren) {
+        val deviceNames = devices.associate { it.id to deviceLabel(it) }
+        ChildWorkersDialog(
+            children = descendants,
+            rootDepth = worker.depth,
+            deviceNames = deviceNames,
+            ownDeviceId = worker.deviceId,
+            onOpen = { id ->
+                showChildren = false
+                onOpenWorker(id)
+            },
+            onDismiss = { showChildren = false },
+        )
+    }
+    if (confirmArchive) {
+        ArchiveBusyDialog(
+            busyCount = (listOf(worker) + descendants).count { it.isBusy },
+            onConfirm = {
+                confirmArchive = false
+                runAction { hub.archive(listOf(worker.id)) }
+            },
+            onDismiss = { confirmArchive = false },
+        )
+    }
+    if (confirmDelete) {
+        DeleteWorkersDialog(
+            count = 1,
+            childCount = descendants.size,
+            onConfirm = {
+                confirmDelete = false
+                runAction { hub.delete(listOf(worker.id)) }
+            },
+            onDismiss = { confirmDelete = false },
+        )
     }
 }
 

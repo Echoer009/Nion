@@ -21,6 +21,7 @@ server/nativeapi/native_api.go、server/auth.go）：
   - GET/PUT {base}/api/user/{id}/library（管理员；新普通用户默认只拿到 default_new_users=true 的库）
 """
 import base64
+import hashlib
 import html
 import json
 import logging
@@ -88,6 +89,24 @@ DIST_DIR = Path(os.environ.get("NION_AUTH_DIST_DIR", str(Path(__file__).parent /
 FILES_DIR = Path(os.environ.get("NION_AUTH_FILES_DIR", str(Path(__file__).parent / "files")))
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+
+def _versioned(name: str) -> str:
+    """静态文件带内容哈希的地址。Cloudflare 按地址缓存 4 小时，改了内容就换地址，部署后立刻生效。"""
+    digest = hashlib.sha256((STATIC_DIR / name).read_bytes()).hexdigest()[:10]
+    return f"/auth/static/{name}?v={digest}"
+
+
+# 页面里引用的共用脚本 / 样式：启动时算一次（静态文件只随部署变）
+ASSET_URLS = {name: _versioned(name) for name in ("mascot.js", "nion.css")}
+
+
+def static_page(name: str) -> HTMLResponse:
+    """读 static 里的整页 HTML，把共用脚本 / 样式的地址换成带哈希的版本。"""
+    text = (STATIC_DIR / name).read_text(encoding="utf-8")
+    for asset, url in ASSET_URLS.items():
+        text = text.replace(f'"/auth/static/{asset}"', f'"{url}"')
+    return HTMLResponse(text)
 
 
 class FlowError(Exception):
@@ -249,16 +268,28 @@ _PAGE = Template("""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>$title</title>
-<link rel="stylesheet" href="/auth/static/nion.css">
+<link rel="stylesheet" href="$css">
 $head
 </head>
-<body><main class="card stack"><div class="brand"><span class="brand-dot"></span>Nion</div>$body</main></body>
+<body><main class="card stack"><div class="brand"><div class="nion-mascot" data-mood="$mood"></div>Nion</div>$body</main>
+<script src="$mascot"></script></body>
 </html>""")
 
 
-def page(title: str, body: str, status_code: int = 200, head: str = "") -> HTMLResponse:
-    """套上 Nion 卡片外壳输出一张页面。"""
-    return HTMLResponse(_PAGE.substitute(title=html.escape(title), body=body, head=head), status_code=status_code)
+def page(title: str, body: str, status_code: int = 200, head: str = "", mood: str = "") -> HTMLResponse:
+    """套上 Nion 卡片外壳输出一张页面。
+
+    卡片左上角是小家伙（static/mascot.js）。mood 决定它的表情：
+    不传时按状态码定，4xx / 5xx 是出错页（oops：歪头、眼睛往上瞟），其余平常；成功页传 happy。
+    """
+    if not mood and status_code >= 400:
+        mood = "oops"
+    return HTMLResponse(
+        _PAGE.substitute(
+            title=html.escape(title), body=body, head=head, mood=mood,
+            css=ASSET_URLS["nion.css"], mascot=ASSET_URLS["mascot.js"],
+        ), status_code=status_code
+    )
 
 
 def music_retry() -> str:
@@ -279,7 +310,7 @@ def deep_link_page(title: str, heading: str, deep: str, extra: str = "") -> HTML
         f'<a class="btn" href="{html.escape(deep)}">回到 Nion</a>'
     )
     head = f"<script>setTimeout(function(){{location.href={json.dumps(deep)};}},800);</script>"
-    return page(title, body, 200, head)
+    return page(title, body, 200, head, mood="happy")
 
 
 def music_success_page(username: str, password: str) -> HTMLResponse:
@@ -642,7 +673,7 @@ async def static_file(name: str):
 @app.get("/pc")
 async def pc_page():
     """电脑端安装落地页。"""
-    return FileResponse(STATIC_DIR / "pc.html", media_type="text/html; charset=utf-8")
+    return static_page("pc.html")
 
 
 @app.get("/pc/download/{os_name}")
@@ -675,7 +706,7 @@ async def pc_script(name: str):
 @app.get("/t/{token}")
 async def invite_page(token: str):
     """Team 邀请落地页（装了 App 的 Android 会被 App Links 直接拦走）。"""
-    return FileResponse(STATIC_DIR / "invite.html", media_type="text/html; charset=utf-8")
+    return static_page("invite.html")
 
 
 @app.get("/.well-known/assetlinks.json")

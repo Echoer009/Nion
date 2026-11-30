@@ -69,6 +69,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.collectAsState
 import com.echonion.nion.agent.AgentHubApi
 import com.echonion.nion.agent.DEFAULT_SERVER_URL
+import com.echonion.nion.agent.SpawnApproval
+import com.echonion.nion.ui.agent.spawnApprovalLabel
 import com.echonion.nion.ui.agent.AgentFormField
 import com.echonion.nion.ui.agent.agentHubOrNull
 import androidx.compose.runtime.mutableStateOf
@@ -427,6 +429,8 @@ fun SettingsScreen(
 
             agentHubOrNull()?.let { ServerAddressCard(hub = it) }
 
+            agentHubOrNull()?.let { SpawnApprovalCard(hub = it) }
+
             AutoApproveCard()
 
             SettingsLogCard()
@@ -593,6 +597,51 @@ fun SettingsChangeRow(change: SettingsChange) {
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+/**
+ * 「派生子 Worker 前确认」卡 —— 全局默认（协议 §7.10）。行样式同「Agent 服务器」，点一下在三档之间轮换：
+ * 不问 → 跨设备才问 → 每次都问。每台设备可以在设备设置里单独覆盖。
+ *
+ * @param hub AgentHub
+ */
+@Composable
+private fun SpawnApprovalCard(hub: AgentHubApi) {
+    val scope = rememberCoroutineScope()
+    val value by hub.spawnApprovalDefault.collectAsState()
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable {
+                    // 三档轮换：选项少，点一下换一档比弹菜单快
+                    val next = SpawnApproval.entries[(value.ordinal + 1) % SpawnApproval.entries.size]
+                    scope.launch { hub.setSpawnApprovalDefault(next) }
+                }
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                LucideIcons.Users,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.secondary,
+                modifier = Modifier.size(24.dp),
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text("派生子 Worker 前确认", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "${spawnApprovalLabel(value)} · 每台电脑可在设备设置里单独改",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 }
 

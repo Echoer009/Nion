@@ -4,13 +4,8 @@ import android.app.Application
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
@@ -21,7 +16,6 @@ import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -50,6 +44,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -60,7 +55,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
@@ -69,17 +63,14 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Popup
 import com.echonion.nion.agent.AgentDevice
 import com.echonion.nion.agent.AgentHubApi
-import com.echonion.nion.agent.AgentInfo
+import com.echonion.nion.agent.AgentProtocol
 import com.echonion.nion.agent.DeviceConfig
 import com.echonion.nion.agent.DeviceInfo
 import com.echonion.nion.agent.MeshApprove
@@ -220,17 +211,6 @@ fun DeviceSettingsPanel(
             verticalArrangement = Arrangement.spacedBy(28.dp),
         ) {
             SettingsBlock {
-                AgentsRow(
-                    agents = info.agents,
-                    online = device.online,
-                    onDetect = {
-                        scope.launch { hub.detectAgents(device.id) }
-                        record("detect", "重新检测 agent", "", "已执行")
-                    },
-                )
-            }
-
-            SettingsBlock {
                 IconSegment(
                     options = listOf(
                         SegmentOption("roots", LucideIcons.Folder, "工作目录"),
@@ -272,6 +252,28 @@ fun DeviceSettingsPanel(
                         if (id != old) {
                             scope.launch { hub.setPolicy(device.id, info.policy.copy(approve = if (id == "auto") MeshApprove.AUTO else MeshApprove.ASK)) }
                             record("approve", "写文件和执行命令", old, id)
+                            noteQueued()
+                        }
+                    },
+                )
+            }
+
+            // 派生子 Worker 前要不要问（协议 §7.10）：跟随全局 / 不问 / 跨设备才问 / 每次都问
+            val spawnOverrides by hub.spawnApprovalOverrides.collectAsState()
+            val spawnDefault by hub.spawnApprovalDefault.collectAsState()
+            SettingsBlock {
+                IconSegment(
+                    options = listOf(
+                        SegmentOption("follow", LucideIcons.Settings, "跟随全局（${spawnApprovalLabel(spawnDefault)}）"),
+                        SegmentOption("never", LucideIcons.Zap, "派生不问"),
+                        SegmentOption("cross_device", LucideIcons.ArrowLeftRight, "跨设备才问"),
+                        SegmentOption("always", LucideIcons.ShieldCheck, "派生都问"),
+                    ),
+                    selectedId = spawnOverrides[device.id]?.let { AgentProtocol.spawnApprovalName(it) } ?: "follow",
+                    onSelect = { id ->
+                        val value = if (id == "follow") null else AgentProtocol.parseSpawnApproval(id)
+                        if (value != spawnOverrides[device.id]) {
+                            scope.launch { hub.setSpawnApprovalOverride(device.id, value) }
                             noteQueued()
                         }
                     },
@@ -398,107 +400,6 @@ private fun DeleteDeviceButton(onConfirm: () -> Unit) {
         if (armed) {
             Spacer(Modifier.width(6.dp))
             Icon(LucideIcons.Check, contentDescription = null, tint = scheme.onError, modifier = Modifier.size(18.dp))
-        }
-    }
-}
-
-/**
- * 可用 agent：一排圆形头像（首字母；没装好的变灰），按住冒出全名；末尾是「重新检测」。
- * 检测时刷新图标转圈，直到电脑报上新的 agent 列表（最多转 8 秒）。
- *
- * @param agents 电脑识别到的 agent
- * @param online 设备是否在线（离线不能检测）
- * @param onDetect 点重新检测
- */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun AgentsRow(agents: List<AgentInfo>, online: Boolean, onDetect: () -> Unit) {
-    val scheme = MaterialTheme.colorScheme
-    var detecting by remember { mutableStateOf(false) }
-    LaunchedEffect(agents) { detecting = false }
-    LaunchedEffect(detecting) {
-        if (detecting) {
-            delay(8000)
-            detecting = false
-        }
-    }
-    val spin = rememberInfiniteTransition(label = "detectSpin")
-    val angle by spin.animateFloat(0f, 360f, infiniteRepeatable(tween(900, easing = LinearEasing), RepeatMode.Restart), label = "detectAngle")
-
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        FlowRow(
-            modifier = Modifier.weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            agents.forEach { agent ->
-                HoldHint(text = if (agent.ready) agent.name else "${agent.name} · 没装好") {
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(washColor()),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            agentInitials(agent.name),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (agent.ready) scheme.onSurface else scheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_HINT),
-                        )
-                    }
-                }
-            }
-        }
-        IconButton(
-            onClick = {
-                detecting = true
-                onDetect()
-            },
-            enabled = online && !detecting,
-        ) {
-            Icon(
-                LucideIcons.RefreshCw,
-                contentDescription = "重新检测 agent",
-                tint = if (online) scheme.onSurfaceVariant else scheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_HINT),
-                modifier = Modifier.size(20.dp).rotate(if (detecting) angle else 0f),
-            )
-        }
-    }
-}
-
-/**
- * 按住冒出一句说明（深色小气泡，松手消失），给只有图标的东西用。
- *
- * @param text 说明
- * @param content 被按住的内容
- */
-@Composable
-private fun HoldHint(text: String, content: @Composable () -> Unit) {
-    var show by remember { mutableStateOf(false) }
-    Box(
-        modifier = Modifier.pointerInput(text) {
-            detectTapGestures(
-                onLongPress = { show = true },
-                onPress = {
-                    tryAwaitRelease()
-                    show = false
-                },
-            )
-        },
-    ) {
-        content()
-        if (show) {
-            Popup(alignment = Alignment.TopCenter, offset = IntOffset(0, -96)) {
-                Text(
-                    text,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.inverseOnSurface,
-                    modifier = Modifier
-                        .background(MaterialTheme.colorScheme.inverseSurface, RoundedCornerShape(8.dp))
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                )
-            }
         }
     }
 }
@@ -682,14 +583,4 @@ private fun RootChips(roots: List<String>, onRemove: (String) -> Unit, onAdd: (S
 private fun shortPath(path: String): String {
     val parts = path.trimEnd('/', '\\').split('/', '\\').filter { it.isNotEmpty() }
     return if (parts.size <= 2) path else parts.takeLast(2).joinToString("/")
-}
-
-/**
- * agent 头像上的字：取名字前两个字母数字（opencode → Op、omp → Om），同首字母的 agent 也分得开。
- *
- * @param name agent 显示名
- */
-private fun agentInitials(name: String): String {
-    val letters = name.filter { it.isLetterOrDigit() }
-    return letters.take(2).replaceFirstChar { it.uppercase() }.ifEmpty { "?" }
 }

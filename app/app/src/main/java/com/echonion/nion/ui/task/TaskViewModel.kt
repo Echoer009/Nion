@@ -19,6 +19,7 @@ import com.echonion.nion.dataEvents
 import com.echonion.nion.reminder.NotificationHelper
 import com.echonion.nion.reminder.ReminderScheduler
 import com.echonion.nion.reminder.ReminderStore
+import com.echonion.nion.ui.components.TreeRow
 import com.echonion.nion.ui.companion.tools.DataType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -76,13 +77,19 @@ data class GroupItem(
 @Stable
 data class FlatTaskItem(
     val task: TaskItem,
-    val depth: Int,
-    val parentId: String?,
-    val isGroupFirst: Boolean,
-    val isGroupLast: Boolean,
+    override val depth: Int,
+    override val parentId: String?,
+    override val isGroupFirst: Boolean,
+    override val isGroupLast: Boolean,
     /** 是否处于折叠状态（仅对有子任务的主任务有意义） */
-    val isCollapsed: Boolean = false,
-)
+    override val isCollapsed: Boolean = false,
+) : TreeRow {
+    /** 任务列表没有设备分组概念，所有任务在同一节段内排序 */
+    override val sectionKey: String? = null
+
+    /** 通用列表组件只需要 id，任务 id 由 task 带出 */
+    override val id: String get() = task.id
+}
 
 @OptIn(FlowPreview::class)
 class TaskViewModel(

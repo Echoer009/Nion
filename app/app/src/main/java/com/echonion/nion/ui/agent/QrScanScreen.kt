@@ -91,19 +91,12 @@ fun QrScanScreen(onResult: (String) -> Unit, onBack: () -> Unit) {
                         .size(240.dp)
                         .border(3.dp, MaterialTheme.colorScheme.primary, NionShape),
                 )
-                Text(
-                    "对准电脑屏幕上的二维码",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 48.dp),
-                )
             }
         } else {
             Box(Modifier.fillMaxSize().padding(innerPadding), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     AgentEmptyView(
                         title = "需要相机权限",
-                        hint = "只用来扫电脑上的二维码",
                         modifier = Modifier.height(120.dp),
                     )
                     Spacer(Modifier.height(16.dp))

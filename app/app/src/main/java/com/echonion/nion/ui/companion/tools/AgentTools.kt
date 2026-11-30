@@ -64,7 +64,7 @@ private fun stringArray(items: List<String>): JSONArray = JSONArray().apply {
 }
 
 /**
- * Worker 状态转成协议里的小写取值（starting / running / waiting / idle / stopped / failed）。
+ * Worker 状态转成协议里的小写取值（starting / running / waiting / idle / failed / archived）。
  * 回传给 LLM 的 JSON 与协议文档保持同一套词汇，模型才能真正理解 `waiting` 的含义。
  *
  * @param state Worker 状态枚举
@@ -594,7 +594,7 @@ object AgentWorkersTool : Tool {
         val workers = api.workers.value
             .filter { deviceId.isEmpty() || it.deviceId == deviceId }
             .filter {
-                includeEnded || (it.state != WorkerState.STOPPED && it.state != WorkerState.FAILED)
+                includeEnded || (it.state != WorkerState.ARCHIVED && it.state != WorkerState.FAILED)
             }
 
         val arr = JSONArray().apply {
@@ -812,7 +812,7 @@ object AgentSendTool : Tool {
         if (text.isEmpty()) {
             return """{"error":"text 不能为空"}"""
         }
-        if (worker.state == WorkerState.STOPPED || worker.state == WorkerState.FAILED) {
+        if (worker.state == WorkerState.ARCHIVED || worker.state == WorkerState.FAILED) {
             return JSONObject().apply {
                 put("error", "Worker「${worker.title}」已结束（${worker.state.wire()}），不能再发消息；" +
                     "要接着做请 agent_spawn 新开一个")
@@ -829,9 +829,9 @@ object AgentSendTool : Tool {
 }
 
 /**
- * agent_stop —— 结束一个 Worker。
+ * agent_stop —— 结束一个 Worker：把它连同子 Worker 归档（协议 §7.10）。
  *
- * 用户说"别干了/停掉"时调用；结束后 hub 会把该 Worker 标记为 stopped。
+ * 用户说"别干了/停掉"时调用；归档后 agent 进程关掉、卡片进归档区，用户仍可在手机上取消归档接着聊。
  */
 object AgentStopTool : Tool {
 
@@ -840,8 +840,8 @@ object AgentStopTool : Tool {
     override val affectsData = emptySet<DataType>()
 
     override val description =
-        "结束一个 Worker（用户说别干了、停掉、取消时用）。worker_id 先用 agent_workers 查出来。" +
-            "已结束的 Worker 不用再调用。"
+        "结束一个 Worker：连同它的子 Worker 一起归档（用户说别干了、停掉、取消时用）。" +
+            "worker_id 先用 agent_workers 查出来。已归档的不用再调用。"
 
     /** 必填：目标 Worker */
     private val schema = """
@@ -864,7 +864,7 @@ object AgentStopTool : Tool {
      *
      * @param params worker_id
      * @param core   NionCore 单例（本工具不读本地数据）
-     * @return 成功 {"worker_id","stopped":true}；失败 {"error": "..."}
+     * @return 成功 {"worker_id","archived":true}；失败 {"error": "..."}
      */
     override suspend fun execute(params: JSONObject, core: NionCore): String {
         val api = AgentHubRegistry.api
@@ -873,18 +873,19 @@ object AgentStopTool : Tool {
         val worker = api.workers.value.firstOrNull { it.id == workerId }
             ?: return """{"error":"没有 id 为 $workerId 的 Worker，先 agent_workers 查一下现有 Worker"}"""
 
-        if (worker.state == WorkerState.STOPPED || worker.state == WorkerState.FAILED) {
+        if (worker.state == WorkerState.ARCHIVED) {
             return JSONObject().apply {
                 put("worker_id", workerId)
-                put("stopped", true)
-                put("note", "它已经结束了（${worker.state.wire()}），无需再停")
+                put("archived", true)
+                put("note", "它已经归档了，无需再停")
             }.toString()
         }
 
-        api.stop(workerId)
+        // 失败的也归档：从活跃列表里收起来
+        api.archive(listOf(workerId))
         return JSONObject().apply {
             put("worker_id", workerId)
-            put("stopped", true)
+            put("archived", true)
         }.toString()
     }
 }
@@ -1088,7 +1089,7 @@ object AgentScheduleTool : Tool {
                     put("error", "没有属于 ${device.displayName()} 的 Worker「$workerId」，先 agent_workers 查一下")
                 }.toString()
             }
-            if (worker.state == WorkerState.STOPPED || worker.state == WorkerState.FAILED) {
+            if (worker.state == WorkerState.ARCHIVED || worker.state == WorkerState.FAILED) {
                 return JSONObject().apply {
                     put("error", "Worker「${worker.title}」已结束（${worker.state.wire()}），不能作为定时任务的目标；" +
                         "把它改成不传 worker（每次新开）或换一个活着的 Worker")

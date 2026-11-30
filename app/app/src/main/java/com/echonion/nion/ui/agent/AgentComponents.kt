@@ -67,7 +67,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.LineHeightStyle
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.echonion.nion.agent.AgentWorker
@@ -82,9 +81,8 @@ import com.echonion.nion.agent.PermissionOption
 import com.echonion.nion.ui.icons.LucideIcons
 import com.echonion.nion.ui.theme.NionShape
 import com.echonion.nion.ui.theme.gap
-import com.echonion.nion.ui.theme.NionBorder
-import com.echonion.nion.ui.theme.NionInputBorder
 import com.echonion.nion.ui.theme.NionAlpha
+import com.echonion.nion.ui.theme.NionBorder
 
 /**
  * 「待你拍板」权限卡 —— Agent 列表与 Worker 对话页底部共用。
@@ -349,8 +347,9 @@ private fun DecisionButton(
         shape = shape,
         colors = if (filled) ButtonDefaults.buttonColors(containerColor = scheme.primary)
         else ButtonDefaults.buttonColors(
-            containerColor = scheme.secondaryContainer,
-            contentColor = scheme.onSecondaryContainer,
+            // 次按钮用中性浅底 + 深色字：一张卡上只有主按钮是橙色
+            containerColor = scheme.surfaceContainer,
+            contentColor = scheme.onSurface,
         ),
         contentPadding = padding,
         modifier = modifier.height(44.dp),
@@ -401,8 +400,8 @@ private fun PermissionOptionButton(
             onClick = { onDecide(option) },
             shape = shape,
             colors = ButtonDefaults.buttonColors(
-                containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                contentColor = MaterialTheme.colorScheme.onSurface,
             ),
             contentPadding = padding,
             modifier = modifier,
@@ -447,16 +446,16 @@ fun AgentFormField(
         value = value,
         onValueChange = onValueChange,
         placeholder = { Text(placeholder) },
-        modifier = modifier
-            .fillMaxWidth()
-            .border(NionInputBorder, if (isError) scheme.error else scheme.outline, NionShape),
+        modifier = modifier.fillMaxWidth(),
         shape = NionShape,
+        // 平面输入框：白底 + 1dp 浅描边（框架默认粗细），聚焦时描边变深色；
+        // 不再用深色底 + 3dp 粗灰边，那在浅色页面上显得又重又脏
         colors = OutlinedTextFieldDefaults.colors(
-            focusedBorderColor = Color.Transparent,
-            unfocusedBorderColor = Color.Transparent,
-            errorBorderColor = Color.Transparent,
-            focusedContainerColor = scheme.surfaceContainerHighest,
-            unfocusedContainerColor = scheme.surfaceContainerHigh,
+            focusedBorderColor = scheme.onSurfaceVariant,
+            unfocusedBorderColor = scheme.outlineVariant,
+            errorBorderColor = scheme.error,
+            focusedContainerColor = scheme.surfaceContainerLowest,
+            unfocusedContainerColor = scheme.surfaceContainerLowest,
         ),
         singleLine = singleLine,
         minLines = minLines,
@@ -852,7 +851,7 @@ fun AskPromptCard(ask: PendingAsk, worker: AgentWorker?, deviceName: String, onC
 }
 
 /**
- * 还没连过电脑时的引导 —— 与空状态同款（居中 titleLarge + bodyMedium），下面多一个主色「连接电脑」按钮。
+ * 还没连过电脑：居中一行「没有电脑」+ 主色「连接电脑」按钮，不写使用说明。
  *
  * @param onConnect 打开「连接电脑」浮层
  */
@@ -861,19 +860,12 @@ fun ConnectGuide(onConnect: () -> Unit, modifier: Modifier = Modifier) {
     Box(modifier = modifier.fillMaxSize().padding(horizontal = 32.dp), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
-                "连接你的电脑",
+                "没有电脑",
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurface,
             )
-            Spacer(Modifier.height(8.dp))
-            Text(
-                "在电脑上跑一行命令，再用手机扫一下二维码，就能在这里指挥电脑上的 omp、Claude Code 等 agent 干活。",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-            )
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(20.dp))
             Button(
                 onClick = onConnect,
                 shape = NionShape,
@@ -884,14 +876,14 @@ fun ConnectGuide(onConnect: () -> Unit, modifier: Modifier = Modifier) {
 }
 
 /**
- * 空状态 —— 与任务页「暂无任务 / 点击 + 添加第一个任务」同款：居中 titleLarge 标题 + bodyMedium 说明。
+ * 空状态 —— 居中一行 titleLarge；只写「是什么状态」，不写「该怎么做」（入口本身要一眼可见）。
  *
  * @param title 主文案
- * @param hint 次文案
+ * @param hint 次文案；null 不显示
  * @param modifier 外部修饰（通常 weight / fillMaxSize）
  */
 @Composable
-fun AgentEmptyView(title: String, hint: String, modifier: Modifier = Modifier) {
+fun AgentEmptyView(title: String, hint: String? = null, modifier: Modifier = Modifier) {
     Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
@@ -900,12 +892,14 @@ fun AgentEmptyView(title: String, hint: String, modifier: Modifier = Modifier) {
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurface,
             )
-            Spacer(Modifier.height(8.dp))
-            Text(
-                hint,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            if (hint != null) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    hint,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }

@@ -135,7 +135,6 @@ fun TeamScreen(hub: AgentHubApi, nav: AgentNav, onBack: () -> Unit) {
         when {
             !loginAvailable -> AgentEmptyView(
                 title = "这台服务器没有开放 Team",
-                hint = "Agent 的其他功能不受影响",
                 modifier = Modifier.padding(innerPadding),
             )
             busy -> Box(Modifier.fillMaxSize().padding(innerPadding), contentAlignment = Alignment.Center) {
@@ -165,7 +164,7 @@ fun TeamScreen(hub: AgentHubApi, nav: AgentNav, onBack: () -> Unit) {
 /**
  * 未登录时的说明 + 两个登录按钮（主色实心 / secondaryContainer，与权限卡按钮同款）。
  *
- * @param hasInvite 是否带着邀请进来（多一句「登录后自动加入」）
+ * @param hasInvite 是否带着邀请进来（标题换成「登录后加入 Team」）
  * @param onLogin 点某种登录方式
  */
 @Composable
@@ -173,16 +172,10 @@ private fun LoginPrompt(hasInvite: Boolean, onLogin: (LoginProvider) -> Unit, mo
     Box(modifier = modifier.fillMaxSize().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
-                "登录后使用 Team",
+                if (hasInvite) "登录后加入 Team" else "登录",
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurface,
-            )
-            Spacer(Modifier.height(8.dp))
-            Text(
-                if (hasInvite) "你收到了一个 Team 邀请，登录后自动加入。" else "建立或加入 Team 需要登录；不登录也能正常使用 Agent。",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(24.dp))
             Button(

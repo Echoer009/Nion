@@ -58,7 +58,8 @@ class AgentStore(context: Context) :
                 // report_pending：Router 派的 Worker 结算了但伙伴还没读到汇报
                 "report_pending INTEGER NOT NULL DEFAULT 0, " +
                 // schedule：这个 Worker 是哪条定时任务开的（协议 §7.2，s_…），普通 Worker 为 NULL
-                "schedule TEXT)",
+                "schedule TEXT, " +
+                HIERARCHY_COLUMNS + ")",
         )
         db.execSQL(
             "CREATE TABLE blocks(" +
@@ -149,6 +150,10 @@ class AgentStore(context: Context) :
                 db.execSQL("ALTER TABLE workers ADD COLUMN schedule TEXT")
                 createSchedules(db)
             }
+            if (oldVersion <= 6) {
+                // Worker 层级、排序、归档、删除中（协议 §7.10）；旧行按顶层处理
+                HIERARCHY_COLUMNS.split(", ").forEach { db.execSQL("ALTER TABLE workers ADD COLUMN $it") }
+            }
             return
         }
         // 1 是 v1 协议（owner 密钥）的库，与 v2 不兼容，整库重建
@@ -188,6 +193,72 @@ class AgentStore(context: Context) :
             ContentValues().apply {
                 put("key", KEY_SERVER_URL)
                 put("value", url)
+            },
+            SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    /**
+     * 读派生审批的全局默认（协议 §7.10）。
+     *
+     * @return 没设过时为 NEVER
+     */
+    fun readSpawnApprovalDefault(): SpawnApproval =
+        AgentProtocol.parseSpawnApproval(readConfigValue(KEY_SPAWN_DEFAULT)) ?: SpawnApproval.NEVER
+
+    /**
+     * 存派生审批的全局默认。
+     *
+     * @param value 档位
+     */
+    fun writeSpawnApprovalDefault(value: SpawnApproval) =
+        writeConfigValue(KEY_SPAWN_DEFAULT, AgentProtocol.spawnApprovalName(value))
+
+    /**
+     * 读每台设备的派生审批覆盖。存成一条 config：`设备id=档位` 用换行分隔。
+     *
+     * @return 设备 id → 档位；没有覆盖的设备不在里面
+     */
+    fun readSpawnApprovalOverrides(): Map<String, SpawnApproval> =
+        readConfigValue(KEY_SPAWN_OVERRIDES).orEmpty().lineSequence().mapNotNull { line ->
+            val (id, raw) = line.split('=', limit = 2).takeIf { it.size == 2 } ?: return@mapNotNull null
+            AgentProtocol.parseSpawnApproval(raw)?.let { id to it }
+        }.toMap()
+
+    /**
+     * 整体写入每台设备的派生审批覆盖。
+     *
+     * @param overrides 设备 id → 档位
+     */
+    fun writeSpawnApprovalOverrides(overrides: Map<String, SpawnApproval>) =
+        writeConfigValue(
+            KEY_SPAWN_OVERRIDES,
+            overrides.entries.joinToString("\n") { "${it.key}=${AgentProtocol.spawnApprovalName(it.value)}" },
+        )
+
+    /**
+     * 读 config 表里的一项。
+     *
+     * @param key 键
+     * @return 值；没有为 null
+     */
+    private fun readConfigValue(key: String): String? =
+        readableDatabase.rawQuery("SELECT value FROM config WHERE key=?", arrayOf(key)).use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+
+    /**
+     * 写 config 表里的一项（覆盖）。
+     *
+     * @param key 键
+     * @param value 值
+     */
+    private fun writeConfigValue(key: String, value: String) {
+        writableDatabase.insertWithOnConflict(
+            "config", null,
+            ContentValues().apply {
+                put("key", key)
+                put("value", value)
             },
             SQLiteDatabase.CONFLICT_REPLACE,
         )
@@ -380,8 +451,9 @@ class AgentStore(context: Context) :
     fun workers(): List<AgentWorker> =
         readableDatabase.rawQuery(
             "SELECT id, device_id, agent, cwd, title, state, summary, detail, origin, created_at, updated_at, " +
-                "origin_device, origin_worker, schedule " +
-                "FROM workers ORDER BY updated_at DESC",
+                "origin_device, origin_worker, schedule, parent, parent_device, depth, keep, sort, archived_at " +
+                // pending_delete=1 的已经被用户删了，只等设备回执，不再显示
+                "FROM workers WHERE pending_delete=0 ORDER BY updated_at DESC",
             null,
         ).use { c -> buildList { while (c.moveToNext()) add(readWorker(c)) } }
 
@@ -394,7 +466,7 @@ class AgentStore(context: Context) :
     fun worker(workerId: String): AgentWorker? =
         readableDatabase.rawQuery(
             "SELECT id, device_id, agent, cwd, title, state, summary, detail, origin, created_at, updated_at, " +
-                "origin_device, origin_worker, schedule " +
+                "origin_device, origin_worker, schedule, parent, parent_device, depth, keep, sort, archived_at " +
                 "FROM workers WHERE id=?",
             arrayOf(workerId),
         ).use { c -> if (c.moveToFirst()) readWorker(c) else null }
@@ -604,7 +676,85 @@ class AgentStore(context: Context) :
         updatedAt = c.getLong(10),
         // 定时任务开的 Worker（协议 §7.2）；普通 Worker 为 null
         schedule = c.stringOrNull(13),
+        // 层级、排序、归档（协议 §7.10）
+        parentId = c.stringOrNull(14),
+        parentDeviceId = c.stringOrNull(15),
+        depth = c.getInt(16),
+        keep = c.getInt(17) != 0,
+        sort = c.getLong(18),
+        archivedAt = if (c.isNull(19)) null else c.getLong(19),
     )
+
+    /**
+     * 写入 daemon 上报的层级字段（协议 §7.10）。daemon 每次都带全，直接覆盖。
+     *
+     * @param workerId Worker id
+     * @param h 层级字段
+     */
+    fun updateWorkerHierarchy(workerId: String, h: AgentProtocol.WorkerHierarchy) {
+        val values = ContentValues().apply {
+            put("parent", h.parent)
+            put("parent_device", h.parentDevice)
+            put("depth", h.depth)
+            put("keep", if (h.keep) 1 else 0)
+            put("sort", h.sort)
+            if (h.archivedAt == null) putNull("archived_at") else put("archived_at", h.archivedAt)
+        }
+        writableDatabase.update("workers", values, "id=?", arrayOf(workerId))
+    }
+
+    /**
+     * 本地乐观改状态（归档 / 取消归档时先行，等 daemon 的 worker.state 确认）。
+     *
+     * @param workerId Worker id
+     * @param state 新状态
+     * @param archivedAt 归档时间；取消归档传 null
+     */
+    fun setWorkerArchived(workerId: String, state: WorkerState, archivedAt: Long?) {
+        val values = ContentValues().apply {
+            put("state", AgentProtocol.workerStateName(state))
+            if (archivedAt == null) putNull("archived_at") else put("archived_at", archivedAt)
+        }
+        writableDatabase.update("workers", values, "id=?", arrayOf(workerId))
+    }
+
+    /**
+     * 本地先写同父级的新顺序（拖动松手时立即生效，daemon 回 worker.state 时再按它的值覆盖）。
+     *
+     * @param orderedIds 新顺序
+     */
+    fun writeWorkerOrder(orderedIds: List<String>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            orderedIds.forEachIndexed { i, id ->
+                db.execSQL("UPDATE workers SET sort=? WHERE id=?", arrayOf<Any>(i * 10L, id))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /**
+     * 标记删除中：用户已删、设备还没回 worker.deleted。期间列表不显示它，迟到的 worker.state 也不让它复活。
+     *
+     * @param workerId Worker id
+     */
+    fun markPendingDelete(workerId: String) {
+        writableDatabase.execSQL("UPDATE workers SET pending_delete=1 WHERE id=?", arrayOf(workerId))
+    }
+
+    /**
+     * 这个 Worker 是否在删除中（含已经删干净的：不存在也算，调用方只用它挡复活）。
+     *
+     * @param workerId Worker id
+     * @return true = 删除中
+     */
+    fun isPendingDelete(workerId: String): Boolean =
+        readableDatabase.rawQuery("SELECT pending_delete FROM workers WHERE id=?", arrayOf(workerId)).use { c ->
+            c.moveToFirst() && c.getInt(0) != 0
+        }
 
     // ------------------------------------------------------------------- 块
 
@@ -1260,9 +1410,21 @@ class AgentStore(context: Context) :
     private companion object {
         const val DB_NAME = "nion_agent.db"
 
-        /** 库版本：5 → 6 加了定时任务表与 workers.schedule 列（协议 §7.9 / §7.2） */
-        const val VERSION = 6
+        /** 库版本：5 → 6 加了定时任务表与 workers.schedule 列（协议 §7.9 / §7.2）；6 → 7 加 Worker 层级列（§7.10） */
+        const val VERSION = 7
+
+        /**
+         * workers 表的层级列（协议 §7.10），建表与升级共用一份。
+         * pending_delete：用户删了、等设备回 worker.deleted 期间为 1（手机本地状态，不上协议）。
+         */
+        const val HIERARCHY_COLUMNS =
+            "parent TEXT, parent_device TEXT, depth INTEGER NOT NULL DEFAULT 0, keep INTEGER NOT NULL DEFAULT 1, " +
+                "sort INTEGER NOT NULL DEFAULT 0, archived_at INTEGER, pending_delete INTEGER NOT NULL DEFAULT 0"
         const val KEY_SERVER_URL = "server_url"
+        /** 派生审批全局默认（协议 §7.10） */
+        const val KEY_SPAWN_DEFAULT = "spawn_approval_default"
+        /** 派生审批的设备覆盖 */
+        const val KEY_SPAWN_OVERRIDES = "spawn_approval_overrides"
     }
 }
 

@@ -8,7 +8,7 @@
 </head>
 <body>
 <main class="card stack">
-  <div class="brand"><span class="brand-dot"></span>Nion</div>
+  <div class="brand"><div class="nion-mascot" data-mood="wink"></div>Nion</div>
   <h1>你被邀请加入一个 Team</h1>
   <p>在装了 Nion 的手机上打开这个链接，App 会直接接受邀请。</p>
   <a class="btn" id="open" href="#">在 Nion 中打开</a>
@@ -20,5 +20,7 @@
 const token = decodeURIComponent(location.pathname.split("/").filter(Boolean).pop() || "");
 document.getElementById("open").href = "nion://team?token=" + encodeURIComponent(token);
 </script>
+<!-- 小家伙：邀请页上朝你眨一只眼 -->
+<script src="/auth/static/mascot.js"></script>
 </body>
 </html>
