@@ -141,6 +141,9 @@ import com.echonion.nion.ui.theme.NionColors
 import com.echonion.nion.util.AvatarStorage
 import com.echonion.nion.util.BitmapUtils
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalView
+import android.view.inputmethod.InputMethodManager
 import com.echonion.nion.ui.icons.LucideIcons
 import com.echonion.nion.ui.theme.NionShape
 import com.echonion.nion.ui.theme.NionRadius
@@ -2097,18 +2100,18 @@ private fun ChatInputBar(
     // 提问挂起时发送键代替「提交」：选了选项或打了字就点亮
     val canSend = ask?.canAdvance(inputText) ?: ((inputText.isNotBlank() || hasImages) && !isLoading)
     val hasCommands = commandSuggestions.isNotEmpty()
-    // 内部维护 TextFieldValue 以精确控制光标位置
-    // （用 .value 方式，与现有代码风格一致，无需 by 委托的额外 import）
+    // 点发送收键盘用：先清焦点，再经 InputMethodManager 请输入法自己收起（DeepSeek 同款）。
+    // 不用 LocalSoftwareKeyboardController.hide()：它在 API 30+ 走 WindowInsetsController，
+    // 收起动画由 app 驱动，百度输入法只画出顶部一条，下方透出 app 的背景和底栏
+    val focusManager = LocalFocusManager.current
+    val view = LocalView.current
+    // 内部维护 TextFieldValue 以精确控制光标位置；文字本身以外部 inputText 为准。
+    // 外部改了文字（命令补全点击 / 发送后清空）时，同一帧就按新文字显示、光标置末尾；
+    // 不能等 LaunchedEffect 下一帧再同步：那一两帧里旧文字和占位提示会叠在一起闪一下
     val fieldValueState = remember { mutableStateOf(TextFieldValue(inputText)) }
-    // 外部 inputText 变化（命令补全点击 / 发送后清空）时同步到 fieldValueState，
-    // 并把光标置于文本末尾——确保补全后光标出现在命令之后，方便用户接着输入数字参数
-    LaunchedEffect(inputText) {
-        if (fieldValueState.value.text != inputText) {
-            fieldValueState.value = TextFieldValue(
-                text = inputText,
-                selection = TextRange(inputText.length),
-            )
-        }
+    val fieldValue = fieldValueState.value.let { current ->
+        if (current.text == inputText) current
+        else TextFieldValue(text = inputText, selection = TextRange(inputText.length))
     }
     // Box 包裹输入框 + 悬浮缩略图行，缩略图不占布局空间
     Box {
@@ -2217,7 +2220,7 @@ private fun ChatInputBar(
                     )
                 }
                 BasicTextField(
-                    value = fieldValueState.value,
+                    value = fieldValue,
                     onValueChange = {
                         // 同步内部 TextFieldValue（保留光标/选区信息）+ 通知外部文本变化
                         fieldValueState.value = it
@@ -2231,7 +2234,8 @@ private fun ChatInputBar(
                         .onFocusChanged { focusState.value = it.isFocused },
                     textStyle = com.echonion.nion.ui.agent.composerTextStyle(MaterialTheme.colorScheme.onSurface),
                     maxLines = 3,
-                    enabled = !isLoading,
+                    // 回复中不禁用输入框：禁用会立刻断开输入法连接，正在播的收起动画被掐断，
+                    // 键盘一帧消失、露出底栏和背景。能否发送由发送键（canSend）和 sendMessage 把关
                     decorationBox = { innerTextField ->
                         Box(Modifier.fillMaxWidth()) {
                             if (inputText.isEmpty()) {
@@ -2247,7 +2251,14 @@ private fun ChatInputBar(
                 ComposerSendButton(
                     canSend = canSend,
                     running = isRunning,
-                    onSend = onSendClick,
+                    onSend = {
+                        // 主动收键盘：清焦点 + hideSoftInputFromWindow，收起动画由输入法自己播放，
+                        // 键盘整块下滑，输入框逐帧跟着键盘上沿往下走
+                        focusManager.clearFocus()
+                        view.context.getSystemService(InputMethodManager::class.java)
+                            .hideSoftInputFromWindow(view.windowToken, 0)
+                        onSendClick()
+                    },
                     onStop = onStopClick,
                 )
             }
@@ -2320,10 +2331,17 @@ private fun ChatContent(
     // 仅用户发送消息时滚到底部；AI 回复完成（流式结束）不再强制跳转，
     // 流式过程中的跟随滚动已由下方 LaunchedEffect(streamingText) 处理，
     // 结束时再 animateScrollToItem 跳一次会产生突兀的动画
-    LaunchedEffect(messages.size) {
-        if (messages.size > 0 && isVisible && messages.last().isFromUser) {
-            listState.animateScrollToItem(listState.layoutInfo.totalItemsCount - 1)
-        }
+    // 用户发出消息：新气泡排版的同一帧就贴到底。
+    // 不能在 LaunchedEffect 里滚：它在新气泡已经按旧滚动位置画出来之后才执行，
+    // 气泡会先在视口底边（输入框上沿）露出几帧再被顶上去，看起来像弹了一下。
+    // requestScrollToItem 可以在组合期调用，作用于紧接着的这次测量；偏移给大值，列表自己夹到末尾。
+    // handledSend：已经处理过的那条用户消息 id；初值是进来时的最后一条，进页面时不额外滚动
+    val lastSentId = messages.lastOrNull()?.takeIf { it.isFromUser }?.id
+    val handledSend = remember { arrayOf(lastSentId) }
+    if (isVisible && lastSentId != null && lastSentId != handledSend[0]) {
+        handledSend[0] = lastSentId
+        // 列表项：顶部 Spacer + 消息……，用户消息的下标 = messages.lastIndex + 1
+        listState.requestScrollToItem(messages.lastIndex + 1, 100_000)
     }
 
     // 流式输出跟随：AI 正在输出 token 时持续滚到底部
