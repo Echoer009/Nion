@@ -361,13 +361,12 @@ fun WorkerDetailScreen(
                     onSend = {
                         val text = input.trim()
                         if (askState != null && pendingAsk != null) {
-                            // 提问挂起时，打的字是当前题的自定义回答：最后一题就交卷，否则翻到下一题
-                            askState.setCustom(text)
-                            input = ""
-                            if (askState.isLast) {
-                                runAction { hub.answer(worker.id, pendingAsk.requestId, askState.answers()) }
-                            } else {
-                                askState.next()
+                            // 提问挂起时，发送键 = 当前题答完：打的字记为自定义回答，最后一题就交卷，否则翻到下一题
+                            if (askState.canAdvance(text)) {
+                                input = ""
+                                if (askState.advance(text)) {
+                                    runAction { hub.answer(worker.id, pendingAsk.requestId, askState.answers()) }
+                                }
                             }
                         } else if ((text.isNotEmpty() || pendingImages.isNotEmpty()) && !sending) {
                             val uris = pendingImages

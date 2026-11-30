@@ -1766,14 +1766,10 @@ class CompanionViewModel(
         // ── 提问挂起：文字按当前题的自定义回答处理，不开新一轮对话 ──
         val ask = AskUserBroker.pending.value
         if (ask != null) {
-            if (text.isEmpty()) return
+            // 没打字也没选：发送键是灰的，什么都不做
+            if (!ask.state.canAdvance(text)) return
             inputText = ""
-            ask.state.setCustom(text)
-            if (ask.state.isLast) {
-                answerAsk(ask.state.answers())
-            } else {
-                ask.state.next()
-            }
+            if (ask.state.advance(text)) answerAsk(ask.state.answers())
             return
         }
 

@@ -44,6 +44,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -2093,7 +2094,8 @@ private fun ChatInputBar(
     val focusState = remember { mutableStateOf(false) }
     val isFocused = focusState.value
     val hasImages = pendingImageUris.isNotEmpty()
-    val canSend = (inputText.isNotBlank() || hasImages) && !isLoading
+    // 提问挂起时发送键代替「提交」：选了选项或打了字就点亮
+    val canSend = ask?.canAdvance(inputText) ?: ((inputText.isNotBlank() || hasImages) && !isLoading)
     val hasCommands = commandSuggestions.isNotEmpty()
     // 内部维护 TextFieldValue 以精确控制光标位置
     // （用 .value 方式，与现有代码风格一致，无需 by 委托的额外 import）
@@ -2136,7 +2138,15 @@ private fun ChatInputBar(
         ) {
             Column {
               // 弹簧只作用在提问区 / 命令补全区：它们出现消失时输入框向上长高/缩回；打字引起的高度变化不走动画，否则会抖
-              Column(Modifier.animateContentSize(spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow))) {
+              // weight(fill = false):先量下面的输入行,这块只拿剩下的高度,键盘弹起时输入行不会被挤出边框、文字不被裁;
+              // heightIn 上限:提问再长也给上方聊天记录留出位置;超出部分在这块内部滚动
+              Column(
+                  Modifier
+                      .weight(1f, fill = false)
+                      .heightIn(max = 320.dp)
+                      .animateContentSize(spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow))
+                      .verticalScroll(rememberScrollState()),
+              ) {
                 // 伙伴的提问：与斜杠命令补全同一位置（二者不会同时出现）
                 if (ask != null) {
                     AskQuestionsSection(state = ask, onSubmit = onAskSubmit)

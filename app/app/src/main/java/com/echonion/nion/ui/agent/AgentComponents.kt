@@ -37,9 +37,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -669,7 +671,8 @@ fun AgentChatInput(
     val scheme = MaterialTheme.colorScheme
     var focused by remember { mutableStateOf(false) }
     // 选图后即使一个字没打也能发，所以「可发送」要把图片算上
-    val canSend = enabled && (value.isNotBlank() || images.isNotEmpty())
+    // 提问挂起时发送键代替「提交」：选了选项或打了字就点亮
+    val canSend = enabled && (ask?.canAdvance(value) ?: (value.isNotBlank() || images.isNotEmpty()))
     // 提问挂起时打的字是回答，不掺图片
     val paperclipEnabled = enabled && attachEnabled && ask == null
     Box {
@@ -690,7 +693,15 @@ fun AgentChatInput(
         ) {
           Column {
             // 弹簧只作用在提问区：提问出现/提交时输入框向上长高/缩回；打字引起的高度变化不走动画，否则会抖
-            Box(Modifier.animateContentSize(spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow))) {
+            // weight(fill = false)：先量输入行，提问区只拿剩下的高度，键盘弹起时输入行不被挤扁；
+            // heightIn 上限给上方对话留位置，超出部分在提问区内部滚动
+            Box(
+                Modifier
+                    .weight(1f, fill = false)
+                    .heightIn(max = 320.dp)
+                    .animateContentSize(spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow))
+                    .verticalScroll(rememberScrollState()),
+            ) {
                 if (ask != null) {
                     AskQuestionsSection(state = ask, onSubmit = onAskSubmit)
                 }

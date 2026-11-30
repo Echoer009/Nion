@@ -75,6 +75,28 @@ class AskState(val questions: List<AskQuestion>) {
         customs = updated
     }
 
+    /**
+     * 输入框的发送键在提问挂起时是否点亮：打了字，或者当前题已经选了选项。
+     *
+     * @param text 输入框全文
+     * @return 能否往下走（翻页或交卷）
+     */
+    fun canAdvance(text: String): Boolean = text.isNotBlank() || selected[page].isNotEmpty()
+
+    /**
+     * 点发送键：打了字就记为当前题的自定义回答（没打字不覆盖之前填的），然后翻到下一题；
+     * 已是最后一题时不翻页，返回 true 让调用方交卷。
+     *
+     * @param text 输入框全文
+     * @return 是否该交卷
+     */
+    fun advance(text: String): Boolean {
+        if (text.isNotBlank()) setCustom(text.trim())
+        if (isLast) return true
+        page++
+        return false
+    }
+
     /** 翻到下一题；已是最后一题时不动 */
     fun next() {
         if (!isLast) page++

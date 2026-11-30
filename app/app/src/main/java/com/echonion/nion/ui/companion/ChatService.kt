@@ -461,8 +461,11 @@ object ChatService {
             // 跳过非 data 行
             if (!line.startsWith("data: ")) return@readSseLines false
             val data = line.removePrefix("data: ").trim()
-            // SSE 流结束标志
-            if (data == "[DONE]") return@readSseLines true
+            // SSE 流结束标志；打日志：没看到这行就说明流是中途断的
+            if (data == "[DONE]") {
+                Log.d("ChatService", "OpenAI stream [DONE]")
+                return@readSseLines true
+            }
             // 解析并处理单个 SSE 数据块
             processOpenAISseChunk(data, textContent, reasoningContent, toolCallAccumulators, onTextDelta) { hit, miss ->
                 cacheHitTokens = hit
@@ -728,7 +731,12 @@ object ChatService {
 
             val choices = chunk.optJSONArray("choices")
             if (choices == null || choices.length() == 0) return
-            val delta = choices.getJSONObject(0).optJSONObject("delta") ?: return
+            val choice = choices.getJSONObject(0)
+            // 记录结束原因（stop / tool_calls / length 等），用来区分「模型主动结束」和「流中途断了」
+            if (!choice.isNull("finish_reason")) {
+                Log.d("ChatService", "OpenAI stream finish_reason=${choice.optString("finish_reason")}")
+            }
+            val delta = choice.optJSONObject("delta") ?: return
 
             // 处理文本增量（delta.content 可能为 JSON null，optString 会转为字符串 "null"）
             val contentDelta = delta.optString("content", "")

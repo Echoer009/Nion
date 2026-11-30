@@ -1,9 +1,13 @@
 package com.echonion.nion.ui.companion
 
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.getValue
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,14 +19,12 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.unit.Constraints
@@ -48,8 +50,8 @@ fun rememberAskState(key: Any, questions: List<AskQuestion>): AskState = remembe
  * 提问区：放进输入框 Surface 的 Column 顶部（输入行之上），和斜杠命令补全区同一种形态——
  * 无独立卡片、无阴影，输入框整体向上长高。
  *
- * 从上到下：问题文字 → 选项（单选圆点 / 多选勾选框）→ 多题翻页与「提交」。
- * 单题单选时点选项直接提交；纯文本题（没有选项）只显示问题，靠下面的输入行回答。
+ * 从上到下：问题文字 → 选项（单选圆点 / 多选勾选框）→ 多题时的页码点。
+ * 单题单选时点选项直接提交；其余情况用输入框的发送键往下走（选了或打了字才亮），最后一题交卷。
  *
  * @param state 交互状态（[rememberAskState]）
  * @param onSubmit 提交全部回答
@@ -61,14 +63,14 @@ fun AskQuestionsSection(
     modifier: Modifier = Modifier,
 ) {
     val single = state.questions.size == 1 && !state.questions[0].multi
-    val question = state.questions[state.page]
     Column(modifier) {
         if (state.questions.size == 1) {
             AskPage(state, 0, onSubmit = if (single) onSubmit else null)
         } else {
             AskPager(state)
         }
-        AskFooter(state = state, showSubmit = !single || question.options.isEmpty(), onSubmit = onSubmit)
+        // 交卷走输入框的发送键（选了选项或打了字就点亮），这里只剩多题翻页
+        AskFooter(state = state)
         // 提问区与输入行之间的细分隔线，和斜杠命令补全区一致
         HorizontalDivider(
             modifier = Modifier.padding(horizontal = 12.dp),
@@ -213,64 +215,35 @@ private fun AskOptionRow(
 }
 
 /**
- * 提问区底部一行：多题时「‹ 1/3 ›」翻页，最后一题右侧「提交」。
+ * 多题时提问区底部的页码点：一题一个圆点，当前题是主色长条，其余是灰点；点圆点直接跳到那一题。
+ * 交卷走输入框的发送键，这里不放按钮；单题不显示。
  *
  * @param state 交互状态
- * @param showSubmit 是否需要提交按钮（单题单选点选项即提交，不需要）
- * @param onSubmit 提交全部回答
  */
 @Composable
-private fun AskFooter(state: AskState, showSubmit: Boolean, onSubmit: (List<AskAnswer>) -> Unit) {
-    val paged = state.questions.size > 1
-    if (!paged && !showSubmit) return
+private fun AskFooter(state: AskState) {
+    if (state.questions.size <= 1) return
     Row(
-        modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp),
+        modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        if (paged) {
-            PageArrow(LucideIcons.ChevronLeft, "上一题", enabled = state.page > 0, onClick = state::prev)
-            Text(
-                "${state.page + 1}/${state.questions.size}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_SECONDARY),
+        state.questions.indices.forEach { index ->
+            val current = index == state.page
+            // 当前题用长条（宽度从 6dp 弹到 16dp），一眼看出在第几题、还剩几题
+            val width by animateDpAsState(if (current) 16.dp else 6.dp, label = "askDot")
+            Box(
+                Modifier
+                    .clip(CircleShape)
+                    .clickable { state.goTo(index) }
+                    // 圆点本身很小，四周留出触摸区
+                    .padding(horizontal = 3.dp, vertical = 8.dp)
+                    .size(width = width, height = 6.dp)
+                    .background(
+                        if (current) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = NionAlpha.TEXT_HINT),
+                        CircleShape,
+                    ),
             )
-            PageArrow(LucideIcons.ChevronRight, "下一题", enabled = !state.isLast, onClick = state::next)
-        }
-        Spacer(Modifier.weight(1f))
-        if (showSubmit) {
-            // 非最后一题也占着「提交」的位置（透明、不可点），换题时这一行高度不变，输入框不上下跳
-            TextButton(
-                onClick = { onSubmit(state.answers()) },
-                enabled = state.isLast,
-                modifier = Modifier.alpha(if (state.isLast) 1f else 0f),
-            ) {
-                Text("提交", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
-            }
         }
     }
-}
-
-/**
- * 翻页小箭头。
- *
- * @param icon 图标
- * @param label 无障碍描述
- * @param enabled 是否可点
- * @param onClick 点击
- */
-@Composable
-private fun PageArrow(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, enabled: Boolean, onClick: () -> Unit) {
-    Icon(
-        icon,
-        contentDescription = label,
-        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(
-            alpha = if (enabled) NionAlpha.TEXT_SECONDARY else NionAlpha.TEXT_HINT,
-        ),
-        modifier = Modifier
-            .clip(NionShape)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(8.dp)
-            .size(16.dp),
-    )
 }
