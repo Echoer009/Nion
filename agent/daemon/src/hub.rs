@@ -4,23 +4,29 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use anyhow::Result;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use nion_agent_protocol::crypto::Identity;
 use nion_agent_protocol::{
-    now_ms, AgentInfo, Approve, EventKind, Msg, OpErrorCode, Origin, Policy, Via, WorkerState,
+    now_ms, AgentInfo, Approve, EventKind, ImageRef, Msg, OpErrorCode, Origin, Policy, Via, WorkerState,
 };
 use tokio::sync::mpsc;
 
 use crate::agents::{probe_all, AgentProbe, AgentSpec, Installed};
+use crate::blob::Image;
 use crate::config::{home_dir, host_name, os_name, AgentOverride, Config};
 use crate::mcp::Bridge;
 use crate::peer;
 use crate::process;
 use crate::registry;
 use crate::store::{Store, WorkerRow};
-use crate::worker::{Worker, WorkerCmd};
+use crate::worker::{ImageData, Worker, WorkerCmd};
 
 /// 多久重查一次本机装了哪些 agent（[`Hub::watch_agents`]）。
 const AGENT_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+mod attach;
+mod schedule;
 
 /// 一次还没回报的 `agent.ask`：结果回到哪台设备、用哪个 `req`。
 struct AskWaiter {
@@ -42,6 +48,8 @@ pub struct Ctx {
     pub approvals: peer::Approvals,
     /// 经 `agent.ask` 开的 Worker 已经在跑的那一轮：worker id → 待回报的请求（先进先出）。
     asks: Mutex<HashMap<String, VecDeque<AskWaiter>>>,
+    /// 手机发来的图片分片（§7.7），收齐后由 `worker.send` 取走。
+    pub blobs: crate::blob::Blobs,
     /// 本机 MCP 桥（§8.4）；测试里也可以不设。
     mcp: OnceLock<Bridge>,
     /// 只是“有新消息待发”的唤醒信号；真正的内容在 SQLite 发件箱里。
@@ -58,6 +66,7 @@ impl Ctx {
             pending: peer::Pending::new(),
             approvals: peer::Approvals::new(),
             asks: Mutex::new(HashMap::new()),
+            blobs: crate::blob::Blobs::new(),
             mcp: OnceLock::new(),
             wake,
         }
@@ -170,6 +179,8 @@ struct NewWorker {
     ask_req: Option<String>,
     /// 经 `agent.ask` 开的时候才有：来源设备与来源 Worker。
     origin: Option<Origin>,
+    /// 定时任务开的时候才有：那条任务的 id。
+    schedule: Option<String>,
 }
 
 /// daemon 的运行时中枢。
@@ -183,6 +194,8 @@ pub struct Hub {
     probes: Mutex<HashMap<String, AgentProbe>>,
     /// 串行化探测，避免 hello 与 device.detect 同时起一堆进程。
     probe_gate: tokio::sync::Mutex<()>,
+    /// 定时任务有变化（新建 / 修改 / 删除）时叫醒调度循环重算下次时间。
+    schedule_wake: tokio::sync::Notify,
 }
 
 impl Hub {
@@ -194,6 +207,7 @@ impl Hub {
             specs: Mutex::new(None),
             probes: Mutex::new(HashMap::new()),
             probe_gate: tokio::sync::Mutex::new(()),
+            schedule_wake: tokio::sync::Notify::new(),
         }
     }
 
@@ -249,6 +263,7 @@ impl Hub {
         let _agents = self.probe_all_agents(redetect).await;
         self.ctx.emit(&self.device_info());
         self.emit_worker_states();
+        self.emit_schedules(None);
     }
 
     /// 实时发现装上 / 卸掉的 agent：每 [`AGENT_WATCH_INTERVAL`] 重算一次识别结果（PATH、npm、uv，
@@ -315,6 +330,7 @@ impl Hub {
             agents,
             policy,
             agent_overrides: cfg.agents.into_iter().map(Into::into).collect(),
+            image_input: true,
         }
     }
 
@@ -330,10 +346,58 @@ impl Hub {
                 tokio::spawn(async move { hub.report_device(true).await });
             }
             Msg::WorkerSpawn { worker, agent, cwd, title, prompt } => {
-                self.spawn(NewWorker { worker, agent, cwd, title, prompt, ask_req: None, origin: None }).await;
+                self.spawn(NewWorker { worker, agent, cwd, title, prompt, ask_req: None, origin: None, schedule: None })
+                    .await;
             }
-            Msg::WorkerSend { worker, text } => {
-                self.dispatch(&worker, WorkerCmd::Send(text)).await;
+            Msg::WorkerAttach { worker, agent, session_id, cwd, title } => {
+                self.attach(worker, agent, session_id, cwd, title).await;
+            }
+            // 要起 agent 进程、可能翻好几页，放后台，别挡住 relay 读循环
+            Msg::SessionList { req, agent, cwd } => {
+                let hub = self.clone();
+                tokio::spawn(async move { hub.list_sessions(req, agent, cwd).await });
+            }
+            Msg::ScheduleSet { req, schedule } => {
+                let result = self.set_schedule(schedule).await;
+                self.answer_schedule(req, result);
+            }
+            Msg::ScheduleDelete { req, id } => {
+                let result = self.delete_schedule(&id);
+                self.answer_schedule(req, result);
+            }
+            Msg::ScheduleRun { req, id } => {
+                let result = self.run_schedule_now(&id).await;
+                self.answer_schedule(req, result);
+            }
+            Msg::WorkerSend { worker, text, images } => {
+                // 图片字节在分片帧里：先等它们收齐（relay 按发送顺序投递，正常立刻就有；
+                // 万一乱序最多等 2 秒），再和文字一起交给 Worker。
+                let hub = self.clone();
+                tokio::spawn(async move {
+                    let mut attachments = Vec::new();
+                    for image in images {
+                        match hub.wait_blob(&worker, &image).await {
+                            Some(data) => attachments.push(data),
+                            None => eprintln!(
+                                "[daemon] 图片 {} 的分片没收齐（或已过期），这一轮只发文字",
+                                image.blob
+                            ),
+                        }
+                    }
+                    hub.dispatch(&worker, WorkerCmd::Send { text, images: attachments }).await;
+                });
+            }
+            Msg::WorkerBlob { worker, blob, seq, total, mime, data } => {
+                let decoded = match BASE64.decode(&data) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        eprintln!("[daemon] 图片分片 {blob}/{seq} 不是合法 base64：{e}");
+                        return;
+                    }
+                };
+                if let Err(e) = self.ctx.blobs.insert(&worker, &blob, seq, total, &mime, decoded) {
+                    eprintln!("[daemon] 收图片分片失败：{e:#}");
+                }
             }
             Msg::WorkerDecide { worker, request_id, option_id } => {
                 self.dispatch(&worker, WorkerCmd::Decide { request_id, option_id }).await;
@@ -524,6 +588,7 @@ impl Hub {
                 prompt,
                 ask_req: Some(req),
                 origin: Some(Origin { device: from, worker: via.worker }),
+                schedule: None,
             })
             .await;
             return Ok(());
@@ -542,7 +607,7 @@ impl Hub {
     /// 启动一个 Worker：先做不依赖探测的校验（agent 在不在表里、cwd 边界）并落盘，
     /// 再交给后台任务等探测结果、拉起进程。这样 relay 读取任务不会被探测卡住。
     async fn spawn(self: &Arc<Self>, new: NewWorker) {
-        let NewWorker { worker, agent, cwd, title, prompt, ask_req, origin } = new;
+        let NewWorker { worker, agent, cwd, title, prompt, ask_req, origin, schedule } = new;
         // 幂等：relay 可能重投同一帧。
         let known = self.workers.lock().unwrap().contains_key(&worker)
             || self.ctx.store.load_worker(&worker).ok().flatten().is_some();
@@ -572,6 +637,8 @@ impl Hub {
             needs_reload: false,
             detail: None,
             origin,
+            schedule,
+            replay: false,
         };
         if let Err(e) = self.ctx.store.save_worker(&row) {
             eprintln!("[daemon] 保存 Worker 失败：{e:#}");
@@ -610,9 +677,26 @@ impl Hub {
         // 首条 prompt 走和 worker.send 一样的路径：本轮结束后若还有排队则继续。
         let first = match ask_req {
             Some(req) => WorkerCmd::Ask { req, text: prompt },
-            None => WorkerCmd::Send(prompt),
+            None => WorkerCmd::Send { text: prompt, images: Vec::new() },
         };
         let _ = tx.send(first);
+    }
+
+    /// 等一张图的分片收齐（正常一收到 `worker.send` 就已经齐了）。
+    ///
+    /// relay 对同一发送方按发送顺序投递，通常第一次就能取到；这里留 2 秒兜底乱序与重连重投，
+    /// 超过时限只发文字（协议要求文字不能因为图片丢了而丢）。
+    async fn wait_blob(&self, worker: &str, image: &ImageRef) -> Option<ImageData> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if let Some(Image { mime, data }) = self.ctx.blobs.take(worker, &image.blob) {
+                return Some(ImageData { blob: image.blob.clone(), mime, data });
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
     }
 
     /// 把指令交给对应 Worker；没有活着的运行时（daemon 重启过）就按磁盘状态重建。
@@ -698,6 +782,8 @@ impl Hub {
             needs_reload: false,
             detail: None,
             origin: None,
+            schedule: None,
+            replay: false,
         });
         row.state = WorkerState::Failed;
         self.ctx.emit(&state_msg(&row, WorkerState::Failed, Some(detail), None));
@@ -738,6 +824,7 @@ impl Hub {
             title: None,
             status: None,
             entries: None,
+            images: Vec::new(),
             at: now_ms(),
         });
     }
@@ -763,6 +850,8 @@ impl Hub {
             needs_reload: false,
             detail: None,
             origin,
+            schedule: None,
+            replay: false,
         };
         self.fail_row(&mut row, detail);
     }
@@ -814,6 +903,12 @@ impl Hub {
         self.probes.lock().unwrap().clear();
     }
 
+    /// 退出前放掉所有 Worker 的指令通道：Worker 主循环随之结束并杀掉自己的 agent 进程树。
+    /// 磁盘上的状态不动，新进程按 §8.2 恢复。
+    pub fn release_workers(&self) {
+        self.workers.lock().unwrap().clear();
+    }
+
     /// 某 agent 是否支持 `session/load`（未探测到就算不支持）。
     fn load_session(&self, agent: &str) -> bool {
         self.probes.lock().unwrap().get(agent).map(|p| p.load_session).unwrap_or(false)
@@ -832,6 +927,7 @@ fn state_msg(row: &WorkerRow, state: WorkerState, detail: Option<String>, summar
         detail,
         summary,
         origin: row.origin.clone(),
+        schedule: row.schedule.clone(),
         at: now_ms(),
     }
 }
@@ -890,6 +986,7 @@ mod tests {
                 command: vec!["python3".into(), fake_script(), mode.into()],
                 env: Default::default(),
             }],
+            auto_update: false,
         };
         let store = Arc::new(Store::open(&dir.join("daemon.db")).unwrap());
         // 已配对：发件箱才有收件人，emit 不会被丢掉。
@@ -908,6 +1005,7 @@ mod tests {
                 icon: None,
                 ready: true,
                 note: None,
+                sessions: false,
             },
             load_session: false,
         });
@@ -998,16 +1096,81 @@ mod tests {
                 needs_reload: false,
                 detail: None,
                 origin: None,
+                schedule: None,
+                replay: false,
             })
             .unwrap();
 
-        hub.handle(Msg::WorkerSend { worker: "w_old".into(), text: "还在吗".into() }).await;
-        let msgs = messages(&hub);
+        hub.handle(Msg::WorkerSend { worker: "w_old".into(), text: "还在吗".into(), images: Vec::new() }).await;
+        // 带图片的 worker.send 走后台任务（等分片收齐），失败状态稍后才到
+        let msgs = wait_until(&hub, "failed", |m| {
+            m.iter().any(|x| x["type"] == "worker.state" && x["state"] == "failed")
+        })
+        .await;
         let failed = msgs
             .iter()
             .find(|m| m["type"] == "worker.state" && m["state"] == "failed")
             .expect("停止的 Worker 必须回 failed");
         assert_eq!(failed["detail"], "Worker 已停止");
+    }
+
+    /// 分片按 seq 重组后随 `worker.send` 进 prompt（乱序 + 重复片都能正确拼回）。
+    #[tokio::test]
+    async fn blob_chunks_reassemble_into_prompt_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let hub = hub_with_fake_mode(dir.path(), &root, "images");
+        hub.handle(Msg::WorkerSpawn {
+            worker: "w_img".into(),
+            agent: "fake".into(),
+            cwd: root.to_string_lossy().into_owned(),
+            title: "图".into(),
+            prompt: "hi".into(),
+        })
+        .await;
+        wait_until(&hub, "首轮结束", |m| {
+            m.iter().any(|x| x["type"] == "worker.state" && x["state"] == "idle")
+        })
+        .await;
+
+        // 后一片先到、第一片重复一次（内容不同也只认第一份）
+        let first = BASE64.encode(b"AAA");
+        let second = BASE64.encode(b"BBBB");
+        for (seq, data) in [(1, second.clone()), (0, first.clone()), (0, BASE64.encode(b"ZZZ"))] {
+            hub.handle(Msg::WorkerBlob {
+                worker: "w_img".into(),
+                blob: "b_x".into(),
+                seq,
+                total: 2,
+                mime: "image/jpeg".into(),
+                data,
+            })
+            .await;
+        }
+        hub.handle(Msg::WorkerSend {
+            worker: "w_img".into(),
+            text: "看图".into(),
+            images: vec![ImageRef { blob: "b_x".into(), mime: "image/jpeg".into() }],
+        })
+        .await;
+
+        let msgs = wait_until(&hub, "图片这一轮结束", |m| {
+            m.iter().any(|x| x["type"] == "worker.event" && x["kind"] == "user" && x["text"] == "看图")
+        })
+        .await;
+        let user = msgs
+            .iter()
+            .find(|m| m["type"] == "worker.event" && m["kind"] == "user" && m["text"] == "看图")
+            .expect("应有这一轮的 user 块");
+        assert_eq!(user["images"][0]["blob"], "b_x");
+        // 重组后的字节是 AAA + BBBB（假 agent 回显 base64 长度）
+        let expected = format!("image:image/jpeg:{}", BASE64.encode(b"AAABBBB").len());
+        wait_until(&hub, "agent 收到图片块", |m| {
+            m.iter().any(|x| x["type"] == "worker.event"
+                && x["kind"] == "agent"
+                && x["text"].as_str().is_some_and(|t| t.contains(&expected)))
+        })
+        .await;
     }
 
     /// 轮询到条件成立（最多 10 秒）。
@@ -1032,9 +1195,167 @@ mod tests {
                 icon: None,
                 ready: true,
                 note: None,
+                sessions: false,
             },
             load_session,
         });
+    }
+
+    /// 能接入已有会话的假 agent（`sessions` 模式：声明 loadSession + sessionCapabilities.list）。
+    fn stub_sessions_probe(hub: &Hub) {
+        hub.set_probe_for_test(AgentProbe {
+            info: AgentInfo {
+                id: "fake".into(),
+                name: "fake".into(),
+                version: Some("0.0.1".into()),
+                icon: None,
+                ready: true,
+                note: None,
+                sessions: true,
+            },
+            load_session: true,
+        });
+    }
+
+    /// `session.list` 翻页拿全、滤掉 roots 之外的；挂上之后同一会话标出所在 Worker。
+    /// `worker.attach` 把 agent 在 `session/load` 里重放的历史（含用户的话）转成块事件，然后 idle；
+    /// 同一会话再挂一次直接 failed。
+    #[tokio::test]
+    async fn attach_replays_history_and_list_marks_attached() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let hub = hub_with_fake_mode(dir.path(), &root, "sessions");
+        stub_sessions_probe(&hub);
+        let cwd = root.to_string_lossy().into_owned();
+
+        hub.handle(Msg::SessionList { req: "r1".into(), agent: "fake".into(), cwd: Some(cwd.clone()) }).await;
+        let msgs = wait_until(&hub, "会话列表", |m| m.iter().any(|x| x["type"] == "session.list_result")).await;
+        let list = msgs.iter().find(|m| m["type"] == "session.list_result").unwrap();
+        let sessions = list["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1, "roots 之外的会话不该返回：{sessions:?}");
+        assert_eq!(sessions[0]["session_id"], "old1");
+        assert_eq!(sessions[0]["title"], "旧会话");
+        assert_eq!(sessions[0]["updated_at"], 1_795_161_600_000i64);
+        assert!(sessions[0]["worker"].is_null());
+
+        hub.handle(Msg::WorkerAttach {
+            worker: "w_att".into(),
+            agent: "fake".into(),
+            session_id: "old1".into(),
+            cwd: cwd.clone(),
+            title: "旧会话".into(),
+        })
+        .await;
+        let msgs = wait_until(&hub, "接入后 idle", |m| {
+            m.iter().any(|x| x["type"] == "worker.state" && x["worker"] == "w_att" && x["state"] == "idle")
+        })
+        .await;
+        let texts: Vec<(String, String)> = msgs
+            .iter()
+            .filter(|m| m["type"] == "worker.event" && m["worker"] == "w_att")
+            .map(|m| (m["kind"].as_str().unwrap().to_string(), m["text"].as_str().unwrap_or("").to_string()))
+            .collect();
+        assert!(texts.contains(&("user".into(), "之前的问题".into())), "{texts:?}");
+        assert!(texts.contains(&("agent".into(), "之前的回答".into())), "{texts:?}");
+        assert!(texts.contains(&("system".into(), "已接入电脑上的会话".into())), "{texts:?}");
+        assert!(msgs.iter().any(|m| m["type"] == "worker.event" && m["block"] == "t_c1"));
+        let idle = msgs
+            .iter()
+            .find(|m| m["type"] == "worker.state" && m["worker"] == "w_att" && m["state"] == "idle")
+            .unwrap();
+        assert_eq!(idle["session_id"], "old1");
+        assert_eq!(idle["summary"], "之前的回答");
+
+        hub.handle(Msg::WorkerAttach {
+            worker: "w_dup".into(),
+            agent: "fake".into(),
+            session_id: "old1".into(),
+            cwd: cwd.clone(),
+            title: "再挂一次".into(),
+        })
+        .await;
+        let dup = messages(&hub)
+            .into_iter()
+            .find(|m| m["type"] == "worker.state" && m["worker"] == "w_dup")
+            .expect("重复接入必须回 failed");
+        assert_eq!(dup["state"], "failed");
+        assert!(dup["detail"].as_str().unwrap().contains("w_att"));
+
+        hub.handle(Msg::SessionList { req: "r2".into(), agent: "fake".into(), cwd: Some(cwd) }).await;
+        let msgs = wait_until(&hub, "第二次会话列表", |m| {
+            m.iter().any(|x| x["type"] == "session.list_result" && x["req"] == "r2")
+        })
+        .await;
+        let list = msgs.iter().find(|m| m["type"] == "session.list_result" && m["req"] == "r2").unwrap();
+        assert_eq!(list["sessions"][0]["worker"], "w_att");
+    }
+
+    /// 不支持 session/list 的 agent：列会话回 op.error，接入回 failed，都不起进程。
+    #[tokio::test]
+    async fn sessions_need_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let hub = hub_with_fake_mode(dir.path(), &root, "load");
+        stub_probe(&hub, true);
+
+        hub.handle(Msg::SessionList { req: "r1".into(), agent: "fake".into(), cwd: None }).await;
+        let msgs = wait_until(&hub, "op.error", |m| m.iter().any(|x| x["type"] == "op.error")).await;
+        let err = msgs.iter().find(|m| m["type"] == "op.error").unwrap();
+        assert_eq!(err["code"], "bad_request");
+    }
+
+    /// `schedule.set` 校验触发条件（坏 cron、过去的时刻）；合法的回带 req 的全量列表并算好下次时间；
+    /// `schedule.run` 立刻开一个带 `schedule` 标记的 Worker，运行记录写回列表。
+    #[tokio::test]
+    async fn schedule_set_validates_and_run_spawns_tagged_worker() {
+        use nion_agent_protocol::{Schedule, Trigger};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let hub = hub_with_fake(dir.path(), &root);
+        let schedule = Schedule {
+            id: "s_1".into(),
+            title: "晨报".into(),
+            agent: "fake".into(),
+            cwd: root.to_string_lossy().into_owned(),
+            prompt: "hi".into(),
+            trigger: Trigger::Cron { expr: "0 9 * * *".into() },
+            enabled: true,
+            worker: None,
+        };
+
+        hub.handle(Msg::ScheduleSet {
+            req: "r_past".into(),
+            schedule: Schedule { trigger: Trigger::At { ms: now_ms() - 1_000 }, ..schedule.clone() },
+        })
+        .await;
+        hub.handle(Msg::ScheduleSet {
+            req: "r_cron".into(),
+            schedule: Schedule { trigger: Trigger::Cron { expr: "61 * * * *".into() }, ..schedule.clone() },
+        })
+        .await;
+        hub.handle(Msg::ScheduleSet { req: "r_ok".into(), schedule: schedule.clone() }).await;
+
+        let msgs = messages(&hub);
+        let error = |req: &str| msgs.iter().find(|m| m["type"] == "op.error" && m["req"] == req).cloned();
+        assert_eq!(error("r_past").expect("过去的时刻必须报错")["code"], "bad_request");
+        assert_eq!(error("r_cron").expect("坏 cron 必须报错")["code"], "bad_request");
+        let ok = msgs.iter().find(|m| m["type"] == "schedule.list" && m["req"] == "r_ok").expect("应回列表");
+        assert_eq!(ok["schedules"].as_array().unwrap().len(), 1);
+        assert_eq!(ok["schedules"][0]["trigger"], serde_json::json!({"kind": "cron", "expr": "0 9 * * *"}));
+        assert!(ok["schedules"][0]["next_run"].as_i64().unwrap() > now_ms());
+        let next = ok["schedules"][0]["next_run"].clone();
+
+        hub.handle(Msg::ScheduleRun { req: "r_run".into(), id: "s_1".into() }).await;
+        let msgs = wait_until(&hub, "定时任务开的 Worker 跑完", |m| {
+            m.iter().any(|x| x["type"] == "worker.state" && x["schedule"] == "s_1" && x["state"] == "idle")
+        })
+        .await;
+        let state = msgs.iter().find(|m| m["type"] == "worker.state" && m["schedule"] == "s_1").unwrap();
+        assert!(state["title"].as_str().unwrap().starts_with("晨报 · "));
+        let run = msgs.iter().find(|m| m["type"] == "schedule.list" && m["req"] == "r_run").unwrap();
+        assert_eq!(run["schedules"][0]["last_worker"], state["worker"]);
+        assert!(run["schedules"][0]["last_error"].is_null());
+        assert_eq!(run["schedules"][0]["next_run"], next, "手动跑不改下次时间");
     }
 
     /// 模拟 daemon 重启后留下的 Worker 行。
@@ -1052,6 +1373,8 @@ mod tests {
                 needs_reload: true,
                 detail: None,
                 origin: None,
+                schedule: None,
+                replay: false,
             })
             .unwrap();
     }
@@ -1065,7 +1388,7 @@ mod tests {
         stub_probe(&hub, true);
         save_old_worker(&hub, &root);
 
-        hub.handle(Msg::WorkerSend { worker: "w_old".into(), text: "继续".into() }).await;
+        hub.handle(Msg::WorkerSend { worker: "w_old".into(), text: "继续".into(), images: Vec::new() }).await;
         let msgs = wait_until(&hub, "idle", |m| {
             m.iter().any(|x| x["type"] == "worker.state" && x["state"] == "idle")
         })
@@ -1085,8 +1408,11 @@ mod tests {
         stub_probe(&hub, false);
         save_old_worker(&hub, &root);
 
-        hub.handle(Msg::WorkerSend { worker: "w_old".into(), text: "继续".into() }).await;
-        let msgs = messages(&hub);
+        hub.handle(Msg::WorkerSend { worker: "w_old".into(), text: "继续".into(), images: Vec::new() }).await;
+        let msgs = wait_until(&hub, "failed", |m| {
+            m.iter().any(|x| x["type"] == "worker.state" && x["state"] == "failed")
+        })
+        .await;
         let failed = msgs
             .iter()
             .find(|m| m["type"] == "worker.state" && m["state"] == "failed")
@@ -1150,6 +1476,7 @@ mod tests {
                 icon: None,
                 ready: false,
                 note: Some("未找到命令 omp".into()),
+                sessions: false,
             },
             load_session: false,
         });
@@ -1399,6 +1726,8 @@ mod tests {
                 needs_reload: false,
                 detail: None,
                 origin: None,
+                schedule: None,
+                replay: false,
             })
             .unwrap();
         hub.handle_device("d_peer".into(), ask("r_3", Some("w_phone".into()), "接着聊")).await;

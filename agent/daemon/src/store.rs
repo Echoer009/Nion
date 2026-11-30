@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use nion_agent_protocol::crypto::RosterPayload;
-use nion_agent_protocol::{Origin, Policy, WorkerState};
+use nion_agent_protocol::{Origin, Policy, ScheduleInfo, WorkerState};
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// 信任状态：设备只认这一个 user（协议 §5）。
@@ -54,6 +54,10 @@ pub struct WorkerRow {
     pub detail: Option<String>,
     /// 经 `agent.ask` 开的 Worker 才有：来源设备与来源 Worker（§7.6）。
     pub origin: Option<Origin>,
+    /// 定时任务开的 Worker 才有：那条任务的 id（§7.9）。
+    pub schedule: Option<String>,
+    /// 刚经 `worker.attach` 挂上、还没 load 过：load 时把 agent 重放的历史转成事件（§7.8）。
+    pub replay: bool,
 }
 
 /// 数据库句柄；所有方法都在调用线程同步执行。
@@ -96,14 +100,24 @@ impl Store {
                  needs_reload INTEGER NOT NULL DEFAULT 0,
                  detail TEXT,
                  origin TEXT
+             );
+             CREATE TABLE IF NOT EXISTS schedules (
+                 id TEXT PRIMARY KEY,
+                 body TEXT NOT NULL,
+                 next_run INTEGER,
+                 last_run INTEGER,
+                 last_worker TEXT,
+                 last_error TEXT
              );",
         )
         .context("初始化数据库失败")?;
-        // 旧库升级：`outbox` 后来才有收件人、`workers` 后来才有 origin。SQLite 的 ADD COLUMN
-        // 不能重复执行，重跑时报的正是 duplicate column name。
+        // 旧库升级：`outbox` 后来才有收件人、`workers` 后来才有 origin / schedule / replay。SQLite 的
+        // ADD COLUMN 不能重复执行，重跑时报的正是 duplicate column name。
         for ddl in [
             "ALTER TABLE outbox ADD COLUMN to_id TEXT",
             "ALTER TABLE workers ADD COLUMN origin TEXT",
+            "ALTER TABLE workers ADD COLUMN schedule TEXT",
+            "ALTER TABLE workers ADD COLUMN replay INTEGER NOT NULL DEFAULT 0",
         ] {
             if let Err(e) = conn.execute(ddl, []) {
                 if !e.to_string().contains("duplicate column name") {
@@ -326,13 +340,15 @@ impl Store {
         };
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO workers (id, agent, cwd, title, state, session_id, queue, needs_reload, detail, origin)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO workers (id, agent, cwd, title, state, session_id, queue, needs_reload, detail, origin,
+                                  schedule, replay)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
                  agent = excluded.agent, cwd = excluded.cwd, title = excluded.title,
                  state = excluded.state, session_id = excluded.session_id,
                  queue = excluded.queue, needs_reload = excluded.needs_reload,
-                 detail = excluded.detail, origin = excluded.origin",
+                 detail = excluded.detail, origin = excluded.origin,
+                 schedule = excluded.schedule, replay = excluded.replay",
             params![
                 w.id,
                 w.agent,
@@ -343,7 +359,9 @@ impl Store {
                 queue,
                 if w.needs_reload { 1i64 } else { 0i64 },
                 w.detail,
-                origin
+                origin,
+                w.schedule,
+                w.replay as i64
             ],
         )
         .context("保存 Worker 失败")?;
@@ -355,7 +373,8 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT id, agent, cwd, title, state, session_id, queue, needs_reload, detail, origin
+                "SELECT id, agent, cwd, title, state, session_id, queue, needs_reload, detail, origin,
+                        schedule, replay
                  FROM workers ORDER BY id",
             )
             .context("查询 Worker 失败")?;
@@ -374,6 +393,8 @@ impl Store {
                     needs_reload: r.get::<_, i64>(7)? != 0,
                     detail: r.get(8)?,
                     origin: r.get::<_, Option<String>>(9)?.and_then(|text| serde_json::from_str(&text).ok()),
+                    schedule: r.get(10)?,
+                    replay: r.get::<_, i64>(11)? != 0,
                 })
             })
             .context("读取 Worker 失败")?;
@@ -382,6 +403,55 @@ impl Store {
             out.push(row.context("读取 Worker 行失败")?);
         }
         Ok(out)
+    }
+
+    /// 插入或整体替换一条定时任务（含运行情况）。
+    pub fn save_schedule(&self, s: &ScheduleInfo) -> Result<()> {
+        let body = serde_json::to_string(&s.schedule).context("序列化定时任务失败")?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO schedules (id, body, next_run, last_run, last_worker, last_error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                 body = excluded.body, next_run = excluded.next_run, last_run = excluded.last_run,
+                 last_worker = excluded.last_worker, last_error = excluded.last_error",
+            params![s.schedule.id, body, s.next_run, s.last_run, s.last_worker, s.last_error],
+        )
+        .context("保存定时任务失败")?;
+        Ok(())
+    }
+
+    /// 全部定时任务，按 id 排序（`schedule.list` 的顺序）。
+    pub fn load_schedules(&self) -> Result<Vec<ScheduleInfo>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT body, next_run, last_run, last_worker, last_error FROM schedules ORDER BY id")
+            .context("查询定时任务失败")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })
+            .context("读取定时任务失败")?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (body, next_run, last_run, last_worker, last_error) = row.context("读取定时任务行失败")?;
+            let schedule = serde_json::from_str(&body).context("解析定时任务失败")?;
+            out.push(ScheduleInfo { schedule, next_run, last_run, last_worker, last_error });
+        }
+        Ok(out)
+    }
+
+    /// 删一条定时任务；返回是否真的删到了。
+    pub fn delete_schedule(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM schedules WHERE id = ?1", params![id]).context("删除定时任务失败")?;
+        Ok(n > 0)
     }
 
     /// 取一个 Worker（不存在返回 None）。
@@ -578,6 +648,8 @@ mod tests {
             needs_reload: false,
             detail: Some("上次失败的原因".into()),
             origin: Some(Origin { device: "d_peer".into(), worker: "w_peer".into() }),
+            schedule: None,
+            replay: false,
         };
         {
             let store = Store::open(&path).unwrap();

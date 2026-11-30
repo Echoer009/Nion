@@ -9,6 +9,7 @@ mod acp;
 mod agents;
 mod api;
 mod ask;
+mod blob;
 mod config;
 #[cfg(any(windows, target_os = "macos"))]
 mod desktop;
@@ -24,7 +25,9 @@ mod qr;
 mod registry;
 mod relay;
 mod service;
+mod sessions;
 mod store;
+mod update;
 mod worker;
 
 use std::sync::Arc;
@@ -141,6 +144,12 @@ async fn run_daemon() -> Result<()> {
     }
     // 装上 / 卸掉 agent 不用重启 daemon，手机上的列表一分钟内跟着变
     tokio::spawn(hub.clone().watch_agents());
+    // 定时任务：手机不在线也照常到点触发（§7.9）
+    tokio::spawn(hub.clone().run_schedules());
+    // 自动更新（§11）：config.toml 里 auto_update = false 时不启动
+    if ctx.cfg().auto_update {
+        tokio::spawn(update::run(hub.clone()));
+    }
 
     relay::run(ctx, hub, wake_rx).await
 }

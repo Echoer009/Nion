@@ -12,6 +12,10 @@
   child       prompt 时再起一个长命子进程并把 pid 写进 GRANDCHILD_PID_FILE（测进程树清理）
   ask         prompt 时发 elicitation/create 向用户提问，收到回答后把 action/content 回显
   segments    文字 / 工具 / 文字，再接带 messageId 的两段文字（测轨迹分段）
+  images      声明 promptCapabilities.image=true，把收到的 prompt 块摘要回显
+  plain       不声明图片能力，同样回显 prompt 块摘要（测落盘路径）
+  sessions    同 load，另外声明 sessionCapabilities.list：session/list 分两页返回（一条在 cwd 下、
+              一条在 roots 之外），session/load 先重放一段历史（user / agent / 工具）再回应
 """
 
 import json
@@ -63,12 +67,28 @@ def prompt_id(request):
     return request["id"]
 
 
+def prompt_summary(request):
+    """把 prompt 的每个内容块压成一行摘要：`text:...` / `image:<mime>:<base64 长度>`。"""
+    parts = []
+    for part in request.get("params", {}).get("prompt") or []:
+        if part.get("type") == "image":
+            parts.append("image:%s:%d" % (part.get("mimeType"), len(part.get("data") or "")))
+        else:
+            parts.append("text:" + (part.get("text") or ""))
+    chunk("agent_message_chunk", " | ".join(parts))
+    send({"jsonrpc": "2.0", "id": prompt_id(request), "result": {"stopReason": "end_turn"}})
+
+
 def handle_prompt(request):
     """按模式模拟一轮 prompt。"""
     if MODE == "crash":
         sys.stderr.write("boom: 磁盘炸了\n")
         sys.stderr.flush()
         sys.exit(3)
+
+    if MODE in ("images", "plain"):
+        prompt_summary(request)
+        return
 
     if MODE == "slow":
         time.sleep(0.4)
@@ -255,12 +275,34 @@ def main():
                     "id": msg["id"],
                     "result": {
                         "protocolVersion": 1,
-                        "agentCapabilities": {"loadSession": MODE == "load"},
+                        "agentCapabilities": {
+                            "loadSession": MODE in ("load", "sessions"),
+                            "sessionCapabilities": {"list": {}} if MODE == "sessions" else {},
+                            "promptCapabilities": {"image": MODE == "images"},
+                        },
                         "agentInfo": {"name": "fake", "version": "0.0.1"},
                     },
                 }
             )
+        elif method == "session/list":
+            # 第一页：本目录下的会话；第二页：roots 之外的会话（daemon 应该滤掉）
+            if (msg.get("params") or {}).get("cursor") is None:
+                result = {
+                    "sessions": [
+                        {"sessionId": "old1", "cwd": os.getcwd(), "title": "旧会话",
+                         "updatedAt": "2026-11-20T08:00:00Z"},
+                    ],
+                    "nextCursor": "p2",
+                }
+            else:
+                result = {"sessions": [{"sessionId": "far", "cwd": "/definitely/outside/roots"}]}
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": result})
         elif method == "session/load":
+            if MODE == "sessions":
+                # ACP：回应 session/load 之前把历史整段重放
+                chunk("user_message_chunk", "之前的问题")
+                chunk("agent_message_chunk", "之前的回答")
+                tool_call("c1", "读文件", "completed")
             send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": SESSION}})
         elif method == "session/new":
             send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": SESSION}})

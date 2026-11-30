@@ -285,6 +285,7 @@ pub async fn probe_one(spec: &AgentSpec) -> AgentProbe {
             icon: spec.icon.clone(),
             ready: false,
             note: Some(note),
+            sessions: false,
         },
         load_session: false,
     };
@@ -313,23 +314,32 @@ pub async fn probe_one(spec: &AgentSpec) -> AgentProbe {
     let run_spec = AgentSpec { command, env, ..spec.clone() };
 
     match probe_initialize(&run_spec).await {
-        Ok((version, load_session)) => AgentProbe {
+        Ok(caps) => AgentProbe {
             info: AgentInfo {
                 id: spec.id.clone(),
                 name: spec.name.clone(),
-                version: version.or_else(|| spec.version.clone()),
+                version: caps.version.or_else(|| spec.version.clone()),
                 icon: spec.icon.clone(),
                 ready: true,
                 note: None,
+                // 接入已有会话要先列出来再 load，两个能力缺一不可（§7.8）
+                sessions: caps.load_session && caps.list_sessions,
             },
-            load_session,
+            load_session: caps.load_session,
         },
         Err(e) => unavailable(format!("{e:#}")),
     }
 }
 
-/// 启动一次 agent，发 `initialize`，拿版本号和 `loadSession` 能力。
-async fn probe_initialize(spec: &AgentSpec) -> Result<(Option<String>, bool)> {
+/// `initialize` 里 daemon 关心的那几项。
+struct Caps {
+    version: Option<String>,
+    load_session: bool,
+    list_sessions: bool,
+}
+
+/// 启动一次 agent，发 `initialize`，拿版本号、`loadSession` 与 `sessionCapabilities.list` 能力。
+async fn probe_initialize(spec: &AgentSpec) -> Result<Caps> {
     let mut child = AcpChild::spawn(spec, &home_dir()).await?;
     child.request(1, "initialize", acp::initialize_params()).await?;
     let result = child.await_response(1, PROBE_TIMEOUT).await?;
@@ -345,7 +355,11 @@ async fn probe_initialize(spec: &AgentSpec) -> Result<(Option<String>, bool)> {
         .and_then(|c| c.get("loadSession"))
         .and_then(|b| b.as_bool())
         .unwrap_or(false);
-    Ok((version, load_session))
+    // ACP：`sessionCapabilities.list` 存在（通常是 `{}`）即支持 `session/list`
+    let list_sessions = result
+        .pointer("/agentCapabilities/sessionCapabilities/list")
+        .is_some_and(|v| !v.is_null());
+    Ok(Caps { version, load_session, list_sessions })
 }
 
 /// 并发探测全部候选，返回顺序与 `specs` 一致。

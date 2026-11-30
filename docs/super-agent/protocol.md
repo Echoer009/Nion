@@ -244,11 +244,17 @@ relay → 客户端：
 | `device.refresh` | — | 重发 `device.info`，并为每个已知 Worker 发一次 `worker.state` |
 | `device.detect` | — | 重新识别 agent（§8），完成后发 `device.info` |
 | `worker.spawn` | `worker, agent, cwd, title, prompt` | `worker` 由手机生成（`w_<uuid 去横线>`）；`agent` 是 `device.info.agents[].id` |
-| `worker.send` | `worker, text` | 正在跑一轮时排队，本轮结束后发出 |
+| `worker.send` | `worker, text, images[]?` | 正在跑一轮时排队，本轮结束后发出。`images` 是图片引用（§7.7），不带就是纯文字 |
+| `worker.blob` | `worker, blob, seq, total, mime, data` | 图片分片（§7.7），必须在引用它的 `worker.send` 之前发出 |
 | `worker.decide` | `worker, request_id, option_id` | 回答一次权限请求 |
 | `worker.answer` | `worker, request_id, answers` | 回答一次提问。`answers=null` 表示拒绝回答 |
 | `worker.cancel` | `worker` | 取消当前这一轮（ACP `session/cancel`） |
 | `worker.stop` | `worker` | 结束 Worker，状态变 `stopped` |
+| `worker.attach` | `worker, agent, session_id, cwd, title` | 把本机 agent 已有的会话挂成 Worker（§7.8）；`worker` 由手机生成 |
+| `session.list` | `req, agent, cwd?` | 列这个 agent 在本机已有的会话（§7.8） |
+| `schedule.set` | `req, schedule` | 新建或整体替换一条定时任务（§7.9） |
+| `schedule.delete` | `req, id` | 删一条定时任务 |
+| `schedule.run` | `req, id` | 立刻跑一次（不改下次触发时间） |
 | `fs.list` | `req, path` | 列目录（§7.4） |
 | `fs.read` | `req, path, offset, limit` | 读文件一段（§7.4） |
 | `fs.write` | `req, path, data, append` | 写文件一段（§7.4） |
@@ -263,9 +269,9 @@ relay → 客户端：
 
 | type | 字段 | 说明 |
 |---|---|---|
-| `device.info` | `name, os, arch, hostname, daemon_version, home, roots[], tags[], agents[], policy, agent_overrides[]` | 配对成功、每次连上 relay、收到 `device.refresh` / `device.detect` / `mesh.policy.set` / `device.config.set` 后发 |
+| `device.info` | `name, os, arch, hostname, daemon_version, home, roots[], tags[], agents[], policy, agent_overrides[], image_input` | 配对成功、每次连上 relay、收到 `device.refresh` / `device.detect` / `mesh.policy.set` / `device.config.set` 后发 |
 | `worker.state` | `worker, state, agent, cwd, title, session_id?, detail?, summary?, at` | 同 v1 |
-| `worker.event` | `worker, n, block, kind, op, text?, title?, status?, entries?, at` | 同 v1（§9） |
+| `worker.event` | `worker, n, block, kind, op, text?, title?, status?, entries?, images[]?, at` | 同 v1（§9）；`images` 只有 user 块带（§7.7） |
 | `worker.permission` | `worker, request_id, title, detail?, options[], at` | 同 v1 |
 | `worker.permission_resolved` | `worker, request_id, option_id?` | 同 v1 |
 | `worker.ask` | `worker, request_id, questions[], at` | agent 向用户提问（§8.3），Worker 状态同时变 `waiting` |
@@ -277,12 +283,18 @@ relay → 客户端：
 | `op.error` | `req, code, message` | §7.4 的任一请求失败 |
 | `mesh.approval` | `approval, from, via, op, at` | 别的设备请求在本机写文件 / 执行命令 / 开 Worker，等手机审批（§7.6） |
 | `settings.request` | `req, action, id?, value?, reason?, via` | 本机 agent 经 MCP 查看或修改设置（§7.6） |
+| `session.list_result` | `req, agent, sessions[]` | §7.8 |
+| `schedule.list` | `req?, schedules[]` | 全部定时任务（§7.9）。回答 `schedule.*` 请求时带 `req`；连上 relay、`device.refresh`、每次触发后不带 |
 
 `worker.state` 可带 `origin: {"device":"d_…","worker":"w_…"}`：这个 Worker 是别的设备上那个 Worker 经 `agent.ask` 开的（§7.6）；手机据此标注来源。
+`worker.state` 可带 `schedule: "s_…"`：这个 Worker 是那条定时任务开的（§7.9）。
 
-`agents[]` 元素：`{"id","name","version":str|null,"icon":url|null,"ready":true,"note":null|"…"}`。
+`agents[]` 元素：`{"id","name","version":str|null,"icon":url|null,"ready":true,"note":null|"…","sessions":bool}`。
+`sessions=true` 表示这个 agent 在 `initialize` 里同时声明了 `loadSession` 和 `sessionCapabilities.list`，手机才对它显示「接入已有会话」；旧 daemon 不带，按 `false` 处理。
 `ready=false` 时 `note` 写原因；手机只允许对 `ready=true` 的 agent spawn。
 `os`：`macos` / `windows` / `linux`。`state`：`starting` / `running` / `waiting` / `idle` / `stopped` / `failed`（含义同 v1）。
+
+`image_input`：这台 daemon 收不收 `worker.blob` / `worker.send.images`（§7.7）。旧 daemon 不带这个字段，手机按 `false` 处理并禁用输入框的回形针。
 
 ### 7.3 提问（与伙伴 `ask_user` 同形）
 
@@ -381,6 +393,82 @@ payload = {"v":1,"user":"u_…","user_sign_pub":"…","issued_at":<ms>,
 
 **设置** `settings.request {req, action, id?, value?, reason?, via}`（设备 → user）：设备上的 agent 经 MCP `nion_settings` 查看或修改设置，`action` 取 `list` / `get` / `set`。手机按伙伴 `settings` 工具同一套注册表和确认规则执行，但只认 `device.` 开头的设置项（其余 → 结果里 `error`）；确认卡片的发起方写「<设备名> 上的 <agent>」，会话级放行按 `(设备, via.worker)`。回 `settings.result {req, result}`，`result` 即伙伴 `settings` 工具返回的 JSON 对象原样。发起方等 10 分钟。
 
+### 7.7 图片
+
+手机的输入框可以带图片发给 Worker（一条消息最多 4 张）。图片**不走** `worker.send` 的正文，而是先按帧上限切片，再由 `worker.send` 引用。
+
+**手机侧**：相册选的图先压成 JPEG（长边 ≤ 2560，质量 ≈ 85，压完仍 > 2 MiB 就降质量再缩尺寸；HEIC / PNG / WebP 都转 JPEG，GIF 不支持）。每张图分配一个 blob id `b_<uuid 去横线>`，按 384 KiB 切片：
+
+```json
+{"type":"worker.blob","worker":"w_…","blob":"b_…","seq":0,"total":3,"mime":"image/jpeg","data":"<标准 base64，带 padding>"}
+{"type":"worker.send","worker":"w_…","text":"看看这张","images":[{"blob":"b_…","mime":"image/jpeg"}]}
+```
+
+- `data` 解码后 ≤ 512 KiB；手机按 384 KiB 切，base64 后加 AAD 加 JSON 信封仍远低于 relay 单帧 1 MiB。
+- 分片必须在引用它的 `worker.send` **之前**发出（同一发件箱、按发送 id 递增；relay 对同一发送方按接受顺序投给接收方）。
+- 纯图消息 `text` 为空字符串；`images` 为空时手机不带这个键，帧与纯文字消息一字不差。
+- 图片存在手机 `cacheDir/agent-images/<blob>.jpg`，轨迹里只留 blob id，不把 base64 塞进要反复同步的 `worker.event`。
+
+**设备侧**：
+
+1. 按 `blob` 收片：同一片重复到达只认第一份（幂等），乱序按 `seq` 排；收齐才能用。没被引用的分片 10 分钟后丢弃，内存总量超上限先丢最旧的。
+2. 收到 `worker.send` 时按 blob id 取图，最多等 2 秒兜底乱序；分片实在没收齐就只发文字（文字不能因为图片丢了而丢）。
+3. 看该 Worker 的 agent 在 ACP `initialize` 返回的 `agentCapabilities.promptCapabilities.image`：
+   - `true`：`session/prompt` 的 `prompt` 数组在文字块之后追加 `{"type":"image","mimeType":"image/jpeg","data":"<标准 base64>"}`。图片给 agent 看，不落盘。
+   - 其他（`false` / 没这个字段 / 还没 initialize）：把图写到 `std::env::temp_dir()/nion-daemon-images/<worker>/image-<n>.<ext>`（Windows 也是同一个 API，路径是绝对路径），并在文字前面追加一行「用户发了图片：<绝对路径>」；多张图多行。没有文字时 prompt 就是这些说明行。
+4. `worker.event` 的 user 块带上 `images` 引用（`[{"blob","mime"}]`），**不回传字节**；手机按 blob id 找回自己发的那张图显示在气泡里（别的手机发的图本机没有，显示占位）。
+
+**兼容**：`Msg` 的反序列化不拒未知字段，旧 daemon 收到带 `images` 的 `worker.send` 会忽略图片、文字照常送出；旧 daemon 收到未知的 `worker.blob` 类型直接丢弃（协议 §7「未知 type 必须忽略」）。旧 daemon 的 `device.info` 没有 `image_input`，手机按 `false` 处理，禁用回形针并提示升级。
+
+### 7.8 接入本机已有会话
+
+用户在电脑上用终端 / IDE 跟 agent 聊过的会话，可以挂到手机上接着聊。前提是 agent 的 `sessions=true`（§7.2）。
+
+**列会话** `session.list {req, agent, cwd?}` → `session.list_result {req, agent, sessions:[…]}` 或 `op.error {req, …}`：
+
+- `agent` 不认识或 `sessions=false` → `op.error bad_request`。`cwd` 给了就必须过 §7.4 的 roots 检查（不看 `scope`，Worker 的 cwd 一律只认 roots），否则 `op.error out_of_scope`，并作为 ACP `session/list` 的 `cwd` 过滤条件；不给就不过滤。
+- daemon 临时拉起 agent（cwd 用请求的 `cwd`，没给用 home）→ `initialize` → `session/list`，按 `nextCursor` 翻页，最多 10 页、200 条，然后杀掉进程。整个过程超过 30 秒 → `op.error io`。
+- 只返回 `cwd` 在某个 root 之下的会话（挂不上的不给手机看），按 `updated_at` 倒序。
+- 元素：`{"session_id","cwd","title":str|null,"updated_at":Unix 毫秒|null,"worker":"w_…"|null}`。`worker` 非空表示这个会话已经挂成了本机的那个 Worker（状态不是 `stopped` / `failed`），手机直接跳过去，不再重复挂。
+
+**挂会话** `worker.attach {worker, agent, session_id, cwd, title}`：
+
+- 幂等（同 `worker` 重投忽略）。`agent` 不认识 / `sessions=false`、`cwd` 不在 roots 之下、同一 `session_id` 已经挂在另一个活着的 Worker 上 → 直接 `worker.state failed`，`detail` 说明原因。
+- 否则新建 Worker（`starting`）→ 拉起 agent → `initialize` → `session/load {sessionId, cwd, mcpServers}`。ACP 规定 agent 在回 `session/load` 之前用 `session/update` 把历史整段重放一遍：daemon 把重放的 `user_message_chunk` 记成 `user` 块，其余（回复、思考、工具、计划）和正常一轮同样转成 `worker.event`，手机就看到了完整历史。
+- load 成功后补一个 system 块「已接入电脑上的会话」，状态 `idle`；之后和普通 Worker 完全一样。load 失败 → `failed`，`detail` 带 agent 的报错。
+- daemon 重启后的恢复（§8.2）**不重放**历史：手机已经有了，重放只会重复。
+- 同一个会话如果还在电脑的终端里开着，两边同时写由 agent 自己处理，daemon 不加锁；手机挂之前提示用户先关掉电脑上那个。
+
+### 7.9 定时任务
+
+定时任务存在 daemon 的库里、由 daemon 到点触发：手机关机、断网都照常跑，只要电脑开着。
+
+`schedule` 对象（手机 → 设备）：
+
+```json
+{"id":"s_…","title":"晨报","agent":"claude-acp","cwd":"/Users/me/work","prompt":"总结昨天的提交",
+ "trigger":{"kind":"cron","expr":"0 9 * * 1-5"},"enabled":true,"worker":null}
+```
+
+- `id` 由手机生成（`s_<uuid 去横线>`）；`schedule.set` 同 `id` 整体替换。
+- `trigger` 按 `kind` 区分（以后的事件触发会是新的 `kind`，旧端不认识的整条跳过）：
+  - `{"kind":"cron","expr":"…"}`：5 段标准 cron（分 时 日 月 周，周 0 或 7 都是周日，支持 `*`、`,`、`-`、`/`），按**电脑的本地时区**。
+  - `{"kind":"at","ms":…}`：一次性触发的 Unix 毫秒。
+- `worker=null`：每次触发开一个新 Worker，`title` 是「<任务标题> · MM-dd HH:mm」，`worker.state` 带 `schedule`。`worker` 非空：每次往那个 Worker `worker.send` 这条 `prompt`（正在跑一轮就排队）；那个 Worker 已经 `stopped` / `failed` / 不存在 → 这次不跑，记 `last_error`。
+- `enabled=false`：保留但不触发。
+
+`schedule.list.schedules[]` 元素（设备 → 手机）= 上面的对象 + `{"next_run":ms|null,"last_run":ms|null,"last_worker":"w_…"|null,"last_error":str|null}`，按 `id` 排序。
+
+**请求与结果**：`schedule.set` / `schedule.delete` / `schedule.run` 成功回 `schedule.list {req, schedules}`，失败回 `op.error {req, code, message}`：
+- `bad_request`：cron 解析不了、`at` 的时刻已经过去、`agent` 不认识、`id` 不存在（delete / run）。
+- `out_of_scope`：`cwd` 不在 roots 之下（同 §7.8）。
+
+**触发规则**：
+- daemon 每次算出 `next_run` 存库；到点（或 daemon 启动 / 电脑醒来时发现已经过点）就跑一次，错过的多次只补跑一次，然后从当前时间往后算下一次。
+- `kind:"at"` 跑过一次后 `enabled=false`、`next_run=null`。
+- 失败（agent 不可用、Worker 起不来）记进 `last_error`，下次照常触发；成功清掉 `last_error`。
+- 每次触发后发一次不带 `req` 的 `schedule.list`。
+
 ## 8 daemon 的 ACP 行为
 
 ### 8.1 agent 识别
@@ -459,7 +547,7 @@ daemon 给它启动的每个 Worker 挂一个 stdio MCP 服务器，agent 由此
 
 | kind | block | op | 字段 |
 |---|---|---|---|
-| `user` | `u<k>` | `set` | `text` |
+| `user` | `u<k>` | `set` | `text, images[]?`（图片引用见 §7.7） |
 | `agent` | `a<k>` | `append` | `text` |
 | `thought` | `r<k>` | `append` | `text` |
 | `tool` | `t_<toolCallId>` | `set` | `title, status`（`pending`/`in_progress`/`completed`/`failed`） |
@@ -483,7 +571,19 @@ payload   = {"v":1,"jti":"…","provider":"email"|"discord","subject":"…","dis
 - 有效期 10 分钟；relay 记录已兑换的 jti（至少保留到 exp 之后）。
 - relay 只配 nion-auth 的公钥（`NION_RELAY_AUTH_PUBKEY`，b64），不接 Discord、不发邮件。
 
-## 11 测试向量
+## 11 电脑端自动更新
+
+daemon 自己从 echonion 拉新版本，不经过手机。
+
+- 清单：`https://echonion.org/pc/files/manifest.json`，签名：同目录 `manifest.json.sig`（对 `manifest.json` 原始字节的 Ed25519 签名，标准 base64）。公钥编译进 daemon（`update.rs` 的 `RELEASE_PUB`），私钥只在发布者的电脑上（`~/.nion-release/daemon-sign.key`），由 `agent/auth/deploy/publish-daemon.sh` 签名后上传。
+- 清单格式：`{"assets":{"nion-daemon-macos-arm64":{"version":"0.2.0","sha256":"<hex>"},…}}`。每个平台一项，名字同安装脚本（`nion-daemon-{macos-arm64,macos-x64,linux-x64,linux-arm64,windows-x64.exe}`）；只发布了部分平台时，其余平台的项保持原样。
+- 节奏：daemon 启动 2 分钟后查一次，之后每 6 小时一次。签名不对、没有本平台的项、版本不比自己新（按 `X.Y.Z` 逐段数字比较）→ 什么都不做。
+- 有新版：下载本平台二进制 → 核对 sha256 → 写到可执行文件旁边的临时名 → 改名替换自己。替换时机等到没有 `starting` / `running` / `waiting` 的 Worker（每 5 分钟再看一次），不打断正在跑的一轮。
+- 重启：macOS（launchd `KeepAlive.SuccessfulExit=false`）和 Linux（systemd `Restart=on-failure`）退出码 75 交给服务管理器拉起新版本；Windows 没有服务管理器，先拉起新的 `nion-daemon run` 再退出（新进程连上 relay 会把旧连接顶掉，§6.4）。
+- 重启后 Worker 的恢复同 §8.2：支持 `loadSession` 的下次发言时恢复，不支持的变 `failed`。
+- `config.toml` 写 `auto_update = false` 关掉。
+
+## 12 测试向量
 
 `docs/super-agent/test-vectors.json`，所有种子为 32 字节 hex，Rust（`cargo test -p nion-agent-protocol`）和 Kotlin（`AgentCryptoTest`）都必须逐项通过：
 

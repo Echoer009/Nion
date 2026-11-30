@@ -444,6 +444,7 @@ mod tests {
             roots: vec![dir.to_string_lossy().into_owned()],
             tags: vec!["NDK".into()],
             agents: Vec::new(),
+            auto_update: false,
         };
         let (wake_tx, wake_rx) = mpsc::unbounded_channel();
         let ctx = Arc::new(Ctx::new(cfg, store.clone(), Arc::new(device.clone()), wake_tx));
@@ -458,6 +459,7 @@ mod tests {
                 icon: None,
                 ready: true,
                 note: None,
+                sessions: false,
             },
             load_session: false,
         });

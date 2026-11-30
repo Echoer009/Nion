@@ -483,6 +483,7 @@ mod tests {
             roots,
             tags: Vec::new(),
             agents: Vec::new(),
+            auto_update: false,
         };
         let store = Arc::new(Store::open(&dir.join("daemon.db")).unwrap());
         store

@@ -8,9 +8,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use nion_agent_protocol::{
-    now_ms, AskAnswer, AskQuestion, BlockOp, EventKind, Msg, PermissionOption, PlanEntry, WorkerState,
+    now_ms, AskAnswer, AskQuestion, BlockOp, EventKind, ImageRef, Msg, PermissionOption, PlanEntry, WorkerState,
     ASK_TEXT_MAX,
 };
 use serde_json::{json, Value};
@@ -30,12 +32,40 @@ const FLUSH_BYTES: usize = 4096;
 const SUMMARY_CHARS: usize = 600;
 /// initialize / session-new / session-load 的超时。
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// 接入已有会话时，agent 重放历史两条通知之间最多等这么久。
+const REPLAY_IDLE: Duration = Duration::from_secs(60);
+
+/// 一张随 prompt 发出去的图片（手机已压成 JPEG 的原始字节，协议 §7.7）。
+#[derive(Clone)]
+pub struct ImageData {
+    /// 手机生成的 blob id；回显 user 块时原样带回，手机据此找回本地文件
+    pub blob: String,
+    pub mime: String,
+    pub data: Vec<u8>,
+}
+
+impl ImageData {
+    /// ACP `session/prompt` 里的图片块（agent 声明 `promptCapabilities.image` 时用）。
+    fn acp_block(&self) -> Value {
+        json!({"type": "image", "mimeType": self.mime, "data": STANDARD.encode(&self.data)})
+    }
+
+    /// 落盘时用的扩展名（手机统一转成 JPEG，其余按 mime 兜底）。
+    fn ext(&self) -> &'static str {
+        match self.mime.as_str() {
+            "image/png" => "png",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            _ => "jpg",
+        }
+    }
+}
 
 /// 手机发来的 Worker 指令。
 #[derive(Clone)]
 pub enum WorkerCmd {
-    /// 发一句话；正在跑一轮时排队。
-    Send(String),
+    /// 发一句话（可以只发图，文字为空）；正在跑一轮时排队。
+    Send { text: String, images: Vec<ImageData> },
     /// `agent.ask` 要的一轮：这一轮结束把输出回给这个 `req` 的发起方。
     Ask { req: String, text: String },
     /// 回答一次权限请求。
@@ -46,6 +76,8 @@ pub enum WorkerCmd {
     Cancel,
     /// 结束 Worker（杀进程树）。
     Stop,
+    /// 刚经 `worker.attach` 挂上：立刻拉起 agent、`session/load` 并重放历史，然后 idle（§7.8）。
+    Attach,
 }
 
 /// 流式碎片的合并缓冲。
@@ -111,14 +143,22 @@ pub struct Worker {
     turn_ask: Option<String>,
     /// 和 `row.queue` 对齐的排队标记：哪一条排队消息是 `agent.ask` 的。
     queued_asks: VecDeque<Option<String>>,
+    /// 和 `row.queue` 对齐的排队图片（协议 §7.7）；重启后队列里的图片丢失，文字照常发。
+    queued_images: VecDeque<Vec<ImageData>>,
+    /// 这个 agent 支持不支持图片 prompt（ACP initialize 的 `promptCapabilities.image`）；
+    /// `None` 表示还没 initialize 过。
+    image_capable: Option<bool>,
+    /// 正在 `session/load` 里收 agent 重放的历史（只有接入已有会话时才重放，§7.8）。
+    replaying: bool,
 }
 
 impl Worker {
     /// 从持久化行恢复/新建一个 Worker。
     pub fn new(ctx: Arc<Ctx>, row: WorkerRow, spec: AgentSpec, load_session_cap: bool) -> Self {
         let state = row.state;
-        // 上次留下的排队消息没有 `agent.ask` 标记（请求只活在发起方的内存里）。
+        // 上次留下的排队消息没有 `agent.ask` 标记（请求只活在发起方的内存里），图片只剩文字。
         let queued_asks = row.queue.iter().map(|_| None).collect();
+        let queued_images = row.queue.iter().map(|_| Vec::new()).collect();
         Self {
             ctx,
             row,
@@ -138,6 +178,9 @@ impl Worker {
             tool_titles: HashMap::new(),
             turn_ask: None,
             queued_asks,
+            queued_images,
+            image_capable: None,
+            replaying: false,
         }
     }
 
@@ -175,8 +218,8 @@ impl Worker {
     /// 处理一条指令；返回 false 表示主循环该退出了。
     async fn handle_cmd(&mut self, cmd: WorkerCmd) -> bool {
         match cmd {
-            WorkerCmd::Send(text) => self.on_send(text, None).await,
-            WorkerCmd::Ask { req, text } => self.on_send(text, Some(req)).await,
+            WorkerCmd::Send { text, images } => self.on_send(text, images, None).await,
+            WorkerCmd::Ask { req, text } => self.on_send(text, Vec::new(), Some(req)).await,
             WorkerCmd::Decide { request_id, option_id } => {
                 self.on_decide(&request_id, &option_id).await
             }
@@ -186,12 +229,20 @@ impl Worker {
                 self.on_stop().await;
                 return false;
             }
+            WorkerCmd::Attach => match self.ensure_ready().await {
+                // 历史已经重放完：停在 idle 等手机发言，summary 是历史里最后一条回复
+                Ok(()) => {
+                    let summary = self.summary();
+                    self.emit_state(WorkerState::Idle, None, summary);
+                }
+                Err(e) => self.fail(format!("{e:#}")),
+            },
         }
         true
     }
 
-    /// `worker.send` / `agent.ask`：空闲就开一轮，跑着就排队（`ask_req` 跟着那一条排队消息走）。
-    async fn on_send(&mut self, text: String, ask_req: Option<String>) {
+    /// `worker.send` / `agent.ask`：空闲就开一轮，跑着就排队（`ask_req` / 图片跟着那一条排队消息走）。
+    async fn on_send(&mut self, text: String, images: Vec<ImageData>, ask_req: Option<String>) {
         if let Some(detail) = self.fail_detail.clone() {
             self.emit_state(WorkerState::Failed, Some(detail), None);
             // 已经失败的 Worker 不会再跑这一轮：等着的 `agent.ask` 立刻回失败，别让它干等。
@@ -201,38 +252,89 @@ impl Worker {
         if self.running {
             self.row.queue.push(text);
             self.queued_asks.push_back(ask_req);
+            self.queued_images.push_back(images);
             self.persist();
             return;
         }
-        if let Err(e) = self.begin_turn(text, ask_req).await {
+        if let Err(e) = self.begin_turn(text, images, ask_req).await {
             self.fail(format!("{e:#}"));
         }
     }
 
     /// 开始一轮：确保 agent 就绪 → 记 user 块 → 发 `session/prompt`。
-    async fn begin_turn(&mut self, text: String, ask_req: Option<String>) -> Result<()> {
+    async fn begin_turn(&mut self, text: String, images: Vec<ImageData>, ask_req: Option<String>) -> Result<()> {
         self.turn_ask = ask_req;
         self.ensure_ready().await?;
         self.flush_buf();
         self.open_block = None;
-        let block = self.new_block("u");
-        self.event(EventKind::User, block, BlockOp::Set, Some(text.clone()), None, None, None);
+        // user 块回显图片引用（不回传字节）：手机用 blob id 找回自己发的那张
+        let refs: Vec<ImageRef> =
+            images.iter().map(|i| ImageRef { blob: i.blob.clone(), mime: i.mime.clone() }).collect();
+        self.user_event(text.clone(), refs);
         self.running = true;
         // summary 只取这一轮最后的 agent 文本。
         self.last_agent.clear();
         self.emit_state(WorkerState::Running, None, None);
 
+        let prompt = self.prompt_parts(text, images).await?;
         let id = self.next_req_id();
         let session = self.row.session_id.clone().ok_or_else(|| anyhow!("会话未建立"))?;
         let conn = self.conn.as_mut().ok_or_else(|| anyhow!("agent 进程未启动"))?;
-        conn.request(
-            id,
-            "session/prompt",
-            json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]}),
-        )
-        .await?;
+        conn.request(id, "session/prompt", json!({"sessionId": session, "prompt": prompt})).await?;
         self.inflight.insert(id, Inflight::Prompt);
         Ok(())
+    }
+
+    /// 组装这一轮的 `prompt` 块数组。
+    ///
+    /// agent 在 `initialize` 里声明了 `agentCapabilities.promptCapabilities.image` 就直接塞
+    /// `{type:"image", mimeType, data}`；不支持的 agent 拿不到图，把图片落到本机临时目录，
+    /// 在文字前面补一句「用户发了图片：<绝对路径>」，由 agent 自己按路径读（协议 §7.7）。
+    async fn prompt_parts(&self, text: String, images: Vec<ImageData>) -> Result<Value> {
+        if images.is_empty() {
+            return Ok(json!([{"type": "text", "text": text}]));
+        }
+        if self.image_capable == Some(true) {
+            let mut parts = vec![json!({"type": "text", "text": text})];
+            parts.extend(images.iter().map(ImageData::acp_block));
+            return Ok(json!(parts));
+        }
+        let dir = std::env::temp_dir().join("nion-daemon-images").join(&self.row.id);
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .with_context(|| format!("建图片临时目录失败：{}", dir.display()))?;
+        let mut notice = String::new();
+        for (index, image) in images.iter().enumerate() {
+            let path = dir.join(format!("image-{}.{}", index + 1, image.ext()));
+            tokio::fs::write(&path, &image.data)
+                .await
+                .with_context(|| format!("写图片失败：{}", path.display()))?;
+            notice.push_str(&format!("用户发了图片：{}\n", path.display()));
+        }
+        if !text.is_empty() {
+            notice.push('\n');
+            notice.push_str(&text);
+        }
+        Ok(json!([{"type": "text", "text": notice}]))
+    }
+
+    /// 发一条 user 块（可带图片引用）。
+    fn user_event(&mut self, text: String, images: Vec<ImageRef>) {
+        let block = self.new_block("u");
+        let n = self.ctx.store.next_event_n(&self.row.id).expect("事件序号必须可持久化");
+        self.ctx.emit(&Msg::WorkerEvent {
+            worker: self.row.id.clone(),
+            n,
+            block,
+            kind: EventKind::User,
+            op: BlockOp::Set,
+            text: Some(text),
+            title: None,
+            status: None,
+            entries: None,
+            images,
+            at: now_ms(),
+        });
     }
 
     /// 确保 agent 进程与会话就绪：拉起进程 → initialize →（恢复会话 / 新建会话）。
@@ -246,7 +348,13 @@ impl Worker {
 
         let id = self.next_req_id();
         conn.request(id, "initialize", crate::acp::initialize_params()).await?;
-        conn.await_response(id, REQUEST_TIMEOUT).await?;
+        let init = conn.await_response(id, REQUEST_TIMEOUT).await?;
+        // 只有声明了图片 prompt 能力的 agent 才塞 image 块，其余走临时文件（协议 §7.7）
+        self.image_capable = Some(
+            init.pointer("/agentCapabilities/promptCapabilities/image")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        );
         self.conn = Some(conn);
 
         if let Some(session) = self.row.session_id.clone() {
@@ -262,19 +370,20 @@ impl Worker {
                 json!({"sessionId": session, "cwd": cwd, "mcpServers": servers}),
             )
             .await?;
-            conn.await_response(id, REQUEST_TIMEOUT).await?;
+            let text = if self.row.replay {
+                self.await_replay(id).await?;
+                self.row.replay = false;
+                "已接入电脑上的会话"
+            } else {
+                // daemon 重启后的恢复：手机已经有历史，重放的通知直接丢掉（await_response 只等响应）
+                let conn = self.conn.as_mut().expect("刚放进连接");
+                conn.await_response(id, REQUEST_TIMEOUT).await?;
+                "已恢复上次的会话"
+            };
             self.row.needs_reload = false;
             self.persist();
             let block = self.new_block("s");
-            self.event(
-                EventKind::System,
-                block,
-                BlockOp::Set,
-                Some("已恢复上次的会话".to_string()),
-                None,
-                None,
-                None,
-            );
+            self.event(EventKind::System, block, BlockOp::Set, Some(text.to_string()), None, None, None);
         } else {
             let id = self.next_req_id();
             let servers = self.mcp_servers();
@@ -290,6 +399,42 @@ impl Worker {
             self.persist();
         }
         Ok(())
+    }
+
+    /// 等 `session/load` 的响应，期间把 agent 重放的历史（`session/update`）转成块事件（§7.8）。
+    ///
+    /// 历史可能很长，不用 `REQUEST_TIMEOUT`：只要 agent 还在吐通知就接着等，两次之间超过
+    /// [`REPLAY_IDLE`] 才算卡住。
+    async fn await_replay(&mut self, id: u64) -> Result<()> {
+        self.replaying = true;
+        let result = loop {
+            let conn = self.conn.as_mut().ok_or_else(|| anyhow!("agent 进程未启动"))?;
+            let msg = match tokio::time::timeout(REPLAY_IDLE, conn.next_message()).await {
+                Ok(Some(msg)) => msg,
+                Ok(None) => break Err(anyhow!("agent 进程已退出")),
+                Err(_) => break Err(anyhow!("等待 agent 重放会话超时（{} 秒没有输出）", REPLAY_IDLE.as_secs())),
+            };
+            if msg.is_response() {
+                if msg.numeric_id() == Some(id) {
+                    break match msg.error {
+                        Some(err) => Err(anyhow!("agent 返回错误：{err}")),
+                        None => Ok(()),
+                    };
+                }
+                continue;
+            }
+            if msg.method.as_deref() == Some("session/update") {
+                self.on_update(msg.params);
+            } else if let Some(req_id) = msg.id {
+                // 重放期间不该有权限请求 / 提问，一律回不支持，别让 agent 卡住
+                let conn = self.conn.as_mut().expect("上面刚用过连接");
+                conn.respond_error(&req_id, -32601, "nion-daemon 不提供该能力").await?;
+            }
+        };
+        self.replaying = false;
+        // 历史最后一块收口：之后手机发的第一句另开新块
+        self.close_text_block();
+        result
     }
 
     /// `session/new` / `session/load` 的 `mcpServers`：挂上本机桥，agent 由此拿到 `nion_*` 工具（§8.4）。
@@ -457,8 +602,8 @@ impl Worker {
         if let Some(req) = self.turn_ask.take() {
             self.ctx.report_ask(&self.row.id, &req, WorkerState::Idle, text);
         }
-        if let Some((next, ask_req)) = self.take_queued() {
-            if let Err(e) = self.begin_turn(next, ask_req).await {
+        if let Some((next, images, ask_req)) = self.take_queued() {
+            if let Err(e) = self.begin_turn(next, images, ask_req).await {
                 self.fail(format!("{e:#}"));
             }
         }
@@ -484,6 +629,12 @@ impl Worker {
             }
             "tool_call" | "tool_call_update" => self.on_tool(update),
             "plan" => self.on_plan(update),
+            // 用户的话只在重放历史时要（正常一轮里 user 块由 daemon 自己记，agent 回显的会重复）
+            "user_message_chunk" if self.replaying => {
+                if let Some(text) = content_text(update.get("content")) {
+                    self.push_chunk(EventKind::User, message_id, text);
+                }
+            }
             // user_message_chunk / available_commands_update 等：手机端已有或不需要。
             _ => {}
         }
@@ -669,7 +820,11 @@ impl Worker {
                 return block.clone();
             }
         }
-        let block = self.new_block(if kind == EventKind::Thought { "r" } else { "a" });
+        let block = self.new_block(match kind {
+            EventKind::Thought => "r",
+            EventKind::User => "u",
+            _ => "a",
+        });
         if kind == EventKind::Agent {
             self.last_agent.clear();
         }
@@ -748,17 +903,20 @@ impl Worker {
         if let Some(mut conn) = self.conn.take() {
             conn.kill();
         }
+        // 进程没了，下一次 initialize 要重新问图片能力
+        self.image_capable = None;
     }
 
-    /// 从队列取下一条待发消息，连同它的 `agent.ask` 标记。
-    fn take_queued(&mut self) -> Option<(String, Option<String>)> {
+    /// 从队列取下一条待发消息，连同它的图片与 `agent.ask` 标记。
+    fn take_queued(&mut self) -> Option<(String, Vec<ImageData>, Option<String>)> {
         if self.row.queue.is_empty() {
             return None;
         }
         let next = self.row.queue.remove(0);
+        let images = self.queued_images.pop_front().unwrap_or_default();
         let ask_req = self.queued_asks.pop_front().flatten();
         self.persist();
-        Some((next, ask_req))
+        Some((next, images, ask_req))
     }
 
     /// 最后一条 agent 消息的末尾（≤600 字）。
@@ -809,6 +967,7 @@ impl Worker {
             title,
             status,
             entries,
+            images: Vec::new(),
             at: now_ms(),
         });
     }
@@ -835,6 +994,7 @@ impl Worker {
             detail,
             summary,
             origin: self.row.origin.clone(),
+            schedule: self.row.schedule.clone(),
             at: now_ms(),
         });
     }
@@ -929,6 +1089,11 @@ mod tests {
             self.tx.send(cmd).unwrap();
         }
 
+        /// 发一句纯文字（大多数测试只需要这个）。
+        fn say(&self, text: &str) {
+            self.send(WorkerCmd::Send { text: text.to_string(), images: Vec::new() });
+        }
+
         /// 登记一次 `agent.ask`：结果会回到发件箱里的 `u_test`。
         fn expect_ask(&self, req: &str) {
             self.ctx.add_ask("w_test", req.to_string(), "u_test".to_string());
@@ -945,6 +1110,7 @@ mod tests {
             roots: vec![root.to_string_lossy().into_owned()],
             tags: Vec::new(),
             agents: Vec::new(),
+            auto_update: false,
         };
         let store = Arc::new(Store::open(&dir.path().join("daemon.db")).unwrap());
         // 已配对：Worker 发的事件才会进发件箱。
@@ -973,6 +1139,8 @@ mod tests {
             needs_reload: false,
             detail: None,
             origin: None,
+            schedule: None,
+            replay: false,
         };
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(Worker::new(ctx.clone(), row, spec, false).run(rx));
@@ -1017,7 +1185,7 @@ mod tests {
     #[tokio::test]
     async fn turn_maps_events_and_merges_chunks() {
         let f = start("ok").await;
-        f.send(WorkerCmd::Send("你好".into()));
+        f.say("你好");
         let msgs = wait_until(&f.store, "idle", |m| has_state(m, "idle")).await;
 
         let user = events(&msgs, "user");
@@ -1052,7 +1220,7 @@ mod tests {
     #[tokio::test]
     async fn tool_and_plan_updates_map_to_blocks() {
         let f = start("tools").await;
-        f.send(WorkerCmd::Send("看看".into()));
+        f.say("看看");
         let msgs = wait_until(&f.store, "idle", |m| has_state(m, "idle")).await;
 
         let thought = events(&msgs, "thought");
@@ -1082,7 +1250,7 @@ mod tests {
     #[tokio::test]
     async fn text_after_tool_or_new_message_id_opens_new_block() {
         let f = start("segments").await;
-        f.send(WorkerCmd::Send("看看".into()));
+        f.say("看看");
         let msgs = wait_until(&f.store, "idle", |m| has_state(m, "idle")).await;
 
         // 同一块可能分几次 append：按块首次出现的顺序把文字拼回去
@@ -1105,14 +1273,71 @@ mod tests {
         assert_eq!(idle["summary"], "乙");
     }
 
+    /// agent 声明 `promptCapabilities.image`：图片作为 image 块进 prompt，user 块只回显引用。
+    #[tokio::test]
+    async fn image_capable_agent_gets_image_block() {
+        let f = start("images").await;
+        let data = vec![0xFF, 0xD8, 0xFF, 0x01, 0x02];
+        f.send(WorkerCmd::Send {
+            text: "看图".into(),
+            images: vec![ImageData { blob: "b_1".into(), mime: "image/jpeg".into(), data: data.clone() }],
+        });
+        let msgs = wait_until(&f.store, "idle", |m| has_state(m, "idle")).await;
+
+        // user 块回显 blob 引用，不回传字节
+        let user = events(&msgs, "user");
+        assert_eq!(user.len(), 1);
+        assert_eq!(user[0]["text"], "看图");
+        assert_eq!(user[0]["images"][0]["blob"], "b_1");
+        assert_eq!(user[0]["images"][0]["mime"], "image/jpeg");
+
+        // prompt 里是 {type:image} 块（假 agent 回显 mime 与 base64 长度），不走临时文件
+        let agent = events(&msgs, "agent");
+        let text = agent[0]["text"].as_str().unwrap();
+        assert!(text.starts_with("text:看图 | image:image/jpeg:"), "{text}");
+        assert!(!text.contains("用户发了图片"), "支持图片的 agent 不该收到路径说明：{text}");
+    }
+
+    /// 不声明图片能力的 agent：图片落到本机临时目录，文字前面追加绝对路径说明。
+    #[tokio::test]
+    async fn agent_without_image_capability_gets_temp_file_path() {
+        let f = start("plain").await;
+        let data = b"jpeg-bytes".to_vec();
+        f.send(WorkerCmd::Send {
+            text: "看图".into(),
+            images: vec![ImageData { blob: "b_2".into(), mime: "image/jpeg".into(), data: data.clone() }],
+        });
+        let msgs = wait_until(&f.store, "idle", |m| has_state(m, "idle")).await;
+
+        let agent = events(&msgs, "agent");
+        let text = agent[0]["text"].as_str().unwrap();
+        assert!(text.contains("用户发了图片："), "{text}");
+        assert!(text.contains("看图"), "{text}");
+        assert!(!text.contains("image:"), "不支持图片的 agent 不该收到 image 块：{text}");
+
+        // 说明里的路径是绝对路径，文件内容就是原图字节
+        let path = text
+            .split("用户发了图片：")
+            .nth(1)
+            .and_then(|rest| rest.lines().next())
+            .expect("说明里应有路径")
+            .trim()
+            .to_string();
+        let path = std::path::PathBuf::from(path);
+        assert!(path.is_absolute(), "{path:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("jpg"));
+        std::fs::remove_file(&path).ok();
+    }
+
     /// 正在跑一轮时收到的话要排队，本轮结束后立刻发出去。
     #[tokio::test]
     async fn queued_message_starts_next_turn() {
         let f = start("slow").await;
-        f.send(WorkerCmd::Send("第一句".into()));
+        f.say("第一句");
         wait_until(&f.store, "running", |m| has_state(m, "running")).await;
         // 这一轮还在跑（假 agent 会睡 0.4 秒），第二句进队列。
-        f.send(WorkerCmd::Send("第二句".into()));
+        f.say("第二句");
 
         let msgs = wait_until(&f.store, "两轮都结束", |m| {
             m.iter()
@@ -1133,7 +1358,7 @@ mod tests {
     #[tokio::test]
     async fn permission_waits_for_decide_then_resumes() {
         let f = start("permission").await;
-        f.send(WorkerCmd::Send("跑一下".into()));
+        f.say("跑一下");
 
         let msgs = wait_until(&f.store, "权限请求", |m| {
             m.iter().any(|x| x["type"] == "worker.permission")
@@ -1162,7 +1387,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_ends_the_turn() {
         let f = start("hang").await;
-        f.send(WorkerCmd::Send("长任务".into()));
+        f.say("长任务");
         wait_until(&f.store, "running", |m| has_state(m, "running")).await;
 
         f.send(WorkerCmd::Cancel);
@@ -1175,7 +1400,7 @@ mod tests {
     #[tokio::test]
     async fn crashed_agent_marks_failed_with_stderr() {
         let f = start("crash").await;
-        f.send(WorkerCmd::Send("随便".into()));
+        f.say("随便");
         let msgs = wait_until(&f.store, "failed", |m| has_state(m, "failed")).await;
 
         let failed = msgs
@@ -1187,7 +1412,7 @@ mod tests {
         assert!(detail.contains("boom"), "{detail}");
 
         // 失败之后再发一句话，仍然回 failed，不会重新拉起进程。
-        f.send(WorkerCmd::Send("还在吗".into()));
+        f.say("还在吗");
         let msgs = wait_until(&f.store, "第二次 failed", |m| {
             m.iter().filter(|x| x["type"] == "worker.state" && x["state"] == "failed").count() == 2
         })
@@ -1207,6 +1432,7 @@ mod tests {
             roots: vec![root.to_string_lossy().into_owned()],
             tags: Vec::new(),
             agents: Vec::new(),
+            auto_update: false,
         };
         let store = Arc::new(Store::open(&dir.path().join("daemon.db")).unwrap());
         // 已配对：Worker 发的事件才会进发件箱。
@@ -1240,10 +1466,12 @@ mod tests {
             needs_reload: false,
             detail: None,
             origin: None,
+            schedule: None,
+            replay: false,
         };
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(Worker::new(ctx, row, spec, false).run(rx));
-        tx.send(WorkerCmd::Send("起个子进程".into())).unwrap();
+        tx.send(WorkerCmd::Send { text: "起个子进程".into(), images: Vec::new() }).unwrap();
 
         // 等假 agent 把孙进程 pid 写出来。
         let mut grandchild = String::new();
@@ -1287,7 +1515,7 @@ mod tests {
     #[tokio::test]
     async fn elicitation_becomes_ask_and_answer_fills_content() {
         let f = start("ask").await;
-        f.send(WorkerCmd::Send("问一下".into()));
+        f.say("问一下");
 
         let msgs = wait_until(&f.store, "提问", |m| m.iter().any(|x| x["type"] == "worker.ask")).await;
         let ask = msgs.iter().find(|m| m["type"] == "worker.ask").unwrap();
@@ -1340,7 +1568,7 @@ mod tests {
     #[tokio::test]
     async fn declining_and_cancelling_asks_reach_the_agent() {
         let f = start("ask").await;
-        f.send(WorkerCmd::Send("问一下".into()));
+        f.say("问一下");
         let msgs = wait_until(&f.store, "提问", |m| m.iter().any(|x| x["type"] == "worker.ask")).await;
         let request_id = msgs
             .iter()
@@ -1359,7 +1587,7 @@ mod tests {
 
         // 第二轮：提问期间直接 cancel，agent 应该收到 action=cancel。
         let f2 = start("ask").await;
-        f2.send(WorkerCmd::Send("再问一次".into()));
+        f2.say("再问一次");
         wait_until(&f2.store, "提问", |m| m.iter().any(|x| x["type"] == "worker.ask")).await;
         f2.send(WorkerCmd::Cancel);
         let msgs = wait_until(&f2.store, "cancel", |m| {
@@ -1382,6 +1610,7 @@ mod tests {
             roots: vec![root.to_string_lossy().into_owned()],
             tags: Vec::new(),
             agents: Vec::new(),
+            auto_update: false,
         };
         let store = Arc::new(Store::open(&dir.path().join("daemon.db")).unwrap());
         // 已配对：Worker 发的事件才会进发件箱。
@@ -1411,10 +1640,12 @@ mod tests {
             needs_reload: false,
             detail: None,
             origin: None,
+            schedule: None,
+            replay: false,
         };
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(Worker::new(ctx, row, spec, false).run(rx));
-        tx.send(WorkerCmd::Send("只回复 OK 两个字".into())).unwrap();
+        tx.send(WorkerCmd::Send { text: "只回复 OK 两个字".into(), images: Vec::new() }).unwrap();
 
         let msgs = wait_until_long(&store, "idle", |m| has_state(m, "idle")).await;
         for e in events(&msgs, "agent") {
@@ -1478,7 +1709,7 @@ mod tests {
     async fn phone_turn_does_not_answer_pending_ask() {
         let f = start("ok").await;
         f.expect_ask("r_ask");
-        f.send(WorkerCmd::Send("手机的话".into()));
+        f.say("手机的话");
         let msgs = wait_until(&f.store, "idle", |m| has_state(m, "idle")).await;
         assert!(
             !msgs.iter().any(|m| m["type"] == "agent.ask_result"),

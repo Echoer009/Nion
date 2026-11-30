@@ -771,6 +771,7 @@ mod tests {
             roots: vec![dir.to_string_lossy().into_owned()],
             tags: Vec::new(),
             agents: Vec::new(),
+            auto_update: false,
         };
         let store = Arc::new(Store::open(&dir.join("daemon.db")).unwrap());
         store
@@ -1011,6 +1012,7 @@ mod tests {
             roots: vec![root.to_string_lossy().into_owned()],
             tags: Vec::new(),
             agents: Vec::new(),
+            auto_update: false,
         };
         let store = Arc::new(Store::open(&dir.path().join("daemon.db")).unwrap());
         store
@@ -1046,6 +1048,7 @@ mod tests {
                 icon: None,
                 ready: true,
                 note: None,
+                sessions: false,
             },
             load_session: false,
         });
@@ -1062,6 +1065,8 @@ mod tests {
                 needs_reload: false,
                 detail: None,
                 origin: None,
+                schedule: None,
+                replay: false,
             })
             .unwrap();
 

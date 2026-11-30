@@ -58,6 +58,14 @@ pub struct Config {
     /// 覆盖或追加 agent 识别结果。
     #[serde(default)]
     pub agents: Vec<AgentOverride>,
+    /// 自动从 echonion 更新 daemon（协议 §11）；没写就是开。
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
+}
+
+/// serde 默认值：开。
+fn default_true() -> bool {
+    true
 }
 
 /// 当前平台的协议名（`macos` / `windows` / `linux`）。
@@ -132,6 +140,7 @@ impl Config {
             roots: vec![home_dir().to_string_lossy().into_owned()],
             tags: Vec::new(),
             agents: Vec::new(),
+            auto_update: true,
         }
     }
 

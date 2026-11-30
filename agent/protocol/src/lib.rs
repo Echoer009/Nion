@@ -243,6 +243,58 @@ pub struct AgentInfo {
     pub icon: Option<String>,
     pub ready: bool,
     pub note: Option<String>,
+    /// 能列出并接入本机已有会话（`loadSession` + `sessionCapabilities.list`，§7.8）；旧 daemon 不带
+    #[serde(default)]
+    pub sessions: bool,
+}
+
+/// `session.list_result` 的一项：agent 在本机已有的一个会话（§7.8）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub session_id: String,
+    pub cwd: String,
+    pub title: Option<String>,
+    /// 最后活动时间，Unix 毫秒
+    pub updated_at: Option<i64>,
+    /// 已经挂成本机的哪个 Worker（活着的）；没挂过是 None
+    pub worker: Option<String>,
+}
+
+/// 定时任务什么时候跑（§7.9）。按 `kind` 区分；以后的事件触发会是新的 kind。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Trigger {
+    /// 5 段 cron，电脑本地时区
+    Cron { expr: String },
+    /// 一次性触发时刻，Unix 毫秒
+    At { ms: i64 },
+}
+
+/// 一条定时任务（手机下发的部分，§7.9）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Schedule {
+    /// 手机生成的 `s_<uuid>`
+    pub id: String,
+    pub title: String,
+    pub agent: String,
+    pub cwd: String,
+    pub prompt: String,
+    pub trigger: Trigger,
+    pub enabled: bool,
+    /// 非空：每次往这个 Worker 续一轮；空：每次开新 Worker
+    #[serde(default)]
+    pub worker: Option<String>,
+}
+
+/// `schedule.list` 的一项：定时任务 + daemon 维护的运行情况。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScheduleInfo {
+    #[serde(flatten)]
+    pub schedule: Schedule,
+    pub next_run: Option<i64>,
+    pub last_run: Option<i64>,
+    pub last_worker: Option<String>,
+    pub last_error: Option<String>,
 }
 
 /// 权限请求的一个选项（`kind` 原样取自 ACP）。
@@ -438,6 +490,16 @@ pub enum BlockOp {
     Append,
 }
 
+/// 一张图片的引用（手机 → 设备：字节另用 `worker.blob` 分片传；设备回显时只带引用）。
+///
+/// `blob` 由手机生成（`b_<uuid 去横线>`），同一张图的所有分片共用一个 blob id。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageRef {
+    pub blob: String,
+    /// IANA 媒体类型；手机统一压成 JPEG，所以基本总是 `image/jpeg`
+    pub mime: String,
+}
+
 /// 业务消息（加密前的明文 JSON）。未知 type 由调用方忽略。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -452,7 +514,17 @@ pub enum Msg {
     #[serde(rename = "worker.spawn")]
     WorkerSpawn { worker: String, agent: String, cwd: String, title: String, prompt: String },
     #[serde(rename = "worker.send")]
-    WorkerSend { worker: String, text: String },
+    WorkerSend {
+        worker: String,
+        text: String,
+        /// 随这句话一起发的图片（协议 §7.7）；旧 daemon 会忽略这个字段，文字照常送达
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageRef>,
+    },
+    /// 图片分片（协议 §7.7）：`data` 是原始字节的一段标准 base64，解码后 ≤ 512 KiB。
+    /// 分片必须在引用它的 `worker.send` 之前发出；设备按 blob id 重组，重复分片幂等。
+    #[serde(rename = "worker.blob")]
+    WorkerBlob { worker: String, blob: String, seq: u32, total: u32, mime: String, data: String },
     #[serde(rename = "worker.decide")]
     WorkerDecide { worker: String, request_id: String, option_id: String },
     /// `answers=None` 表示拒绝回答。
@@ -462,6 +534,22 @@ pub enum Msg {
     WorkerCancel { worker: String },
     #[serde(rename = "worker.stop")]
     WorkerStop { worker: String },
+    /// 把 agent 已有的会话挂成 Worker（§7.8）。
+    #[serde(rename = "worker.attach")]
+    WorkerAttach { worker: String, agent: String, session_id: String, cwd: String, title: String },
+    #[serde(rename = "session.list")]
+    SessionList {
+        req: String,
+        agent: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+    #[serde(rename = "schedule.set")]
+    ScheduleSet { req: String, schedule: Schedule },
+    #[serde(rename = "schedule.delete")]
+    ScheduleDelete { req: String, id: String },
+    #[serde(rename = "schedule.run")]
+    ScheduleRun { req: String, id: String },
     #[serde(rename = "fs.list")]
     FsList {
         req: String,
@@ -546,6 +634,9 @@ pub enum Msg {
         policy: Policy,
         #[serde(default)]
         agent_overrides: Vec<AgentOverride>,
+        /// 这台 daemon 收不收图片（协议 §7.7）；旧 daemon 不带按 false 解析
+        #[serde(default)]
+        image_input: bool,
     },
     #[serde(rename = "worker.state")]
     WorkerStateMsg {
@@ -563,6 +654,9 @@ pub enum Msg {
         /// 经 `agent.ask` 开的 Worker 才有（§7.6）
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin: Option<Origin>,
+        /// 定时任务开的 Worker 才有（§7.9）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schedule: Option<String>,
         at: i64,
     },
     #[serde(rename = "worker.event")]
@@ -580,6 +674,9 @@ pub enum Msg {
         status: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         entries: Option<Vec<PlanEntry>>,
+        /// user 块的图片引用（协议 §7.7）：只带 blob id 与 mime，不重复传字节
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageRef>,
         at: i64,
     },
     #[serde(rename = "worker.permission")]
@@ -621,6 +718,15 @@ pub enum Msg {
     },
     #[serde(rename = "op.error")]
     OpError { req: String, code: OpErrorCode, message: String },
+    #[serde(rename = "session.list_result")]
+    SessionListResult { req: String, agent: String, sessions: Vec<SessionInfo> },
+    /// 全部定时任务；回答 `schedule.*` 请求时带 `req`（§7.9）。
+    #[serde(rename = "schedule.list")]
+    ScheduleList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        req: Option<String>,
+        schedules: Vec<ScheduleInfo>,
+    },
     /// `op` 是原请求去掉 `req`、`via`（`fs.write` 的 `data` 换成 `size`）。
     #[serde(rename = "mesh.approval")]
     MeshApproval { approval: String, from: String, via: Via, op: serde_json::Value, at: i64 },
@@ -731,5 +837,68 @@ mod tests {
             serde_json::to_value(&s).unwrap(),
             serde_json::json!({"type":"settings.request","req":"r_4","action":"list","via":{"worker":"w_1","agent":"omp","title":"t"}})
         );
+
+        // 图片（§7.7）：worker.send 只带引用，字节走 worker.blob 分片。
+        let img = ImageRef { blob: "b_1".into(), mime: "image/jpeg".into() };
+        let send = Msg::WorkerSend { worker: "w_1".into(), text: "看图".into(), images: vec![img.clone()] };
+        assert_eq!(
+            serde_json::to_value(&send).unwrap(),
+            serde_json::json!({"type":"worker.send","worker":"w_1","text":"看图",
+                "images":[{"blob":"b_1","mime":"image/jpeg"}]})
+        );
+        // 不带图片时线上没有 images 键；旧手机发来的 worker.send 也能解析。
+        assert_eq!(
+            serde_json::to_value(Msg::WorkerSend { worker: "w_1".into(), text: "文字".into(), images: vec![] }).unwrap(),
+            serde_json::json!({"type":"worker.send","worker":"w_1","text":"文字"})
+        );
+        let plain: Msg = serde_json::from_value(serde_json::json!({"type":"worker.send","worker":"w_1","text":"旧版"})).unwrap();
+        assert!(matches!(plain, Msg::WorkerSend { ref text, ref images, .. } if text == "旧版" && images.is_empty()));
+
+        let blob = Msg::WorkerBlob {
+            worker: "w_1".into(),
+            blob: "b_1".into(),
+            seq: 0,
+            total: 2,
+            mime: "image/jpeg".into(),
+            data: "AAAA".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&blob).unwrap(),
+            serde_json::json!({"type":"worker.blob","worker":"w_1","blob":"b_1","seq":0,"total":2,
+                "mime":"image/jpeg","data":"AAAA"})
+        );
+
+        // user 块回显图片引用；其余 kind 不带 images 键。
+        let ev = Msg::WorkerEvent {
+            worker: "w_1".into(),
+            n: 1,
+            block: "u1".into(),
+            kind: EventKind::User,
+            op: BlockOp::Set,
+            text: Some("看图".into()),
+            title: None,
+            status: None,
+            entries: None,
+            images: vec![img],
+            at: 5,
+        };
+        assert_eq!(
+            serde_json::to_value(&ev).unwrap(),
+            serde_json::json!({"type":"worker.event","worker":"w_1","n":1,"block":"u1","kind":"user","op":"set",
+                "text":"看图","images":[{"blob":"b_1","mime":"image/jpeg"}],"at":5})
+        );
+        let old_ev: Msg = serde_json::from_value(serde_json::json!({
+            "type":"worker.event","worker":"w_1","n":1,"block":"u1","kind":"user","op":"set","text":"旧","at":5
+        }))
+        .unwrap();
+        assert!(matches!(old_ev, Msg::WorkerEvent { ref images, .. } if images.is_empty()));
+
+        // 旧 daemon 的 device.info 没有 image_input，按 false 解析。
+        let old_info: Msg = serde_json::from_value(serde_json::json!({
+            "type":"device.info","name":"M","os":"macos","arch":"aarch64","hostname":"h","daemon_version":"0.1.0",
+            "home":"/h","roots":[],"tags":[],"agents":[]
+        }))
+        .unwrap();
+        assert!(matches!(old_info, Msg::DeviceInfo { image_input: false, .. }));
     }
 }

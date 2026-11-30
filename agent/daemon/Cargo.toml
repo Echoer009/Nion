@@ -1,6 +1,6 @@
 [package]
 name = "nion-daemon"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Nion Super Agent 本机 daemon：用 ACP 驱动本机 agent，并连 relay 接入手机"
 
@@ -22,6 +22,10 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "net", "fs"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 toml = "0.8"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+croner = "5.0.1"
+ed25519-dalek = "2"
+sha2 = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

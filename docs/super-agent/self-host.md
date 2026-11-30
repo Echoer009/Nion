@@ -107,3 +107,5 @@ Nion → 设置 → 高级 → 服务器地址，填 `https://example.com/agent`
 ```sh
 docker compose pull && docker compose up -d
 ```
+
+电脑端（nion-daemon）不用手动升级：它每 6 小时去 echonion 查一次签过名的更新清单，有新版就自己下载、校验、在没有任务在跑时重启（协议 §11）。连自部署 relay 的电脑也一样从 echonion 拿官方版本。不想自动升级就在 `~/.nion-daemon/config.toml` 里写 `auto_update = false`。
