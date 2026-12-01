@@ -9,6 +9,7 @@ import com.echonion.nion.agent.DeviceOpException
 import com.echonion.nion.agent.DeviceSchedule
 import com.echonion.nion.agent.MeshApprove
 import com.echonion.nion.agent.MeshScope
+import com.echonion.nion.agent.ScheduleMode
 import com.echonion.nion.agent.ScheduleTrigger
 import com.echonion.nion.agent.WorkerOrigin
 import com.echonion.nion.agent.WorkerState
@@ -910,9 +911,13 @@ object AgentScheduleTool : Tool {
             "set 的触发方式用 trigger_kind 指定：trigger_kind=cron 再给 cron（5 段标准 cron：分 时 日 月 周；" +
             "周 0 或 7 都是周日，支持 * , - /，按【电脑的本地时区】）；trigger_kind=at 再给 at（一次性触发的 Unix 毫秒，已过去会被拒绝）。" +
             "常用 cron：每天 9:00 → 0 9 * * *；工作日 9:00 → 0 9 * * 1-5；每周一 8:30 → 30 8 * * 1；每 6 小时 → 0 */6 * * *。" +
-            "worker 留空 = 每次触发新开一个 Worker（标题是「任务标题 · MM-dd HH:mm」）；填了 Worker id = 每次把 prompt 发到那个已有 Worker，" +
-            "它已结束的话这次就不跑并记 last_error。" +
-            "改已有任务时先 list 拿到 id 和现有字段（trigger.kind 就是 trigger_kind），再带齐全部字段 set —— set 是整体替换。"
+            "mode 决定每次触发怎么跑：mode=new（默认）每次新开一个 Worker（标题是「任务标题 · MM-dd HH:mm」），" +
+            "只保留最近 keep 个（默认 3，范围 1..50）这条任务还没归档的 Worker，更早的由电脑自动归档；" +
+            "mode=same 每次把 prompt 发到同一个 Worker，worker 留空时设备会自动建一个默认 Worker（标题就是任务标题，" +
+            "再次保存时沿用已有的默认 Worker；第一次触发才真正启动），之后一直续在它上面。worker 指定已有 Worker 只在 same 模式下有意义；" +
+            "目标 Worker 已结束的话这次就不跑并记 last_error。" +
+            "改已有任务时先 list 拿到 id 和现有字段（trigger.kind 就是 trigger_kind，mode / keep / worker 也在里面），" +
+            "再带齐全部字段 set —— set 是整体替换。"
 
     /** 可选参数全在一处声明：action 必填，其余按 action 取用 */
     private val schema = """
@@ -965,9 +970,20 @@ object AgentScheduleTool : Tool {
                 "type": "boolean",
                 "description": "是否启用，默认 true；false 时保留任务但不触发"
             },
+            "mode": {
+                "type": "string",
+                "enum": ["new", "same"],
+                "description": "每次触发的方式：new（默认）每次新开一个 Worker 并只保留最近 keep 个；same 每次都发到同一个 Worker（worker 留空时设备自动建默认 Worker）"
+            },
+            "keep": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 50,
+                "description": "mode=new 时保留最近几个 Worker，默认 3；只对 new 有意义"
+            },
             "worker": {
                 "type": "string",
-                "description": "发到哪个已有 Worker（来自 agent_workers）；不传则每次新开 Worker"
+                "description": "mode=same 时发到哪个已有 Worker（来自 agent_workers）；不传则让设备建默认 Worker。mode=new 时忽略"
             }
         },
         "required": ["action"]
@@ -979,7 +995,7 @@ object AgentScheduleTool : Tool {
     /**
      * 按 action 分派。
      *
-     * @param params action / device_id / id / title / agent / cwd / prompt / cron / at / enabled / worker
+     * @param params action / device_id / id / title / agent / cwd / prompt / trigger_kind / cron / at / enabled / mode / keep / worker
      * @param core   NionCore 单例（本工具只走 hub，不读本地库）
      * @return list 的结果或变更后的任务列表；失败 {"error","code"}
      */
@@ -1004,7 +1020,7 @@ object AgentScheduleTool : Tool {
      * @param api     中枢
      * @param devices 已配对设备（拼设备名）
      * @param deviceId 只列这台设备；空串表示全部
-     * @return {"schedules":[{id,title,device_id,device,agent,cwd,prompt,cron,at,enabled,worker,next_run,last_run,last_error}]}
+     * @return {"schedules":[{id,title,device_id,device,agent,cwd,prompt,trigger,enabled,worker,mode,keep,next_run,last_run,last_error}]}
      */
     private fun list(api: AgentHubApi, devices: List<AgentDevice>, deviceId: String): String {
         val names = devices.associate { it.id to it.displayName() }
@@ -1080,8 +1096,21 @@ object AgentScheduleTool : Tool {
             }
         }
 
-        // 发到已有 Worker 时先确认它在这台设备上还活着（协议 §7.9：已结束的 Worker 那次不跑）
-        val workerId = params.optString("worker", "").trim()
+        // mode 决定每次触发怎么跑（协议 §7.9）：缺省 new，旧任务 / 旧模型不带它也能工作
+        val mode = when (params.optString("mode", "").trim()) {
+            "new", "" -> ScheduleMode.NEW
+            "same" -> ScheduleMode.SAME
+            else -> return """{"error":"mode 只能是 new（每次新开 Worker）或 same（固定一个 Worker）"}"""
+        }
+        // keep 只影响 new 模式；范围与设备一致，提前拦下免得白等一次 op.error
+        val keep = if (params.has("keep") && !params.isNull("keep")) params.optInt("keep", 3) else 3
+        if (keep !in 1..50) {
+            return """{"error":"keep 只能在 1 到 50 之间（默认 3，只对 mode=new 有意义）"}"""
+        }
+
+        // 发到已有 Worker 时先确认它在这台设备上还活着（协议 §7.9：已结束的 Worker 那次不跑）。
+        // new 模式每次都是新开，worker 传了也不认，避免把任务误绑定到旧 Worker。
+        val workerId = if (mode == ScheduleMode.SAME) params.optString("worker", "").trim() else ""
         if (workerId.isNotEmpty()) {
             val worker = api.workers.value.firstOrNull { it.id == workerId }
             if (worker == null || worker.deviceId != device.id) {
@@ -1092,7 +1121,7 @@ object AgentScheduleTool : Tool {
             if (worker.state == WorkerState.ARCHIVED || worker.state == WorkerState.FAILED) {
                 return JSONObject().apply {
                     put("error", "Worker「${worker.title}」已结束（${worker.state.wire()}），不能作为定时任务的目标；" +
-                        "把它改成不传 worker（每次新开）或换一个活着的 Worker")
+                        "把它改成 mode=new（每次新开）或不传 worker（让设备建默认 Worker）")
                 }.toString()
             }
         }
@@ -1108,6 +1137,8 @@ object AgentScheduleTool : Tool {
             trigger = trigger,
             enabled = params.optBoolean("enabled", true),
             worker = workerId.ifEmpty { null },
+            mode = mode,
+            keep = keep,
         )
         return api.setSchedule(device.id, schedule).fold(
             { schedules -> changed(device, schedules, "已保存定时任务「$title」") },
@@ -1212,6 +1243,12 @@ object AgentScheduleTool : Tool {
         })
         put("enabled", enabled)
         put("worker", worker ?: JSONObject.NULL)
+        // new / same 与协议取值一致，模型改任务时原样带回（对应 mode / keep）
+        put("mode", when (mode) {
+            ScheduleMode.NEW -> "new"
+            ScheduleMode.SAME -> "same"
+        })
+        put("keep", keep)
         put("next_run", nextRun ?: JSONObject.NULL)
         put("last_run", lastRun ?: JSONObject.NULL)
         put("last_error", lastError ?: JSONObject.NULL)

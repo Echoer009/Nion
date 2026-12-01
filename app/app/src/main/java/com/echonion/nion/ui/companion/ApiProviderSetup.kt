@@ -27,6 +27,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -53,6 +54,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import com.echonion.nion.llm.ApiType
+import com.echonion.nion.llm.Llm
 import com.echonion.nion.ui.icons.LucideIcons
 import com.echonion.nion.ui.theme.NionShape
 
@@ -97,6 +100,10 @@ fun ApiProviderSetup(
 
     // 自定义 baseUrl（仅"自定义"provider 时使用），编辑模式下预填充
     var customBaseUrl by remember { mutableStateOf(initialConfig?.baseUrl ?: "") }
+    // 自定义 provider 的 API 线格式（Chat Completions / Responses / Messages 三选一），编辑模式下沿用原配置
+    var customApiType by remember {
+        mutableStateOf(initialConfig?.let { ApiType.fromStored(it.apiType) } ?: ApiType.CHAT_COMPLETIONS)
+    }
 
     // 模型获取相关状态
     var isFetchingModels by remember { mutableStateOf(false) }
@@ -118,7 +125,7 @@ fun ApiProviderSetup(
     val hasModels = availableModels.isNotEmpty()
 
     /**
-     * 调用 ChatService.fetchModels 获取当前 provider 的可用模型列表。
+     * 调用 LLM 层获取当前 provider 的可用模型列表。
      */
     fun fetchModels() {
         if (isCustom) return // 自定义 provider 不获取模型
@@ -127,7 +134,7 @@ fun ApiProviderSetup(
         isFetchingModels = true
         fetchError = null
         scope.launch {
-            val result = ChatService.fetchModels(selectedProvider, key)
+            val result = Llm.fetchModels(selectedProvider.baseUrl, selectedProvider.apiType, key)
             result.onSuccess { models ->
                 availableModels = models
             }.onFailure { e ->
@@ -168,6 +175,7 @@ fun ApiProviderSetup(
         )
         ProviderSelectorCard(
             selectedProviderIndex = selectedProviderIndex,
+            customApiType = customApiType,
             dropdownExpanded = dropdownExpanded,
             // 切换 provider 时重置模型列表及相关状态
             onProviderSelected = { index ->
@@ -195,6 +203,18 @@ fun ApiProviderSetup(
                 ),
                 shape = NionShape,
             )
+
+            // 自定义服务端可能是 OpenAI Chat Completions、OpenAI Responses 或 Anthropic Messages
+            // 兼容实现，让用户明确选择，避免请求发到错误端点。
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (type in listOf(ApiType.CHAT_COMPLETIONS, ApiType.RESPONSES, ApiType.MESSAGES)) {
+                    FilterChip(
+                        selected = customApiType == type,
+                        onClick = { customApiType = type },
+                        label = { Text(apiTypeLabel(type), style = MaterialTheme.typography.labelSmall) },
+                    )
+                }
+            }
         }
 
         // ---- 第 2 步：输入 API Key ----
@@ -279,7 +299,8 @@ fun ApiProviderSetup(
             onClick = {
                 focusManager.clearFocus()
                 onSave(
-                    selectedProvider,
+                    // 自定义 provider 的线格式用用户选择的值，内置 provider 用其固定格式
+                    if (isCustom) selectedProvider.copy(apiType = customApiType) else selectedProvider,
                     apiKeyInput.trim(),
                     if (isCustom) customModelInput.trim() else selectedModelName,
                     if (isCustom) customBaseUrl.trim().let { if (it.isNotEmpty() && !it.startsWith("http://") && !it.startsWith("https://")) "https://$it" else it } else "",
@@ -290,9 +311,19 @@ fun ApiProviderSetup(
 }
 
 /**
+ * API 线格式的展示名。
+ */
+private fun apiTypeLabel(apiType: ApiType): String = when (apiType) {
+    ApiType.CHAT_COMPLETIONS -> "Chat Completions"
+    ApiType.RESPONSES -> "Responses"
+    ApiType.MESSAGES -> "Messages"
+}
+
+/**
  * Provider 展开式选择器 —— 圆角卡片形式，点击展开/收起显示所有可选 Provider。
  *
  * @param selectedProviderIndex 当前选中的 provider 在 builtInProviders 中的索引
+ * @param customApiType "自定义" provider 当前选择的线格式，用于在名称旁展示
  * @param dropdownExpanded 下拉菜单是否展开
  * @param onProviderSelected 用户点击某个 provider 时触发，传入该 provider 的索引；
  *                           调用方需负责更新 selectedProviderIndex 及重置模型列表等状态
@@ -301,6 +332,7 @@ fun ApiProviderSetup(
 @Composable
 private fun ProviderSelectorCard(
     selectedProviderIndex: Int,
+    customApiType: ApiType,
     dropdownExpanded: Boolean,
     onProviderSelected: (index: Int) -> Unit,
     onDropdownToggle: () -> Unit,
@@ -337,17 +369,12 @@ private fun ProviderSelectorCard(
                         fontWeight = FontWeight.Medium,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
-                    if (selectedProvider.name != "自定义") {
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            when (selectedProvider.apiType) {
-                                ApiType.OPENAI_COMPATIBLE -> "OpenAI 兼容"
-                                ApiType.ANTHROPIC -> "Anthropic"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        apiTypeLabel(if (selectedProvider.name == "自定义") customApiType else selectedProvider.apiType),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
                 }
                 Icon(
                     if (dropdownExpanded) LucideIcons.ChevronUp
@@ -388,17 +415,12 @@ private fun ProviderSelectorCard(
                                     else
                                         MaterialTheme.colorScheme.onSurface,
                                 )
-                                if (provider.name != "自定义") {
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        when (provider.apiType) {
-                                            ApiType.OPENAI_COMPATIBLE -> "OpenAI 兼容"
-                                            ApiType.ANTHROPIC -> "Anthropic"
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    apiTypeLabel(if (provider.name == "自定义") customApiType else provider.apiType),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
                             // 选中标记：主题色勾号
                             if (isSelected) {

@@ -629,6 +629,9 @@ class AgentProtocolTest {
                     "trigger" to mapOf("kind" to "cron", "expr" to "0 9 * * 1-5"),
                     "enabled" to true,
                     "worker" to null,
+                    // 协议 §7.9 新增：缺省 new / 3 也要显式下发，老 daemon 会忽略
+                    "mode" to "new",
+                    "keep" to 3L,
                 ),
             ),
             AgentJson.parse(AgentJson.stringify(AgentProtocol.encodeScheduleSet("r_1", schedule))),
@@ -647,6 +650,8 @@ class AgentProtocolTest {
                     "trigger" to mapOf("kind" to "at", "ms" to 1795161600000L),
                     "enabled" to false,
                     "worker" to "w_1",
+                    "mode" to "new",
+                    "keep" to 3L,
                 ),
             ),
             AgentJson.parse(
@@ -665,6 +670,20 @@ class AgentProtocolTest {
                 ),
             ),
         )
+        // same 模式与 keep 原样上网：设备据此建默认 Worker / 限制保留数量
+        val sameWire = ((AgentJson.parse(
+            AgentJson.stringify(
+                AgentProtocol.encodeScheduleSet(
+                    "r_same",
+                    schedule.copy(mode = ScheduleMode.SAME, keep = 5, worker = "w_9"),
+                ),
+            ),
+        ) as Map<String, Any?>)["schedule"] as Map<String, Any?>)
+        assertEquals(mapOf("mode" to "same", "keep" to 5L, "worker" to "w_9"), mapOf(
+            "mode" to sameWire["mode"],
+            "keep" to sameWire["keep"],
+            "worker" to sameWire["worker"],
+        ))
         assertEquals(
             mapOf("type" to "schedule.delete", "req" to "r_2", "id" to "s_1"),
             AgentJson.parse(AgentJson.stringify(AgentProtocol.encodeScheduleDelete("r_2", "s_1"))),
@@ -689,6 +708,9 @@ class AgentProtocolTest {
         assertEquals(1763773200000L, parsed[0].nextRun)
         assertEquals("w_1", parsed[0].lastWorker)
         assertEquals("agent 不可用", parsed[0].lastError)
+        // 旧 daemon 的 schedule.list 没有 mode / keep：按 new / 3 解析
+        assertEquals(ScheduleMode.NEW, parsed[0].mode)
+        assertEquals(3, parsed[0].keep)
 
         // 不认识的 trigger.kind（以后才有的事件触发）整条跳过，不能当成"没有触发方式"塞给界面
         val future = AgentJson.parse(

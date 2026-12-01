@@ -42,7 +42,7 @@ fun pairErrorText(error: PairError): String = when (error) {
     PairError.NOT_FOUND -> "二维码无效，请在电脑上重新显示二维码"
     PairError.EXPIRED -> "二维码过期了，请在电脑上重新显示二维码"
     PairError.CLAIMED -> "这个二维码已经被用过了，请在电脑上重新显示二维码"
-    PairError.DEVICE_LIMIT -> "最多连接 5 台电脑，先删掉一台再连"
+    PairError.DEVICE_LIMIT -> "最多连接 10 台电脑，先删掉一台再连"
     PairError.NETWORK -> "连不上服务器，检查一下网络"
 }
 

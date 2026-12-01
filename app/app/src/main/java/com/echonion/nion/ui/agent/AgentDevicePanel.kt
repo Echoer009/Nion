@@ -16,7 +16,22 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.zIndex
+import sh.calvin.reorderable.ReorderableItem
+import sh.calvin.reorderable.rememberReorderableLazyListState
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.platform.LocalViewConfiguration
+import kotlinx.coroutines.Job
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.LayoutCoordinates
+import kotlinx.coroutines.delay
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
@@ -81,7 +96,8 @@ import kotlinx.coroutines.launch
  * 标题 + 条目列表（选中项 secondaryContainer 底 + 左侧主色竖条）+ 底部次要操作按钮。
  *
  * 条目：「全部」+ 每台设备（系统图标 + 右上角状态灯、名称、在线时列可用 agent）。
- * 点设备 = 主列表按设备过滤；长按 = 抽屉变宽，这台设备的图标和名字飞到顶部，设置在原地铺开（不跳页）。
+ * 点设备 = 主列表按设备过滤；长按后拖动 = 排序（顺序只存手机本地）；
+ * 长按原地松手 = 抽屉变宽，这台设备的图标和名字飞到顶部，设置在原地铺开（不跳页）。
  * 服务器连接状态作为「全部」的灯；底部「连接电脑」，服务器开放登录时再给一个「Team」入口。
  *
  * @param hub AgentHub 实现；null 表示服务尚未注册
@@ -110,13 +126,19 @@ fun AgentDevicePanel(
     modifier: Modifier = Modifier,
 ) {
     val haptics = LocalHapticFeedback.current
+    // 长按后手指挪开多远算「要拖」：系统的触摸容差
+    val touchSlop = LocalViewConfiguration.current.touchSlop
+    // 某个设备行的长按还没松手：这期间抽屉不跟手滑（见下面 draggable）。只在手势回调里读写，不是 Compose 状态
+    val rowPress = remember { RowPressFlag() }
     BackHandler(enabled = settingsDeviceId != null) { onDeviceSettings(null) }
 
     Surface(
         modifier = modifier.draggable(
             orientation = Orientation.Horizontal,
-            state = rememberDraggableState { delta -> onSidebarDrag(delta) },
-            onDragStopped = { onSidebarDragStopped() },
+            // 设备行长按进设置后（拖动库放手、手指还按着）手指的移动会落到这里：
+            // 不处理，否则抽屉跟着手指往回推、松手一结算就整个收起，回到 Worker 列表
+            state = rememberDraggableState { delta -> if (!rowPress.active) onSidebarDrag(delta) },
+            onDragStopped = { if (!rowPress.active) onSidebarDragStopped() },
         ),
         shape = RoundedCornerShape(topEnd = NionRadius, bottomEnd = NionRadius),
         color = MaterialTheme.colorScheme.surfaceContainer,
@@ -137,6 +159,28 @@ fun AgentDevicePanel(
         val connection by hub.connection.collectAsState()
         val devices by hub.devices.collectAsState()
         val loginAvailable by hub.loginAvailable.collectAsState()
+        val scope = rememberCoroutineScope()
+
+        // 拖拽中的本地副本：拖动时逐格改它，松手才写库；外部列表变了（上下线、新配对、写库后重读）就整份同步
+        val reorderableDevices = remember { mutableStateListOf<AgentDevice>() }
+        LaunchedEffect(devices) {
+            if (reorderableDevices.toList() != devices) {
+                reorderableDevices.clear()
+                reorderableDevices.addAll(devices)
+            }
+        }
+        // deviceMoved：这次长按有没有真的换过位置；没换过 = 原地松手，展开设置
+        var deviceMoved by remember { mutableStateOf(false) }
+        val listState = rememberLazyListState()
+        // 第 0 项是固定的「全部」，不参与排序，下标要减掉它
+        val reorderState = rememberReorderableLazyListState(lazyListState = listState) { from, to ->
+            val fromIdx = from.index - 1
+            val toIdx = to.index - 1
+            if (fromIdx in reorderableDevices.indices && toIdx in reorderableDevices.indices) {
+                deviceMoved = true
+                reorderableDevices.add(toIdx, reorderableDevices.removeAt(fromIdx))
+            }
+        }
 
         SharedTransitionLayout {
             AnimatedContent(
@@ -174,6 +218,7 @@ fun AgentDevicePanel(
                     Column(Modifier.fillMaxSize().padding(vertical = 24.dp, horizontal = 16.dp)) {
                         DrawerTitle()
                         LazyColumn(
+                            state = listState,
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
@@ -196,32 +241,107 @@ fun AgentDevicePanel(
                                     onClick = { onSelectDevice(null) },
                                 )
                             }
-                            items(devices, key = { it.id }) { device ->
-                                // 只有图标 + 灯 + 名字；可用 agent 不在抽屉里写
-                                DrawerItem(
-                                    icon = deviceIcon(device),
-                                    name = deviceLabel(device),
-                                    lamp = if (device.online) Lamp.ON else Lamp.OFF,
-                                    subtitle = "",
-                                    dimmed = !device.online,
-                                    isActive = device.id == selectedDeviceId,
-                                    onClick = { onSelectDevice(device.id) },
-                                    onLongClick = {
-                                        // 长按要"有感觉"：先震一下再展开设置
-                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        onDeviceSettings(device.id)
-                                    },
-                                    iconModifier = Modifier.sharedBounds(
-                                        rememberSharedContentState("device_icon_${device.id}"),
-                                        animatedVisibilityScope = this@AnimatedContent,
-                                        resizeMode = SharedTransitionScope.ResizeMode.scaleToBounds(),
-                                    ),
-                                    nameModifier = Modifier.sharedBounds(
-                                        rememberSharedContentState("device_name_${device.id}"),
-                                        animatedVisibilityScope = this@AnimatedContent,
-                                        resizeMode = SharedTransitionScope.ResizeMode.scaleToBounds(),
-                                    ),
-                                )
+                            items(reorderableDevices, key = { it.id }) { device ->
+                                ReorderableItem(state = reorderState, key = device.id) { isDragging ->
+                                    // NionShape 是 @Composable 取值，graphicsLayer 块里拿不到，先取出来
+                                    val cardShape = NionShape
+                                    // 长按：一震之后等 [SETTINGS_GRACE_MS]，期间手指一直没挪开就进设置，不用等松手；
+                                    // 期间挪开过（哪怕又挪回来）= 拖动排序，不进设置；期间松手也直接进设置。
+                                    // 手指位置由下面的 pointerInput 旁听（不消费事件），拖动库只在换位时告诉我们
+                                    val press = remember { DevicePress() }
+                                    Box(
+                                        modifier = Modifier
+                                            // 行被抓起后会跟着手指平移，行内坐标几乎不变；换算成窗口坐标才看得出手指挪了多远
+                                            .onGloballyPositioned { press.coords = it }
+                                            .pointerInput(Unit) {
+                                                awaitEachGesture {
+                                                    // 等真正的按下：awaitEachGesture 在上一次抬手后立刻就开下一轮，
+                                                    // 如果在这里直接清标记，会抢在行的点击回调之前把「刚长按过」清掉，
+                                                    // 点击就把松手当成一次点按（选设备 + 收抽屉）
+                                                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                                    // 新的一次按下：清掉上一次长按留下的标记，普通点按恢复成「选设备」
+                                                    press.longPressed = false
+                                                    rowPress.active = false
+                                                    // Initial 阶段只读不消费：拖动库照常拿到全部事件
+                                                    do {
+                                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                                        event.changes.firstOrNull()?.let { change ->
+                                                            press.pointer = press.coords?.takeIf { it.isAttached }
+                                                                ?.localToRoot(change.position) ?: change.position
+                                                            if (press.armed) {
+                                                                press.maxDistance = maxOf(press.maxDistance, (press.pointer - press.anchor).getDistance())
+                                                            }
+                                                        }
+                                                    } while (event.changes.any { it.pressed })
+                                                    // 手指抬起：这次长按结束，抽屉恢复跟手滑
+                                                    rowPress.active = false
+                                                }
+                                            }
+                                            .longPressDraggableHandle(
+                                                onDragStarted = {
+                                                    deviceMoved = false
+                                                    press.opened = false
+                                                    press.anchor = press.pointer
+                                                    press.maxDistance = 0f
+                                                    press.armed = true
+                                                    press.longPressed = true
+                                                    rowPress.active = true
+                                                    // 抓起要"有感觉"：先震一下
+                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    press.job = scope.launch {
+                                                        delay(SETTINGS_GRACE_MS)
+                                                        // 等完这一小段，手指从没挪开过（比系统触摸容差小）就是要进设置
+                                                        if (!deviceMoved && press.maxDistance < touchSlop) {
+                                                            press.opened = true
+                                                            onDeviceSettings(device.id)
+                                                        }
+                                                    }
+                                                },
+                                                onDragStopped = {
+                                                    press.job?.cancel()
+                                                    press.armed = false
+                                                    when {
+                                                        deviceMoved -> scope.launch { hub.reorderDevices(reorderableDevices.map { it.id }) }
+                                                        // 等待期内就松手了：直接进设置
+                                                        !press.opened -> onDeviceSettings(device.id)
+                                                    }
+                                                },
+                                            )
+                                            // 被抓起的那行略放大、带阴影、浮在其它行上面，和清单抽屉一致
+                                            .graphicsLayer {
+                                                val scale = if (isDragging) 1.03f else 1f
+                                                scaleX = scale
+                                                scaleY = scale
+                                                shadowElevation = if (isDragging) 8.dp.toPx() else 0f
+                                                shape = cardShape
+                                                clip = true
+                                            }
+                                            .zIndex(if (isDragging) 1f else 0f),
+                                    ) {
+                                        // 只有图标 + 灯 + 名字；可用 agent 不在抽屉里写
+                                        DrawerItem(
+                                            icon = deviceIcon(device),
+                                            name = deviceLabel(device),
+                                            lamp = if (device.online) Lamp.ON else Lamp.OFF,
+                                            subtitle = "",
+                                            dimmed = !device.online,
+                                            isActive = device.id == selectedDeviceId,
+                                            // 长按过的这一次松手不算点按：进了设置后拖动被打断，抬手事件没人接，
+                                            // 行的点击会把它当成一次点按去选设备、收起抽屉（跳回 Worker 列表）
+                                            onClick = { if (!press.longPressed) onSelectDevice(device.id) },
+                                            iconModifier = Modifier.sharedBounds(
+                                                rememberSharedContentState("device_icon_${device.id}"),
+                                                animatedVisibilityScope = this@AnimatedContent,
+                                                resizeMode = SharedTransitionScope.ResizeMode.scaleToBounds(),
+                                            ),
+                                            nameModifier = Modifier.sharedBounds(
+                                                rememberSharedContentState("device_name_${device.id}"),
+                                                animatedVisibilityScope = this@AnimatedContent,
+                                                resizeMode = SharedTransitionScope.ResizeMode.scaleToBounds(),
+                                            ),
+                                        )
+                                    }
+                                }
                             }
                         }
 
@@ -257,6 +377,37 @@ private fun DrawerTitle() {
     Spacer(Modifier.height(20.dp))
 }
 
+/** 设备行长按到松手之间为 true：期间抽屉不跟手滑、不结算收起 */
+private class RowPressFlag {
+    var active = false
+}
+
+/** 长按设备后的分辨期：这段时间内手指挪开过算拖动排序，一直没挪开就进设置（150ms 太短，刚起手拖就进去了） */
+private const val SETTINGS_GRACE_MS = 350L
+
+/**
+ * 一次长按设备的过程状态（不是 Compose 状态，改它不触发重组）。
+ *
+ * @property coords 这一行的布局坐标，用来把手指位置换算成窗口坐标
+ * @property pointer 手指当前位置（窗口坐标）
+ * @property anchor 长按触发那一刻的手指位置
+ * @property armed 长按已触发、还没松手：这期间记录手指挪开的最远距离
+ * @property maxDistance 长按触发后手指离开 [anchor] 的最远距离
+ * @property opened 这次长按已经进了设置（松手时不再进一次）
+ * @property longPressed 这次按下触发过长按：松手时行的点击不再当成「选设备」
+ * @property job 分辨期的计时
+ */
+private class DevicePress {
+    var coords: LayoutCoordinates? = null
+    var pointer = Offset.Zero
+    var anchor = Offset.Zero
+    var armed = false
+    var maxDistance = 0f
+    var opened = false
+    var job: Job? = null
+    var longPressed = false
+}
+
 /**
  * 抽屉条目 —— 与清单抽屉的 SidebarChecklistItem 同款：
  * 12dp 圆角、14dp 内边距、选中时 secondaryContainer 底 + 左侧 4×32dp 主色竖条、
@@ -267,7 +418,6 @@ private fun DrawerTitle() {
  * @param subtitle 副文本
  * @param isActive 是否选中
  * @param onClick 点击回调
- * @param onLongClick 长按回调；null 表示不支持长按
  * @param dimmed 是否整体变淡（离线设备）
  * @param subtitleIsError 副文本是否用 error 色（密钥无效）
  * @param iconModifier 图标的共享元素修饰（长按展开设置时飞到顶部）
@@ -281,7 +431,6 @@ private fun DrawerItem(
     subtitle: String,
     isActive: Boolean,
     onClick: () -> Unit,
-    onLongClick: (() -> Unit)? = null,
     dimmed: Boolean = false,
     subtitleIsError: Boolean = false,
     iconModifier: Modifier = Modifier,
@@ -317,11 +466,10 @@ private fun DrawerItem(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .combinedClickable(
+                .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     onClick = onClick,
-                    onLongClick = onLongClick,
                 )
                 .drawBehind {
                     val w = 4.dp.toPx()

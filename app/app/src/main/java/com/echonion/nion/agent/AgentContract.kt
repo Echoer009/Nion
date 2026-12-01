@@ -37,7 +37,7 @@ enum class PairError {
     NOT_FOUND,
     EXPIRED,
     CLAIMED,
-    /** 已经绑满 5 台 */
+    /** 已经绑满 10 台 */
     DEVICE_LIMIT,
     NETWORK,
 }
@@ -351,19 +351,43 @@ sealed interface ScheduleTrigger {
 }
 
 /**
+ * 定时任务的运行方式（协议 §7.9 的 `mode`）。
+ *
+ * 旧手机不发 `mode`，设备按 [NEW] 处理；手机解析缺字段的任务时也按 [NEW]。
+ */
+enum class ScheduleMode {
+    /**
+     * 每次触发新开一个 Worker（默认）。
+     *
+     * 只保留最近 [DeviceSchedule.keep] 个这条任务开出来、未归档的 Worker，更早的由设备自动归档。
+     */
+    NEW,
+
+    /**
+     * 每次触发都发到同一个 Worker。
+     *
+     * `worker` 为空时设备在 `schedule.set` 时建一个默认 Worker（标题 = 任务标题），把 id 写回任务。
+     */
+    SAME,
+}
+
+/**
  * 一条定时任务（协议 §7.9）。
  *
  * 手机生成 [id]，`schedule.set` 用同一个 id 整体替换；任务存在 daemon 的库里，
  * 由 daemon 到点触发 —— 手机关机、断网都照常跑，只要电脑开着。
  *
  * @property id 任务 id（`s_<uuid 去横线>`，手机生成）
- * @property title 任务标题；新开 Worker 时卡片标题是「<title> · MM-dd HH:mm」
+ * @property title 任务标题；`new` 模式新开 Worker 时卡片标题是「<title> · MM-dd HH:mm」
  * @property agent 用哪个 agent（`device.info.agents[].id`，必须是 ready 的）
  * @property cwd 工作目录（必须在设备 roots 之下，协议 §7.8 同样的检查）
  * @property prompt 每次触发交给 agent 的指令
  * @property trigger 触发方式：cron（周期）或 at（一次性）；协议里恰好一种
  * @property enabled false 时保留但不触发
- * @property worker 非空表示每次把 [prompt] 发到这个已有 Worker；null 表示每次新开一个 Worker
+ * @property worker `same` 模式的固定目标 Worker；设备建好默认 Worker 后会把 id 写回这里。
+ *   `new` 模式下无意义
+ * @property mode 每次触发新开 Worker（默认）还是固定一个 Worker
+ * @property keep `new` 模式保留最近几个 Worker（1..=50，默认 3）；只对 `new` 有意义
  * @property nextRun 下次触发时间（设备算的，只在设备 → 手机的 `schedule.list` 里有）
  * @property lastRun 上次触发时间
  * @property lastWorker 上次触发开的 Worker（发到已有 Worker 的方式为 null）
@@ -378,6 +402,8 @@ data class DeviceSchedule(
     val trigger: ScheduleTrigger,
     val enabled: Boolean = true,
     val worker: String? = null,
+    val mode: ScheduleMode = ScheduleMode.NEW,
+    val keep: Int = 3,
     val nextRun: Long? = null,
     val lastRun: Long? = null,
     val lastWorker: String? = null,
@@ -525,6 +551,13 @@ interface AgentHubApi {
 
     /** 删除设备（relay 侧解绑），本地连同其 Worker 一起删掉。 */
     suspend fun removeDevice(deviceId: String): Result<Unit>
+
+    /**
+     * 设备抽屉拖拽排序：顺序只存在手机本地，不发给 relay 或设备。
+     *
+     * @param orderedIds 全部设备 id 的新顺序
+     */
+    suspend fun reorderDevices(orderedIds: List<String>)
 
     /** 让设备重新识别本机 agent（device.detect）。 */
     suspend fun detectAgents(deviceId: String)

@@ -158,8 +158,6 @@ fun SharedTaskList(
         listState = listState,
         innerPadding = innerPadding,
         modifier = modifier,
-        /* 待办区标题占 1 个 item；没有待办时不渲染标题 */
-        headerItemCount = if (showTodoHeader) 1 else 0,
         header = {
             if (showTodoHeader) {
                 item(key = "todo_header", contentType = "header") {

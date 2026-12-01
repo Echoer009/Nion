@@ -114,7 +114,64 @@ fun describeTrigger(trigger: ScheduleTrigger): String = when (val p = triggerToP
     is SchedulePreset.Weekly -> "每周" + p.days.sorted().joinToString("、") { WEEKDAY_NAMES[it] } + " " + hm(p.hour, p.minute)
     is SchedulePreset.EveryHours -> "每 ${p.hours} 小时"
     is SchedulePreset.Once -> formatMoment(p.ms) + " 一次"
-    is SchedulePreset.Custom -> "cron ${p.expr}"
+    is SchedulePreset.Custom -> describeCron(p.expr)
+}
+
+/**
+ * 伙伴设的、表单认不成预设的 cron 翻成一句中文，例如 `0 10 *\/3 * *` →「每 3 天 10:00」。
+ *
+ * 只翻常见写法（每个字段是 `*`、数字、`*\/N`、`a-b`、`a,b`）；翻不出来时写「自定义周期」，
+ * 不把 cron 原文露给用户（原文只在编辑页里作为只读文字出现）。
+ *
+ * @param expr 5 段 cron（分 时 日 月 周）
+ */
+private fun describeCron(expr: String): String {
+    val parts = expr.trim().split(Regex("\\s+"))
+    if (parts.size != 5) return "自定义周期"
+    val (min, hour, dom, mon, dow) = parts
+    // 时刻：时、分都是单个数字才写成 HH:mm；分是数字而时是 */N 时写「每 N 小时的第 m 分」
+    val h = hour.toIntOrNull()
+    val m = min.toIntOrNull() ?: return "自定义周期"
+    val time = when {
+        h != null -> hm(h, m)
+        hour == "*" -> "每小时第 $m 分"
+        hour.startsWith("*/") -> "每 ${hour.drop(2)} 小时第 $m 分"
+        else -> return "自定义周期"
+    }
+    // 日期部分：月、日、周各自翻一段，拼在时刻前面
+    val monthPart = when {
+        mon == "*" -> ""
+        mon.startsWith("*/") -> "每 ${mon.drop(2)} 个月"
+        else -> mon.split(",").joinToString("、") { "$it 月" }
+    }
+    val dayPart = when {
+        dom == "*" -> ""
+        dom.startsWith("*/") -> "每 ${dom.drop(2)} 天"
+        else -> "每月 " + dom.split(",").joinToString("、") { "$it 日" }
+    }
+    val weekPart = when {
+        dow == "*" -> ""
+        else -> {
+            // 单个数字、逗号列表、a-b 区间都认；0 和 7 都是周日
+            fun name(d: String): String? = d.toIntOrNull()?.takeIf { it in 0..7 }?.let { WEEKDAY_NAMES[if (it == 0) 7 else it] }
+            val pieces = dow.split(",").map { piece ->
+                val range = piece.split("-")
+                if (range.size == 2) {
+                    val a = name(range[0]) ?: return "自定义周期"
+                    val b = name(range[1]) ?: return "自定义周期"
+                    "${a}到$b"
+                } else name(piece) ?: return "自定义周期"
+            }
+            "每周" + pieces.joinToString("、")
+        }
+    }
+    val date = listOf(monthPart, dayPart, weekPart).filter { it.isNotEmpty() }.joinToString(" ")
+    // 日期全是 *：时刻是「HH:mm」就是每天，「每 N 小时…」本身已经说清楚
+    return when {
+        date.isEmpty() && h != null -> "每天 $time"
+        date.isEmpty() -> time
+        else -> "$date $time"
+    }
 }
 
 /**

@@ -342,9 +342,10 @@ fun NionApp() {
                     rightPanelWidth = 320.dp,
                     state = dualState,
                     // music 路由左滑呼出音源选择面板（与 tasks 清单/pomodoro 统计同一手势）；
-                    // agent 路由同样左滑呼出设备列表
-                    enableLeftSwipe = currentRoute == "tasks" || currentRoute == "pomodoro" ||
-                        currentRoute == "music" || currentRoute == "agent",
+                    // agent 路由同样左滑呼出设备列表。定时抽屉开着时两边都不滑：横滑留给抽屉里切设备
+                    enableLeftSwipe = (currentRoute == "tasks" || currentRoute == "pomodoro" ||
+                        currentRoute == "music" || currentRoute == "agent") && !agentNav.schedulesOpen,
+                    enableRightSwipe = !(currentRoute == "agent" && agentNav.schedulesOpen),
                     // 内容区背景：沉浸态用「上浅→下深」的歌曲渐变（与状态栏条 top、导航栏 bottom
                     // 两端同色）——补上"呼出侧边栏时主内容卡缩放 (0.95) 四周露出的窗口底"，
                     // 且顶端接住状态栏条不再出现"状态栏浅绿 vs 内容区深绿"的台阶。加在

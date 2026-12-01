@@ -1,7 +1,14 @@
 package com.echonion.nion.ui.agent
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -42,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import com.echonion.nion.agent.AgentDevice
 import com.echonion.nion.agent.AgentHubApi
 import com.echonion.nion.agent.DeviceSchedule
+import com.echonion.nion.agent.ScheduleMode
 import com.echonion.nion.agent.ScheduleTrigger
 import com.echonion.nion.ui.icons.LucideIcons
 import com.echonion.nion.ui.theme.NionAlpha
@@ -79,6 +87,9 @@ fun ScheduleListPage(
     var error by remember { mutableStateOf<String?>(null) }
     val online = device?.online == true
 
+    // 标题、设备选项、任务卡放进一个不带间距的 Column，间距自己写：任务卡（含它上面那段间距）随设备切换整体长出 / 收起，
+    // 空设备时不留多余的空白（外层 Column 的 spacedBy 只在子项之间加间距）
+    Column(Modifier.fillMaxWidth()) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(
             "定时",
@@ -96,6 +107,7 @@ fun ScheduleListPage(
     }
 
     if (!pinned && devices.size > 1) {
+        Spacer(Modifier.height(20.dp))
         UnderlineSelector(
             options = devices.map { it.id to deviceLabel(it) },
             selectedId = device?.id,
@@ -103,32 +115,62 @@ fun ScheduleListPage(
         )
     }
 
-    when {
-        device == null -> Text("没有电脑", style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
-        // 空列表不写示例和说明：标题旁的 + 就是入口
-        schedules.isEmpty() -> Unit
-        else -> Column(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium).background(scheme.surfaceContainerLowest)) {
-            schedules.forEachIndexed { i, schedule ->
-                // 同一张卡里的行之间一条细分隔线，第一行上面不画
-                if (i > 0) HorizontalDivider(color = scheme.surfaceContainerHigh)
-                ScheduleRow(
-                    schedule = schedule,
-                    editable = online,
-                    onClick = { onEdit(schedule) },
-                    onToggle = { on ->
-                        error = null
-                        scope.launch {
-                            hub.setSchedule(device.id, schedule.copy(enabled = on))
-                                .onFailure { error = it.message ?: "没改成" }
-                        }
-                    },
-                )
+    // 切设备时任务卡换场：旧卡先淡出，高度用弹簧从旧卡长到 / 缩到新卡（空设备 = 0），新卡随后淡入。
+    // 按设备 id 区分内容：同一台电脑里开关任务、任务列表刷新都不换场，只在切设备时动
+    AnimatedContent(
+        targetState = DeviceSchedules(device, schedules),
+        contentKey = { it.device?.id },
+        transitionSpec = {
+            // 旧卡 90ms 先走，新卡等高度长出一截再淡入，避免两张卡叠在一起
+            (fadeIn(tween(220, delayMillis = 90)) togetherWith fadeOut(tween(90))) using
+                // 高度变化：临界阻尼弹簧，不回弹；不裁切，避免长出时卡片圆角被切成直角
+                SizeTransform(clip = false) { _, _ -> spring(dampingRatio = 1f, stiffness = Spring.StiffnessMediumLow) }
+        },
+        label = "scheduleDeviceList",
+    ) { state ->
+        val shown = state.device
+        when {
+            shown == null -> Column {
+                Spacer(Modifier.height(20.dp))
+                Text("没有电脑", style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
+            }
+            // 空列表不写示例和说明：标题旁的 + 就是入口；高度为 0，换场时卡片收成这里
+            state.schedules.isEmpty() -> Spacer(Modifier.fillMaxWidth())
+            else -> Column {
+                Spacer(Modifier.height(20.dp))
+                Column(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium).background(scheme.surfaceContainerLowest)) {
+                    state.schedules.forEachIndexed { i, schedule ->
+                        // 同一张卡里的行之间一条细分隔线，第一行上面不画
+                        if (i > 0) HorizontalDivider(color = scheme.surfaceContainerHigh)
+                        ScheduleRow(
+                            schedule = schedule,
+                            editable = shown.online,
+                            onClick = { onEdit(schedule) },
+                            onToggle = { on ->
+                                error = null
+                                scope.launch {
+                                    hub.setSchedule(shown.id, schedule.copy(enabled = on))
+                                        .onFailure { error = it.message ?: "没改成" }
+                                }
+                            },
+                        )
+                    }
+                }
             }
         }
+    }
     }
 
     error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = scheme.error) }
 }
+
+/**
+ * 定时列表换场时的一帧数据：哪台电脑和它的任务。换场期间旧卡拿着旧的这份数据淡出，不会被新设备的任务顶掉。
+ *
+ * @property device 电脑；null 表示一台都没有
+ * @property schedules 这台电脑的定时任务
+ */
+private data class DeviceSchedules(val device: AgentDevice?, val schedules: List<DeviceSchedule>)
 
 /**
  * 一条定时任务：左边名字 + 什么时候跑，右边开关。
@@ -253,8 +295,10 @@ fun ScheduleEditPage(
             prompt = draft.prompt.trim(),
             trigger = trigger,
             enabled = base == null || trigger is ScheduleTrigger.At || base.enabled,
-            // 手机上存的任务每次都开新对话（见 ScheduleEditorFields）
-            worker = null,
+            mode = draft.mode,
+            keep = draft.keep,
+            // SAME：沿用原来的默认 Worker；新建或从 NEW 切过来时留空，由电脑建一个（协议 §7.9）
+            worker = if (draft.mode == ScheduleMode.SAME) base?.worker?.takeIf { base.mode == ScheduleMode.SAME } else null,
         )
         call({ hub.setSchedule(device.id, schedule) }, onDone)
     }

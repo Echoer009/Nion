@@ -124,12 +124,23 @@ fun WeekdayPicker(days: Set<Int>, onToggle: (Int) -> Unit) {
  * @param onSelect 点某个间隔时触发
  */
 @Composable
-fun HourIntervalPicker(hours: Int, onSelect: (Int) -> Unit) {
+fun HourIntervalPicker(hours: Int, onSelect: (Int) -> Unit) =
+    NumberChips(values = listOf(1, 2, 3, 4, 6, 8, 12), selected = hours, onSelect = onSelect)
+
+/**
+ * 一排等宽的数字胶囊，单选，选中主色实心（每隔几小时、保留几个 Worker 共用）。
+ *
+ * @param values 可选的数
+ * @param selected 当前选中的数
+ * @param onSelect 点某个数时触发，传入那个数
+ */
+@Composable
+fun NumberChips(values: List<Int>, selected: Int, onSelect: (Int) -> Unit) {
     val scheme = MaterialTheme.colorScheme
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        listOf(1, 2, 3, 4, 6, 8, 12).forEach { n ->
+        values.forEach { n ->
             key(n) {
-                val on = n == hours
+                val on = n == selected
                 Box(
                     modifier = Modifier
                         .weight(1f)

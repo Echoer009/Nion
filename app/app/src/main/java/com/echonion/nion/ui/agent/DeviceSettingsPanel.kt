@@ -66,6 +66,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.echonion.nion.agent.AgentDevice
@@ -309,17 +311,22 @@ private fun washColor(): Color = MaterialTheme.colorScheme.surfaceContainerLowes
 private fun DeviceNameEditor(name: String, editable: Boolean, nameModifier: Modifier, onSave: (String) -> Unit) {
     val scheme = MaterialTheme.colorScheme
     var editing by remember { mutableStateOf(false) }
-    var draft by remember(name) { mutableStateOf(name) }
+    // 用 TextFieldValue 才能控制光标：进入编辑时光标放在名字末尾（String 版本默认放在开头）
+    var draft by remember(name) { mutableStateOf(TextFieldValue(name, TextRange(name.length))) }
     val focus = remember { FocusRequester() }
 
     fun commit() {
-        val value = draft.trim()
+        val value = draft.text.trim()
         editing = false
-        if (value.isNotEmpty() && value != name) onSave(value) else draft = name
+        if (value.isNotEmpty() && value != name) onSave(value) else draft = TextFieldValue(name, TextRange(name.length))
     }
 
     if (editing) {
-        LaunchedEffect(Unit) { focus.requestFocus() }
+        LaunchedEffect(Unit) {
+            // 每次点开都从末尾接着改（上次编辑可能把光标留在中间）
+            draft = draft.copy(selection = TextRange(draft.text.length))
+            focus.requestFocus()
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             BasicTextField(
                 value = draft,
@@ -337,8 +344,17 @@ private fun DeviceNameEditor(name: String, editable: Boolean, nameModifier: Modi
                         drawLine(scheme.primary, androidx.compose.ui.geometry.Offset(0f, y), androidx.compose.ui.geometry.Offset(size.width, y), 2.dp.toPx())
                     },
             )
-            IconButton(onClick = { commit() }, enabled = draft.isNotBlank()) {
-                Icon(LucideIcons.Check, contentDescription = "保存名字", tint = scheme.primary)
+            // 不用 IconButton：它固定 48dp 高，比名字那一行高，一进编辑整个头部就被撑高、下面的设置全往下跳。
+            // 28dp 的点击区不超过 titleLarge 的行高，编辑态和展示态一样高
+            Spacer(Modifier.width(6.dp))
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .clickable(enabled = draft.text.isNotBlank()) { commit() },
+            ) {
+                Icon(LucideIcons.Check, contentDescription = "保存名字", Modifier.size(20.dp), tint = scheme.primary)
             }
         }
     } else {

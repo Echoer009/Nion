@@ -44,7 +44,9 @@ class AgentStore(context: Context) :
         db.execSQL(
             "CREATE TABLE devices(" +
                 "id TEXT PRIMARY KEY, sign_pub TEXT NOT NULL, box_pub TEXT NOT NULL, box_sig TEXT NOT NULL, " +
-                "online INTEGER NOT NULL DEFAULT 0, last_seen INTEGER, paired_at INTEGER NOT NULL, info TEXT)",
+                "online INTEGER NOT NULL DEFAULT 0, last_seen INTEGER, paired_at INTEGER NOT NULL, info TEXT, " +
+                // sort：抽屉里的手动顺序；NULL = 没拖过，排在拖过的后面、按配对时间
+                "sort INTEGER)",
         )
         db.execSQL(
             "CREATE TABLE workers(" +
@@ -96,6 +98,7 @@ class AgentStore(context: Context) :
      * 主键 (device_id, id) —— 任务 id 由手机生成，跨设备可能重复，所以要带设备。
      * 触发方式整块存 JSON（`trigger` 列，与协议的 trigger 对象同形），不拆成 cron/at 两列：
      * 以后加 `event` 之类的新 kind 时不用再改表结构。
+     * `mode` / `keep`（协议 §7.9）是普通字段：旧版本的快照没有它们，升级时按 new / 3 补上。
      *
      * @param db 可写库
      */
@@ -104,7 +107,8 @@ class AgentStore(context: Context) :
             "CREATE TABLE schedules(" +
                 "device_id TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, agent TEXT NOT NULL, " +
                 "cwd TEXT NOT NULL, prompt TEXT NOT NULL, trigger TEXT NOT NULL, enabled INTEGER NOT NULL, " +
-                "worker TEXT, next_run INTEGER, last_run INTEGER, last_worker TEXT, last_error TEXT, " +
+                "worker TEXT, mode TEXT NOT NULL DEFAULT 'new', keep INTEGER NOT NULL DEFAULT 3, " +
+                "next_run INTEGER, last_run INTEGER, last_worker TEXT, last_error TEXT, " +
                 "PRIMARY KEY(device_id, id))",
         )
     }
@@ -153,6 +157,15 @@ class AgentStore(context: Context) :
             if (oldVersion <= 6) {
                 // Worker 层级、排序、归档、删除中（协议 §7.10）；旧行按顶层处理
                 HIERARCHY_COLUMNS.split(", ").forEach { db.execSQL("ALTER TABLE workers ADD COLUMN $it") }
+            }
+            if (oldVersion <= 7) {
+                // 定时任务新增 mode / keep（协议 §7.9）；旧快照按 new / 3 补齐
+                db.execSQL("ALTER TABLE schedules ADD COLUMN mode TEXT NOT NULL DEFAULT 'new'")
+                db.execSQL("ALTER TABLE schedules ADD COLUMN keep INTEGER NOT NULL DEFAULT 3")
+            }
+            if (oldVersion <= 8) {
+                // 设备手动排序；旧行为 NULL，仍按配对时间排
+                db.execSQL("ALTER TABLE devices ADD COLUMN sort INTEGER")
             }
             return
         }
@@ -323,13 +336,32 @@ class AgentStore(context: Context) :
     /**
      * 读出全部已配对设备。
      *
-     * @return 按配对时间升序的设备列表
+     * @return 拖过的按手动顺序在前，没拖过的（含新配对的）按配对时间接在后面
      */
     fun devices(): List<AgentDevice> =
         readableDatabase.rawQuery(
-            "SELECT id, sign_pub, box_pub, online, last_seen, paired_at, info FROM devices ORDER BY paired_at ASC",
+            "SELECT id, sign_pub, box_pub, online, last_seen, paired_at, info FROM devices " +
+                "ORDER BY sort IS NULL, sort ASC, paired_at ASC",
             null,
         ).use { c -> buildList { while (c.moveToNext()) add(readDevice(c)) } }
+
+    /**
+     * 写设备抽屉的手动顺序（一个事务内整列重写）。
+     *
+     * @param orderedIds 全部设备 id 的新顺序
+     */
+    fun writeDeviceOrder(orderedIds: List<String>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            orderedIds.forEachIndexed { i, id ->
+                db.execSQL("UPDATE devices SET sort=? WHERE id=?", arrayOf<Any>(i.toLong(), id))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
 
     /**
      * 按 id 读一台设备。
@@ -1030,7 +1062,8 @@ class AgentStore(context: Context) :
     fun schedules(): Map<String, List<DeviceSchedule>> =
         readableDatabase.rawQuery(
             "SELECT device_id, id, title, agent, cwd, prompt, trigger, enabled, worker, " +
-                "next_run, last_run, last_worker, last_error FROM schedules ORDER BY device_id ASC, id ASC",
+                "next_run, last_run, last_worker, last_error, mode, keep " +
+                "FROM schedules ORDER BY device_id ASC, id ASC",
             null,
         ).use { c ->
             val grouped = LinkedHashMap<String, MutableList<DeviceSchedule>>()
@@ -1088,6 +1121,12 @@ class AgentStore(context: Context) :
         put("trigger", AgentJson.stringify(AgentProtocol.encodeScheduleTrigger(schedule.trigger)))
         put("enabled", if (schedule.enabled) 1 else 0)
         put("worker", schedule.worker)
+        // 协议取值就是库里存的值；解析时旧行 / 缺列都按 new / 3 兜底
+        put("mode", when (schedule.mode) {
+            ScheduleMode.NEW -> "new"
+            ScheduleMode.SAME -> "same"
+        })
+        put("keep", schedule.keep)
         put("next_run", schedule.nextRun)
         put("last_run", schedule.lastRun)
         put("last_worker", schedule.lastWorker)
@@ -1119,6 +1158,13 @@ class AgentStore(context: Context) :
             lastRun = c.longOrNull(from + 9),
             lastWorker = c.stringOrNull(from + 10),
             lastError = c.stringOrNull(from + 11),
+            // 旧行 / 旧手机没有 mode 列时按 new；不认识的取值同样按 new
+            mode = when (c.stringOrNull(from + 12)) {
+                "same" -> ScheduleMode.SAME
+                else -> ScheduleMode.NEW
+            },
+            // 旧行升级时已被 ALTER TABLE 补成协议缺省 3
+            keep = c.getInt(from + 13),
         )
     }
 
@@ -1410,8 +1456,11 @@ class AgentStore(context: Context) :
     private companion object {
         const val DB_NAME = "nion_agent.db"
 
-        /** 库版本：5 → 6 加了定时任务表与 workers.schedule 列（协议 §7.9 / §7.2）；6 → 7 加 Worker 层级列（§7.10） */
-        const val VERSION = 7
+        /**
+         * 库版本：5 → 6 加了定时任务表与 workers.schedule 列（协议 §7.9 / §7.2）；6 → 7 加 Worker 层级列（§7.10）；
+         * 7 → 8 给定时任务加 mode / keep（§7.9）；8 → 9 给设备加手动排序列 sort。
+         */
+        const val VERSION = 9
 
         /**
          * workers 表的层级列（协议 §7.10），建表与升级共用一份。

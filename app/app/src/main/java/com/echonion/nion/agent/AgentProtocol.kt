@@ -764,6 +764,9 @@ object AgentProtocol {
      * 触发方式编成 `trigger` 对象（`{"kind":"cron","expr":…}` / `{"kind":"at","ms":…}`）：
      * 以后加 `event` 之类的新 kind 时只多一个分支，不必再改 `schedule` 的其它字段。
      *
+     * `mode` / `keep`（协议 §7.9）总是显式下发：`new` 模式的自动归档靠 `keep`，
+     * `same` 模式的默认 Worker 由设备在 `worker` 为空时建。
+     *
      * @param req 手机生成的请求 id，设备原样带回
      * @param schedule 任务（`next_run` / `last_*` 这些设备侧字段不发给设备）
      * @return 业务消息
@@ -780,6 +783,12 @@ object AgentProtocol {
             "trigger" to encodeScheduleTrigger(schedule.trigger),
             "enabled" to schedule.enabled,
             "worker" to schedule.worker,
+            // 协议取值是小写：new = 每次新开，same = 固定一个 Worker
+            "mode" to when (schedule.mode) {
+                ScheduleMode.NEW -> "new"
+                ScheduleMode.SAME -> "same"
+            },
+            "keep" to schedule.keep,
         ),
     )
 
@@ -1118,6 +1127,13 @@ object AgentProtocol {
             // 设备一定会带 enabled；缺了按"启用"处理，免得界面把任务显示成关掉的
             enabled = map.bool("enabled") ?: true,
             worker = map.str("worker"),
+            // 旧 daemon 不带 mode：按 new（每次新开 Worker）解析；不认识的新取值同样按 new 兜底
+            mode = when (map.str("mode")) {
+                "same" -> ScheduleMode.SAME
+                else -> ScheduleMode.NEW
+            },
+            // 旧 daemon 不带 keep：按 3 解析（协议缺省值）
+            keep = map.long("keep")?.toInt() ?: 3,
             nextRun = map.long("next_run"),
             lastRun = map.long("last_run"),
             lastWorker = map.str("last_worker"),

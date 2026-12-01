@@ -4,8 +4,16 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.key
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.layout.layout
+import androidx.compose.runtime.derivedStateOf
+import kotlin.math.roundToInt
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.geometry.CornerRadius
@@ -80,6 +88,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.echonion.nion.agent.AgentHubApi
 import com.echonion.nion.agent.AgentWorker
+import com.echonion.nion.agent.DeviceSchedule
 import com.echonion.nion.agent.WorkerState
 import com.echonion.nion.ui.components.SectionHeader
 import com.echonion.nion.ui.icons.LucideIcons
@@ -308,8 +317,27 @@ fun AgentScreen(
     // 定时任务浮层是否展开（页头闹钟按钮打开）
     var showSchedules by remember { mutableStateOf(false) }
     BackHandler(enabled = showSchedules) { showSchedules = false }
-    // 全部设备的定时任务：给定时任务开出来的 Worker 卡片标上任务名
+    // 同步给外层：开着时 NionApp 关掉侧栏横滑（离开 Agent 页时复位，免得别的页也滑不动）
+    DisposableEffect(showSchedules) {
+        nav.schedulesOpen = showSchedules
+        onDispose { nav.schedulesOpen = false }
+    }
+    // 定时抽屉的开合：标题栏颜色、抽屉颜色与高度、后面列表的后退同时走一条 iOS 曲线，内容另外淡入淡出
+    val scheduleMotion = remember { ScheduleDrawerMotion() }
+    LaunchedEffect(showSchedules) { scheduleMotion.animateTo(showSchedules) }
+    // 标题栏与抽屉共用的颜色两端：页面米色 → 抽屉色（和底部导航栏同色）
+    val pageColor = MaterialTheme.colorScheme.background
+    val sheetColor = MaterialTheme.colorScheme.surfaceContainer
+    // 此刻标题栏和抽屉的底色（绘制阶段调用，每帧只重画）
+    val drawerColor = { scheduleDrawerColor(pageColor, sheetColor, scheduleMotion.progress.value) }
+    // 收起动画走完才移出组合：只在「是否为 0」翻转时重组，不随每帧进度重组
+    val scheduleComposed by remember { derivedStateOf { scheduleMotion.progress.value > 0f } }
+    // 全部设备的定时任务：任务行挂进 Worker 列表，开出来的 Worker 挂在它下面
     val schedules by hub.schedules.collectAsState()
+    // 点任务行时打开定时任务抽屉并直接进这条的编辑页
+    var editSchedule by remember { mutableStateOf<DeviceSchedule?>(null) }
+    // 抽屉收起后清掉：下次点标题栏闹钟打开的是列表，不是上次那条的编辑页
+    LaunchedEffect(showSchedules) { if (!showSchedules) editSchedule = null }
     BackHandler(enabled = nav.showConnect) {
         nav.showConnect = false
         nav.pairUri = null
@@ -339,8 +367,10 @@ fun AgentScreen(
 
     // 左抽屉的设备过滤按「所在分组」算：跨设备子 Worker 跟着父出现在父的设备下（D13）
     val groupedWorkers = if (deviceFilter == null) workers else workers.filter { it.groupDeviceId == deviceFilter }
-    val activeTree = remember(groupedWorkers, devices) {
-        buildWorkerTree(groupedWorkers.filter { it.state != WorkerState.ARCHIVED }, devices.map { it.id })
+    val activeTree = remember(groupedWorkers, devices, schedules, deviceFilter) {
+        // 左抽屉按设备过滤时，定时任务也只放那台的
+        val visibleSchedules = if (deviceFilter == null) schedules else schedules.filterKeys { it == deviceFilter }
+        buildWorkerTree(groupedWorkers.filter { it.state != WorkerState.ARCHIVED }, visibleSchedules, devices.map { it.id })
     }
     // 归档区：按设备分组（跟着父的分组走），组内按归档时间倒序；平铺不缩进，父子关系在详情页看
     val archivedByDevice = remember(groupedWorkers, devices) {
@@ -352,6 +382,14 @@ fun AgentScreen(
             .map { (id, list) -> id to list.sortedByDescending { it.archivedAt ?: it.updatedAt } }
     }
     val archivedCount = archivedByDevice.sumOf { it.second.size }
+    // 归档区的行：平铺不缩进（父子关系在详情页看），按设备分段，交给列表的不可拖区渲染
+    val archivedRows = remember(archivedByDevice) {
+        archivedByDevice.flatMap { (deviceId, list) ->
+            list.map { w ->
+                WorkerRow(worker = w, parentId = null, depth = 0, isGroupFirst = false, isGroupLast = true, sectionKey = deviceId)
+            }
+        }
+    }
 
     // ── 多选（长按进入）：选中集合；选中项里有没有已归档 / 未归档的，决定顶栏给哪些按钮 ──
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -430,7 +468,13 @@ fun AgentScreen(
                             onOpenCompanion = onOpenCompanion,
                             // 还没连过电脑时没有可定时的地方，不给入口；抽屉开着时再点一次闹钟收起
                             onOpenSchedules = if (devices.isEmpty()) null else { { showSchedules = !showSchedules } },
-                            joined = showSchedules,
+                            // 标题栏底色按「标题栏」段淡入淡出（只动透明度：插到 Transparent 会中途发灰）；
+                            // 绘制阶段读时钟，每帧只重画底色
+                            // 标题栏底色和抽屉底色永远同一个值（见 [scheduleDrawerColor]）；收起时一起褪回米色，交界处没有线。
+                            // 完全收起时不画，露出页面原来的底
+                            backdrop = Modifier.drawBehind {
+                                if (scheduleMotion.progress.value > 0f) drawRect(drawerColor())
+                            },
                         )
                     },
                     floatingActionButton = {
@@ -459,31 +503,61 @@ fun AgentScreen(
                         }
                     },
                 ) { innerPadding ->
+                    // 定时抽屉开着时，下面的列表往后退一层：从顶边中点缩小 5%、下沉 10dp、圆角，和抽屉同一条曲线。
+                    // 收起时列表回位把视线拉走，标题栏颜色怎么褪的就不显眼（参考 Vaul 抽屉的背景缩放）。
+                    // 只退列表，标题栏和抽屉不动；绘制阶段读进度，每帧不重组
+                    Box(
+                        Modifier.fillMaxSize().graphicsLayer {
+                            val p = scheduleMotion.progress.value
+                            if (p > 0f) {
+                                transformOrigin = TransformOrigin(0.5f, 0f)
+                                scaleX = 1f - 0.05f * p
+                                scaleY = 1f - 0.05f * p
+                                translationY = 10.dp.toPx() * p
+                                shape = RoundedCornerShape(16.dp * p)
+                                clip = true
+                            }
+                        },
+                    ) {
                     if (devices.isEmpty()) {
                         // 还没连过电脑：引导卡代替空状态
                         ConnectGuide(
                             onConnect = { nav.showConnect = true },
                             modifier = Modifier.padding(innerPadding),
                         )
-                    } else if (groupedWorkers.isEmpty() && pendingCount == 0) {
+                    } else if (activeTree.isEmpty() && archivedCount == 0 && pendingCount == 0) {
                         AgentEmptyView(
                             title = "暂无 Worker",
                             modifier = Modifier.padding(innerPadding),
                         )
                     } else {
-                        // 待你拍板区占几行：ReorderableTreeList 要按绝对索引换算拖拽位置
-                        val pendingRows = if (pendingCount > 0) 1 + pendingCount else 0
                         ReorderableTreeList(
                             items = activeTree,
+                            // 归档区就是列表的不可拖区：同一个 key，归档时卡片从原位滑到下面，取消归档时滑回去；
+                            // 收起时整段移出，展开时整段按位移动画铺开，和任务页的已完成区同一套动画
+                            footerItems = if (archiveOpen) archivedRows else emptyList(),
                             selectedIds = selectedIds,
                             isSelectionMode = selectionMode,
-                            onToggleSelection = { id -> selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id },
-                            onClick = { row -> onOpenWorker(row.worker.id, cardBounds.getOrPut(row.id) { CardBounds() }.rect) },
-                            // 拖动只在同设备、同父级内排顺序，不改主子关系（D7）
+                            // 任务行（s_…）不是 Worker，不进选中集合：长按任务行组选时只选上它下面的 Worker
+                            onToggleSelection = { id ->
+                                if (!id.startsWith("s_")) selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
+                            },
+                            // 任务行：打开定时任务抽屉直接进它的设置；Worker 行：进对话
+                            onClick = { row ->
+                                val w = row.worker
+                                if (w == null) {
+                                    editSchedule = row.schedule
+                                    showSchedules = true
+                                } else {
+                                    onOpenWorker(w.id, cardBounds.getOrPut(row.id) { CardBounds() }.rect)
+                                }
+                            },
+                            // 拖动只在同设备、同父级内排顺序，不改主子关系（D7）；任务行不参与排序
                             dropPolicy = DropPolicy.SiblingsOnly,
                             onDrop = { draggedId, parentId, siblingIds ->
                                 val dragged = workers.firstOrNull { it.id == draggedId }
-                                if (dragged != null) {
+                                // 挂在任务行下面的 Worker 按创建时间排，不存顺序
+                                if (dragged != null && parentId?.startsWith("s_") != true) {
                                     // 跨设备子 Worker 的顺序存在它自己的设备上；同父级里各设备各发各的
                                     siblingIds.mapNotNull { id -> workers.firstOrNull { it.id == id } }
                                         .groupBy { it.deviceId }
@@ -495,32 +569,44 @@ fun AgentScreen(
                             listState = listState,
                             innerPadding = innerPadding,
                             modifier = Modifier.fillMaxSize(),
-                            headerItemCount = pendingRows,
+                            // 每张 Worker 卡片独立：行距 8dp、子 Worker 每层右移 16dp，都加在浮起层外，阴影只包卡片
+                            rowGap = gap(8.dp),
+                            indentPerDepth = 16.dp,
+                            // 设备分组头：独立的列表项，不跟着拖拽浮起；同台设备的普通 Worker 段不再画一次
+                            sectionHeader = { key ->
+                                if (!key.endsWith(PLAIN_SECTION)) {
+                                    val device = devices.firstOrNull { it.id == key }
+                                    DeviceSectionHeader(
+                                        icon = deviceIcon(device),
+                                        name = if (device == null) "已删除的设备" else deviceLabel(device),
+                                    )
+                                }
+                            },
                             row = { row, isSelected, isGroupSelected, isDragging, onClick ->
-                                Column {
-                                    // 每台设备的第一行上面画设备分组头。按拖拽中的实时顺序算：换到第一位的行接过分组头；
-                                    // 正被拖着的那行不画，免得分组头跟着手指飘走
-                                    val idx = reorderableItems.indexOfFirst { it.id == row.id }
-                                    val sectionFirst = idx == 0 || (idx > 0 && reorderableItems[idx - 1].sectionKey != row.sectionKey)
-                                    if (sectionFirst && !isDragging) {
-                                        val device = devices.firstOrNull { it.id == row.sectionKey }
-                                        DeviceSectionHeader(
-                                            icon = deviceIcon(device),
-                                            name = if (device == null) "已删除的设备" else deviceLabel(device),
-                                        )
-                                    }
+                                val w = row.worker
+                                if (w == null) {
+                                    ScheduleCard(
+                                        schedule = row.schedule!!,
+                                        selected = isSelected || isGroupSelected,
+                                        onClick = onClick,
+                                    )
+                                } else {
                                     WorkerCard(
-                                        worker = row.worker,
-                                        depth = row.depth,
+                                        worker = w,
                                         bounds = cardBounds.getOrPut(row.id) { CardBounds() },
-                                        scheduleTitle = row.worker.schedule?.let { id ->
-                                            schedules[row.worker.deviceId]?.firstOrNull { it.id == id }?.title ?: "定时"
+                                        // 挂在任务行下面的不用再写任务名；任务删了、成了普通顶层的才写
+                                        scheduleTitle = if (row.parentId?.startsWith("s_") == true) null else w.schedule?.let { id ->
+                                            schedules[w.deviceId]?.firstOrNull { it.id == id }?.title ?: "定时"
                                         },
                                         // 跨设备子 Worker：卡片上写实际运行的设备
-                                        runDeviceName = if (row.worker.deviceId != row.worker.groupDeviceId) deviceNames[row.worker.deviceId] ?: row.worker.deviceId else null,
+                                        runDeviceName = if (w.deviceId != w.groupDeviceId) deviceNames[w.deviceId] ?: w.deviceId else null,
                                         selected = isSelected || isGroupSelected,
                                         dragging = isDragging,
                                         onClick = onClick,
+                                        // 归档区（不可拖区）没有列表接管长按：长按直接加入多选
+                                        onLongClick = if (w.state == WorkerState.ARCHIVED) {
+                                            { selectedIds = selectedIds + row.id }
+                                        } else null,
                                     )
                                 }
                             },
@@ -571,51 +657,19 @@ fun AgentScreen(
                                     }
                                 }
                             },
-                            footer = {
-                                // ── 已归档：整个列表最底下，默认折叠；展开后按设备分组，可长按多选 ──
+                            footerHeader = {
+                                // ── 已归档：整个列表最底下，默认折叠 ──
                                 if (archivedCount > 0) {
-                                    item(key = "archive_header") {
-                                        ArchiveHeader(count = archivedCount, open = archiveOpen, onToggle = { archiveOpen = !archiveOpen })
-                                    }
-                                    if (archiveOpen) {
-                                        archivedByDevice.forEach { (deviceId, list) ->
-                                            item(key = "archive_dev_$deviceId") {
-                                                val device = devices.firstOrNull { it.id == deviceId }
-                                                DeviceSectionHeader(
-                                                    icon = deviceIcon(device),
-                                                    name = if (device == null) "已删除的设备" else deviceLabel(device),
-                                                )
-                                            }
-                                            items(list, key = { "arch_${it.id}" }) { worker ->
-                                                val bounds = remember(worker.id) { CardBounds() }
-                                                // WorkerCard 自带上下 4dp 间距，这里不再垫
-                                                Box(Modifier.animateItem()) {
-                                                    WorkerCard(
-                                                        worker = worker,
-                                                        depth = 0,
-                                                        bounds = bounds,
-                                                        scheduleTitle = null,
-                                                        runDeviceName = if (worker.deviceId != worker.groupDeviceId) deviceNames[worker.deviceId] ?: worker.deviceId else null,
-                                                        selected = worker.id in selectedIds,
-                                                        dragging = false,
-                                                        onClick = {
-                                                            if (selectionMode) {
-                                                                selectedIds = if (worker.id in selectedIds) selectedIds - worker.id else selectedIds + worker.id
-                                                            } else {
-                                                                onOpenWorker(worker.id, bounds.rect)
-                                                            }
-                                                        },
-                                                        // 归档区不可拖：长按直接进多选
-                                                        onLongClick = { selectedIds = selectedIds + worker.id },
-                                                    )
-                                                }
-                                            }
+                                    item(key = "archive_header", contentType = "header") {
+                                        Box(Modifier.animateItem(placementSpec = spring(dampingRatio = 1.0f, stiffness = Spring.StiffnessMediumLow))) {
+                                            ArchiveHeader(count = archivedCount, open = archiveOpen, onToggle = { archiveOpen = !archiveOpen })
                                         }
                                     }
                                 }
                             },
                         )
                     }
+                    } // end 列表后退 Box
                 }
 
                 if (confirmDelete) {
@@ -671,28 +725,27 @@ fun AgentScreen(
                 )
             }
 
-            // 定时任务抽屉：从标题栏下方往下拉出来，收起时缩回标题栏；遮罩单独淡入淡出
-            AnimatedVisibility(
-                visible = showSchedules,
-                enter = EnterTransition.None,
-                exit = ExitTransition.None,
-            ) {
+            // 定时任务抽屉：顶边贴着标题栏，下沿按「长出」段往下长；内容不跟着移动，按「淡入」段出现
+            if (showSchedules || scheduleComposed) {
                 ScheduleOverlay(
                     hub = hub,
                     devices = devices,
                     initialDeviceId = deviceFilter,
+                    initialEdit = editSchedule,
                     onDismiss = { showSchedules = false },
-                    scrimModifier = Modifier.animateEnterExit(
-                        enter = fadeIn(tween(300, easing = FastOutSlowInEasing)),
-                        exit = fadeOut(tween(250, easing = FastOutSlowInEasing)),
-                    ),
-                    sheetModifier = Modifier.animateEnterExit(
-                        // 顶边固定在标题栏下沿，高度从 0 长到内容高度：像从标题栏身后拉下来
-                        enter = expandVertically(tween(380, easing = FastOutSlowInEasing), expandFrom = Alignment.Top) +
-                            fadeIn(tween(200)),
-                        exit = shrinkVertically(tween(300, easing = FastOutSlowInEasing), shrinkTowards = Alignment.Top) +
-                            fadeOut(tween(250, delayMillis = 50)),
-                    ),
+                    sheetModifier = Modifier
+                        // 只露出抽屉的上面一截：内容按最终位置排好不动，下沿往下长时一点点露出来（不是从标题栏后面拉出来）。
+                        // 进度在布局阶段读取：每帧只重新布局，不重组抽屉内容
+                        .clipToBounds()
+                        .layout { measurable, constraints ->
+                            val placeable = measurable.measure(constraints)
+                            // 内容按最终位置排好不动，下沿往下长时一点点露出来，收起时再被下沿收回
+                            val h = (placeable.height * scheduleMotion.progress.value).roundToInt()
+                            layout(placeable.width, h) { placeable.place(0, 0) }
+                        },
+                    sheetColor = drawerColor,
+                    // 内容透明度在绘制阶段读：每帧只重画。打开时最后淡入，收起时最先淡出
+                    contentAlpha = { scheduleMotion.content.value },
                 )
             }
 
@@ -716,7 +769,7 @@ fun AgentScreen(
  * @param onOpenDrawer 点菜单时触发
  * @param onOpenCompanion 点伙伴图标时触发
  * @param onOpenSchedules 点闹钟（定时任务）时触发；null 时不显示这个按钮
- * @param joined 定时抽屉开着：标题栏换成抽屉的颜色，和抽屉连成一整块
+ * @param backdrop 画在标题栏底下的抽屉色（调用方按定时抽屉的时钟画：打开时整块淡入，收起时从下往上被收走）
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -726,18 +779,10 @@ private fun AgentTopBar(
     onOpenDrawer: () -> Unit,
     onOpenCompanion: () -> Unit,
     onOpenSchedules: (() -> Unit)?,
-    joined: Boolean = false,
+    backdrop: Modifier = Modifier,
 ) {
-    // 抽屉开着时标题栏换成抽屉的颜色，两块连成一整片。
-    // 只动透明度、不在颜色之间插值：Color.Transparent 是「透明的黑」，直接从它插值到抽屉色，
-    // 中途会闪出一帧发灰的暗色，看起来就是标题栏和抽屉对不上
-    val barAlpha by animateFloatAsState(
-        if (joined) 1f else 0f,
-        tween(200, easing = FastOutSlowInEasing),
-        label = "agentTopBarAlpha",
-    )
-    val barColor = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = barAlpha)
     TopAppBar(
+        modifier = backdrop,
         navigationIcon = {
             IconButton(onClick = onOpenDrawer) {
                 Icon(LucideIcons.Menu, contentDescription = "设备", tint = MaterialTheme.colorScheme.onSurface)
@@ -745,7 +790,17 @@ private fun AgentTopBar(
         },
         actions = {
             if (onOpenSchedules != null) {
-                IconButton(onClick = onOpenSchedules) {
+                // 不带水波纹：抽屉开合本身就是反馈，按钮上再冒一圈灰会和抽屉各走各的
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = onOpenSchedules,
+                        ),
+                ) {
                     Icon(LucideIcons.AlarmClock, contentDescription = "定时任务", tint = MaterialTheme.colorScheme.onSurface)
                 }
             }
@@ -771,65 +826,85 @@ private fun AgentTopBar(
                 }
             }
         },
-        colors = TopAppBarDefaults.topAppBarColors(containerColor = barColor),
+        colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
     )
 }
 
 /**
- * Worker 列表的一行（[ReorderableTreeList] 的 [TreeRow]）。
+ * Worker 列表的一行（[ReorderableTreeList] 的 [TreeRow]）：一个 Worker，或一条定时任务。
  *
- * @property worker Worker 数据
+ * 定时任务行是它开出来的 Worker 的父：每次触发开的 Worker（或 SAME 模式的那一个）挂在它下面，
+ * 整组一起拖、一起长按选中。定时任务行本身就是这条任务的「默认 Worker」入口：点开进任务设置。
+ *
+ * @property worker Worker 数据；定时任务行为 null
+ * @property schedule 定时任务；Worker 行为 null
  * @property parentId 显示用的父 id：父不在活跃区（被归档了、只取消归档了子）时为 null，当顶层显示
  * @property depth 显示用的层级（与 parentId 同理）
  * @property sectionKey 所在设备分组（跨设备子 Worker 跟着父的设备）
  */
 private data class WorkerRow(
-    val worker: AgentWorker,
+    val worker: AgentWorker?,
     override val parentId: String?,
     override val depth: Int,
     override val isGroupFirst: Boolean,
     override val isGroupLast: Boolean,
     override val sectionKey: String,
+    val schedule: DeviceSchedule? = null,
 ) : TreeRow {
-    override val id: String get() = worker.id
+    /** 定时任务行用任务 id（`s_…`），和 Worker id（`w_…`）不会撞 */
+    override val id: String get() = worker?.id ?: schedule!!.id
 
     /** Worker 列表不折叠：子 Worker 总是展开显示 */
     override val isCollapsed: Boolean get() = false
 }
 
 /**
- * 把活跃区的 Worker 摆成树并扁平化：设备按配对顺序，设备内顶层按 sort，子孙按 sort 紧跟在父后面。
+ * 把活跃区摆成树并扁平化：设备按配对顺序；设备内先放定时任务（按名字），
+ * 每条下面挂它开出来的 Worker（按创建时间倒序，最新的在上）；再放其余顶层 Worker（按 sort），子孙紧跟父后。
  *
  * @param workers 未归档的 Worker
+ * @param schedules 每台设备的定时任务
  * @param deviceOrder 设备 id 的显示顺序；不在里面的（已删除的设备）排最后
  * @return 显示顺序的行
  */
-private fun buildWorkerTree(workers: List<AgentWorker>, deviceOrder: List<String>): List<WorkerRow> {
+private fun buildWorkerTree(
+    workers: List<AgentWorker>,
+    schedules: Map<String, List<DeviceSchedule>>,
+    deviceOrder: List<String>,
+): List<WorkerRow> {
     val ids = workers.map { it.id }.toSet()
     // 父不在活跃区的当顶层：只取消归档了子 Worker 时它仍要出现
     val children = workers.filter { it.parentId != null && it.parentId in ids }.groupBy { it.parentId!! }
+    // 定时任务开出来的顶层 Worker 挂到任务行下面；任务已删的那些照普通顶层显示
+    val scheduleIds = schedules.values.flatten().map { it.id }.toSet()
     val roots = workers.filter { it.parentId == null || it.parentId !in ids }
+    val (scheduled, plainRoots) = roots.partition { it.schedule != null && it.schedule in scheduleIds }
     val byOrder = compareBy<AgentWorker>({ it.sort }, { it.createdAt })
     val out = mutableListOf<WorkerRow>()
-    roots.groupBy { it.groupDeviceId }.entries
-        .sortedBy { (id, _) -> deviceOrder.indexOf(id).let { if (it < 0) Int.MAX_VALUE else it } }
-        .forEach { (deviceId, list) ->
-            for (root in list.sortedWith(byOrder)) {
+    val deviceIds = (plainRoots.map { it.groupDeviceId } + schedules.filterValues { it.isNotEmpty() }.keys).distinct()
+    deviceIds
+        .sortedBy { id -> deviceOrder.indexOf(id).let { if (it < 0) Int.MAX_VALUE else it } }
+        .forEach { deviceId ->
+            /** 深度优先把一个 Worker 和子孙接到 group 后面 */
+            fun walk(group: MutableList<WorkerRow>, w: AgentWorker, depth: Int, parent: String?, section: String) {
+                group += WorkerRow(worker = w, parentId = parent, depth = depth, isGroupFirst = depth == 0, isGroupLast = false, sectionKey = section)
+                children[w.id].orEmpty().sortedWith(byOrder).forEach { walk(group, it, depth + 1, w.id, section) }
+            }
+            // 定时任务一段、普通 Worker 一段：两段之间不能互相拖（任务行按名字排，不参与 Worker 的排序）。
+            // 普通段的分区键带 [PLAIN_SECTION] 后缀，分区标题只在设备的第一段画一次
+            for (s in schedules[deviceId].orEmpty().sortedBy { it.title }) {
+                val group = mutableListOf(
+                    WorkerRow(worker = null, schedule = s, parentId = null, depth = 0, isGroupFirst = true, isGroupLast = false, sectionKey = deviceId),
+                )
+                scheduled.filter { it.schedule == s.id }.sortedByDescending { it.createdAt }
+                    .forEach { walk(group, it, 1, s.id, deviceId) }
+                group[group.lastIndex] = group.last().copy(isGroupLast = true)
+                out += group
+            }
+            val plainSection = if (schedules[deviceId].isNullOrEmpty()) deviceId else deviceId + PLAIN_SECTION
+            for (root in plainRoots.filter { it.groupDeviceId == deviceId }.sortedWith(byOrder)) {
                 val group = mutableListOf<WorkerRow>()
-                /** 深度优先把子孙接在父后面 */
-                fun walk(w: AgentWorker, depth: Int, parent: String?) {
-                    val kids = children[w.id].orEmpty().sortedWith(byOrder)
-                    group += WorkerRow(
-                        worker = w,
-                        parentId = parent,
-                        depth = depth,
-                        isGroupFirst = depth == 0,
-                        isGroupLast = false,
-                        sectionKey = deviceId,
-                    )
-                    kids.forEach { walk(it, depth + 1, w.id) }
-                }
-                walk(root, 0, null)
+                walk(group, root, 0, null, plainSection)
                 group[group.lastIndex] = group.last().copy(isGroupLast = true)
                 out += group
             }
@@ -837,14 +912,17 @@ private fun buildWorkerTree(workers: List<AgentWorker>, deviceOrder: List<String
     return out
 }
 
+/** 同一台设备里普通 Worker 那一段的分区键后缀（前面已有定时任务段时用）；这种分区不画设备头 */
+private const val PLAIN_SECTION = "#workers"
+
 /**
  * Worker 卡片：bodyLarge Medium 标题、单行纯文本摘要、「agent · 时间」元信息行。
  * 设备由所在分组表达，卡里不再写（跨设备子 Worker 例外：写它实际运行的设备）；
- * 正在跑的在 agent 前加一颗主题色小点，已归档的标题变淡、失败时摘要变淡红。子 Worker 按层级缩进。
+ * 正在跑的在 agent 前加一颗主题色小点，已归档的标题变淡、失败时摘要变淡红。
+ * 卡片只画自己：行距与子 Worker 缩进由列表加在外面（拖拽浮起时阴影只包住卡片）。
  * 点开时把卡片在窗口里的矩形交出去，对话页从这张卡原地长成整页。
  *
  * @param worker Worker 数据
- * @param depth 显示层级，每层缩进 16dp
  * @param bounds 记录卡片窗口矩形的容器
  * @param scheduleTitle 定时任务开的 Worker：那条任务的名字；普通 Worker 为 null
  * @param runDeviceName 跨设备子 Worker 实际运行的设备名；同设备为 null
@@ -857,7 +935,6 @@ private fun buildWorkerTree(workers: List<AgentWorker>, deviceOrder: List<String
 @Composable
 private fun WorkerCard(
     worker: AgentWorker,
-    depth: Int,
     bounds: CardBounds,
     scheduleTitle: String?,
     runDeviceName: String?,
@@ -879,8 +956,6 @@ private fun WorkerCard(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            // 子 Worker 缩进：每层 16dp，与任务页子任务同一档
-            .padding(start = (16 * depth).dp, top = gap(4.dp), bottom = gap(4.dp))
             .onGloballyPositioned { bounds.rect = it.boundsInRoot() }
             .background(scheme.surfaceContainerLowest, MaterialTheme.shapes.medium)
             .then(
@@ -947,6 +1022,80 @@ private fun WorkerCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+        }
+    }
+}
+
+/**
+ * 定时任务行：和 Worker 卡片同款白卡，一行：闹钟图标、名字、右边下次运行时间。
+ * 停用的整张调淡、不写时间；上次没跑起来的在图标右上挂红点。
+ *
+ * @param schedule 这条任务
+ * @param selected 多选时下面的 Worker 全被选中（主色描边，表示整组选中）
+ * @param onClick 点击：进任务设置，或多选时整组切换（由列表决定）
+ */
+@Composable
+private fun ScheduleCard(
+    schedule: DeviceSchedule,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    // 停用的任务整体调淡，和定时抽屉里的停用行一致
+    val dim = if (schedule.enabled) 1f else NionAlpha.TEXT_SUBTITLE
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(scheme.surfaceContainerLowest, MaterialTheme.shapes.medium)
+            .then(
+                if (selected) Modifier.border(BorderStroke(NionBorder, scheme.primary), MaterialTheme.shapes.medium)
+                else Modifier,
+            )
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            )
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box {
+            Icon(
+                LucideIcons.AlarmClock,
+                contentDescription = "定时任务",
+                tint = scheme.primary.copy(alpha = dim),
+                modifier = Modifier.size(18.dp),
+            )
+            // 上次没跑起来：图标右上一颗红点，不写原因（进设置页再看）
+            if (schedule.lastError != null) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .size(6.dp)
+                        .background(scheme.error, CircleShape),
+                )
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        Text(
+            schedule.title,
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = FontWeight.Medium,
+            color = scheme.onSurface.copy(alpha = dim),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        // 开着才有下次；停用的只靠调淡表达
+        val next = schedule.nextRun
+        if (schedule.enabled && next != null) {
+            Spacer(Modifier.width(8.dp))
+            Text(
+                formatMoment(next),
+                style = MaterialTheme.typography.bodySmall,
+                color = scheme.onSurfaceVariant,
+                maxLines = 1,
+            )
         }
     }
 }

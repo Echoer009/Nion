@@ -86,6 +86,8 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -950,6 +952,8 @@ private fun LocalLibraryContent(
         // ===== 主体：专辑列表 ↔ 专辑详情 morph（与云端同一套结构与动画）=====
         // 本地专辑 id 自带 "local-" 前缀，拼出的 sharedElement key
         // （"music_album_local-<albumId>"）天然与服务器专辑 key 错开不冲突
+        // 本地专辑列表的滚动位置：放在 AnimatedContent 外面，打开专辑再返回时停在原处
+        val localAlbumListState = rememberLazyListState()
         SharedTransitionLayout(modifier = Modifier.weight(1f).fillMaxWidth()) {
             AnimatedContent(
                 targetState = vm.currentAlbum,
@@ -1006,6 +1010,7 @@ private fun LocalLibraryContent(
                             emptyText = "本机没有专辑",
                             onOpenAlbum = { vm.openAlbum(it) },
                             onPrefetch = { vm.prefetchAlbum(it) },
+                            listState = localAlbumListState,
                             sharedTransitionScope = this@SharedTransitionLayout,
                             animatedVisibilityScope = this@AnimatedContent,
                         )
@@ -1131,6 +1136,8 @@ private fun ServerMusicContent(
         // 列表分支与详情分支互斥组合，专辑行与详情头部通过同 key 的
         // sharedElement（容器 "music_album_<id>" + 封面 "music_album_cover_<id>"）
         // 实现卡片放大/缩回的 morph 动画；搜索结果分支同属列表侧，也可触发 morph
+        // 服务器专辑列表的滚动位置：放在 AnimatedContent 外面，打开专辑再返回时停在原处
+        val serverAlbumListState = rememberLazyListState()
         SharedTransitionLayout(modifier = Modifier.weight(1f).fillMaxWidth()) {
             AnimatedContent(
                 targetState = vm.currentAlbum,
@@ -1179,6 +1186,7 @@ private fun ServerMusicContent(
                             emptyText = "服务器上还没有专辑",
                             onOpenAlbum = { vm.openAlbum(it) },
                             onPrefetch = { vm.prefetchAlbum(it) },
+                            listState = serverAlbumListState,
                             sharedTransitionScope = this@SharedTransitionLayout,
                             animatedVisibilityScope = this@AnimatedContent,
                         )
@@ -1633,6 +1641,8 @@ private fun ErrorRetryBar(error: String, onRetry: () -> Unit) {
  * @param isLoading 数据加载中（列表为空时显示居中转圈）
  * @param emptyText 列表为空时的提示文案（本地/服务器各传各的）
  * @param onOpenAlbum 点击专辑行回调（打开详情）
+ * @param listState 列表滚动状态，由调用方在 AnimatedContent 外面持有：打开专辑时列表分支整个离开组合，
+ *   状态放在里面会跟着丢，返回时又从第一项开始
  * @param sharedTransitionScope 专辑卡 morph：列表行的 sharedElement 需要这两个作用域生成 key
  * @param animatedVisibilityScope 同上
  */
@@ -1645,6 +1655,7 @@ private fun AlbumListContent(
     onOpenAlbum: (LibraryAlbum) -> Unit,
     // 行进入视口时触发，传入专辑 id —— 由调用方接 VM 的视口预取
     onPrefetch: (String) -> Unit,
+    listState: LazyListState,
     sharedTransitionScope: SharedTransitionScope,
     animatedVisibilityScope: AnimatedVisibilityScope,
 ) {
@@ -1665,6 +1676,7 @@ private fun AlbumListContent(
         return
     }
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {

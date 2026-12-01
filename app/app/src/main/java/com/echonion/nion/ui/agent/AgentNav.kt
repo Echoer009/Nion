@@ -37,6 +37,9 @@ class AgentNav {
     /** 「连接电脑」浮层是否展开（叠在列表之上） */
     var showConnect by mutableStateOf(false)
 
+    /** 定时抽屉是否开着：开着时外层左右滑不再拉出设备抽屉 / 伙伴面板，横滑留给抽屉里切设备 */
+    var schedulesOpen by mutableStateOf(false)
+
     /** 待处理的配对链接（扫码或 nion://pair 深链），浮层显示配对进度 */
     var pairUri by mutableStateOf<String?>(null)
 

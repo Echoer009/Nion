@@ -68,10 +68,14 @@ import sh.calvin.reorderable.rememberReorderableLazyListState
  * @param row 行渲染：只负责画面，点击行为由组件传入的回调驱动
  * @param reorderableItems 外部持有的可拖列表（提升到过渡动画外以保留拖拽状态）
  * @param listState 外部持有的滚动状态
- * @param headerItemCount [header] 插槽实际 emit 的 item 数量，用于绝对索引换算
- * @param header 可拖区之前的插槽（任务页的「待办」标题；Worker 页的设备标题）
+ * @param header 可拖区之前的插槽（任务页的「待办」标题；Worker 页的「待你拍板」区）
+ * @param sectionHeader 可拖区里每个分区第一行上方的标题（Worker 页的设备头）。画在拖拽卡片外面：
+ *   浮起时阴影只包住卡片本身，标题留在原地；分区首行换人时标题跟着落到新的首行上
  * @param footerHeader [footerItems] 之前的插槽（任务页的「已完成」标题）
  * @param footer [footerItems] 之后的插槽（Worker 页的归档区）
+ * @param rowGap 同组相邻两行之间的间距（任务页子任务连成一张卡为 0；Worker 页每行是独立卡片）
+ * @param indentPerDepth 每深一层的左缩进（任务页子任务在卡片内部缩进为 0；Worker 页子 Worker 整张卡右移）。
+ *   间距和缩进都加在拖拽浮起层外面：阴影、缩放只作用在卡片本身，不会把空白边一起包进去
  */
 @Composable
 @OptIn(ExperimentalFoundationApi::class)
@@ -91,12 +95,14 @@ fun <T : TreeRow> ReorderableTreeList(
     listState: LazyListState = rememberLazyListState(),
     innerPadding: PaddingValues = PaddingValues(0.dp),
     modifier: Modifier = Modifier,
-    headerItemCount: Int = 0,
     header: LazyListScope.() -> Unit = {},
+    sectionHeader: (@Composable (sectionKey: String) -> Unit)? = null,
     footerHeader: LazyListScope.() -> Unit = {},
     footer: LazyListScope.() -> Unit = {},
     topSpacer: Dp = 8.dp,
     bottomSpacer: Dp = 88.dp,
+    rowGap: Dp = 0.dp,
+    indentPerDepth: Dp = 0.dp,
 ) {
     val haptic = LocalHapticFeedback.current
 
@@ -135,9 +141,6 @@ fun <T : TreeRow> ReorderableTreeList(
         true
     }
 
-    /* 可拖区之前的 item 数量（含 top spacer），用于绝对索引换算 */
-    val headerCount = 1 + headerItemCount
-
     /* 每个组的组尾修正：后方没有更深节点时视为组尾，用于组间分割线收口 */
     val effectiveLastMap by remember {
         derivedStateOf {
@@ -154,9 +157,16 @@ fun <T : TreeRow> ReorderableTreeList(
     val reorderableState = rememberReorderableLazyListState(
         lazyListState = listState,
         onMove = { from, to ->
+            /* 按 key 找位置而不是按绝对索引换算：可拖区中间夹着分区标题（Worker 页的设备头），
+             * 绝对索引减去头部数量就对不上了。只有 ReorderableItem 会成为落点，标题不会 */
+            val fromIdx = reorderableItems.indexOfFirst { it.id == from.key }
+            val toIdx = reorderableItems.indexOfFirst { it.id == to.key }
+            if (fromIdx < 0 || toIdx < 0) return@rememberReorderableLazyListState
+            /* 不同分区（不同设备）之间不交换：否则拖着的行会跑进别的设备那段，分区标题跟着跳 */
+            if (reorderableItems[fromIdx].sectionKey != reorderableItems[toIdx].sectionKey) {
+                return@rememberReorderableLazyListState
+            }
             wasMoved = true
-            val fromIdx = from.index - headerCount
-            val toIdx = to.index - headerCount
 
             /*
              * 首次移动：从列表中移除子项，产生"主项已经浮起、子项从原位消失"的视觉效果。
@@ -220,8 +230,28 @@ fun <T : TreeRow> ReorderableTreeList(
 
         header()
 
+        /* 有分区标题时按分区切段：每段前插一个标题 item，标题不是 ReorderableItem，拖拽时不浮起、不带阴影；
+         * 拖动只在段内交换（onMove 里按 sectionKey 拦住），所以标题永远停在各自段首 */
+        val sections: List<Pair<String?, List<T>>> = if (sectionHeader == null) {
+            listOf(null to reorderableItems)
+        } else {
+            val out = mutableListOf<Pair<String?, MutableList<T>>>()
+            for (row in reorderableItems) {
+                if (out.isEmpty() || out.last().first != row.sectionKey) out += row.sectionKey to mutableListOf()
+                out.last().second += row
+            }
+            out
+        }
+        sections.forEach { (sectionKey, sectionRows) ->
+        if (sectionHeader != null && sectionKey != null) {
+            item(key = "section_$sectionKey", contentType = "section_header") {
+                Box(Modifier.animateItem(placementSpec = spring(dampingRatio = 1.0f, stiffness = Spring.StiffnessMediumLow))) {
+                    sectionHeader(sectionKey)
+                }
+            }
+        }
         items(
-            items = reorderableItems,
+            items = sectionRows,
             key = { it.id },
             contentType = { if (it.depth == 0) "main_row" else "sub_row" },
         ) { flatItem ->
@@ -244,6 +274,8 @@ fun <T : TreeRow> ReorderableTreeList(
                 subsRemoved = subsRemoved,
                 longPressedId = longPressedId,
                 dragCardShape = dragCardShape,
+                rowGap = rowGap,
+                indentPerDepth = indentPerDepth,
                 onDragStarted = {
                     wasMoved = false
                     subsRemoved = false
@@ -293,12 +325,37 @@ fun <T : TreeRow> ReorderableTreeList(
                 },
             )
         }
+        } // sections.forEach
 
         footerHeader()
 
         if (footerItems.isNotEmpty()) {
+            /* 不可拖区同样按分区切段（Worker 归档区按设备分组）；标题 key 加前缀，避免和可拖区的分区标题撞 key */
+            val footerSections: List<Pair<String?, List<T>>> = if (sectionHeader == null) {
+                listOf(null to footerItems)
+            } else {
+                footerItems.fold(mutableListOf<Pair<String?, MutableList<T>>>()) { acc, row ->
+                    if (acc.isEmpty() || acc.last().first != row.sectionKey) acc += row.sectionKey to mutableListOf()
+                    acc.last().second += row
+                    acc
+                }
+            }
+            footerSections.forEach { (sectionKey, sectionRows) ->
+            if (sectionHeader != null && sectionKey != null) {
+                item(key = "footer_section_$sectionKey", contentType = "section_header") {
+                    Box(Modifier.animateItem(
+                        fadeInSpec = tween(300, easing = FastOutSlowInEasing),
+                        fadeOutSpec = tween(400, easing = FastOutSlowInEasing),
+                        placementSpec = spring(dampingRatio = 1.0f, stiffness = Spring.StiffnessMediumLow),
+                    )) {
+                        sectionHeader(sectionKey)
+                    }
+                }
+            }
             items(
-                items = footerItems,
+                items = sectionRows,
+                /* 和可拖区同一个 key：一行从可拖区换到不可拖区（任务完成、Worker 归档）时，
+                 * LazyColumn 认得是同一项，按位移动画滑下去，而不是原地淡出、底下再淡入一个 */
                 key = { it.id },
                 contentType = { "footer_row" },
             ) { flatItem ->
@@ -314,11 +371,13 @@ fun <T : TreeRow> ReorderableTreeList(
                                 stiffness = Spring.StiffnessMediumLow,
                             ),
                         )
+                        .padding(top = rowGap)
                 ) {
                     row(flatItem, isSelected, isSelected, false) {
                         if (isSelectionMode) onToggleSelection(flatItem.id) else onClick(flatItem)
                     }
                 }
+            }
             }
         }
 
@@ -360,6 +419,8 @@ private fun <T : TreeRow> LazyItemScope.TreeReorderableRow(
     subsRemoved: Boolean,
     longPressedId: String?,
     dragCardShape: RoundedCornerShape,
+    rowGap: Dp,
+    indentPerDepth: Dp,
     onDragStarted: () -> Unit,
     onDragStopped: () -> Unit,
 ) {
@@ -384,8 +445,8 @@ private fun <T : TreeRow> LazyItemScope.TreeReorderableRow(
     val spacingModifier = when {
         isInDraggedGroup && !subsRemoved -> Modifier
         displayItem.isGroupFirst -> Modifier.padding(top = 8.dp)
-        else -> Modifier
-    }
+        else -> Modifier.padding(top = rowGap)
+    }.padding(start = indentPerDepth * flatItem.depth)
 
     /* 长按未移动时（!subsRemoved）隐藏原始子项，避免与浮起卡片重复渲染；
      * 开始移动后子项已从列表移除，无需隐藏 */
@@ -483,6 +544,13 @@ private fun <T : TreeRow> LazyItemScope.TreeReorderableRow(
                         Column {
                             draggedSubItems.forEachIndexed { index, subItem ->
                                 val isSubLast = index == draggedSubItems.lastIndex
+                                /* 浮起卡片里的子项也按相对层级缩进、按行距隔开，和落在列表里时一个样子 */
+                                Box(
+                                    Modifier.padding(
+                                        start = indentPerDepth * (subItem.depth - flatItem.depth),
+                                        top = rowGap,
+                                    ),
+                                ) {
                                 row(
                                     transformForGroup(subItem, false, isSubLast),
                                     false,
@@ -491,6 +559,7 @@ private fun <T : TreeRow> LazyItemScope.TreeReorderableRow(
                                 ) {
                                     if (longPressedId == flatItem.id) return@row
                                     if (isSelectionMode) onToggleSelection(subItem.id) else onClick(subItem)
+                                }
                                 }
                             }
                         }

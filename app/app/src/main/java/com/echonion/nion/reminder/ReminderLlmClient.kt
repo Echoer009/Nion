@@ -1,18 +1,17 @@
 package com.echonion.nion.reminder
 
 import android.util.Log
-import com.echonion.nion.ui.companion.ApiType
-import com.echonion.nion.ui.companion.ChatService
+import com.echonion.nion.llm.ApiType
+import com.echonion.nion.llm.Llm
 import com.echonion.nion.ui.companion.ProviderConfig
 import com.echonion.nion.ui.companion.resolveProvider
-import org.json.JSONObject
 import uniffi.nion_core.NionCore
 
 /**
  * 提醒系统共享 LLM 客户端 —— 统一管理 LLM 配置读取、调用、结果清理。
  *
  * 提取自 ReminderMessageGenerator / GreetingWorker，
- * 消除三处重复的「读取 API 配置 → 构建 ProviderConfig → 调用 ChatService → 清理 Markdown」流程。
+ * 消除三处重复的「读取 API 配置 → 构建 ProviderConfig → 调用 LLM 层 → 清理 Markdown」流程。
  *
  * 使用方式：
  * ```kotlin
@@ -39,8 +38,10 @@ object ReminderLlmClient {
         val apiKey = core.getSetting("llm_api_key") ?: return null
         val model = core.getSetting("llm_model") ?: return null
         val baseUrl = core.getSetting("llm_base_url") ?: ""
+        // 旧配置可能是 OPENAI_COMPATIBLE / ANTHROPIC，统一交给 fromStored 迁移
+        val apiType = ApiType.fromStored(core.getSetting("llm_api_type"))
 
-        val providerConfig = resolveProvider(providerName, baseUrl, ApiType.OPENAI_COMPATIBLE)
+        val providerConfig = resolveProvider(providerName, baseUrl, apiType)
 
         return Instance(providerConfig, apiKey, model)
     }
@@ -69,21 +70,17 @@ object ReminderLlmClient {
          */
         suspend fun chat(systemPrompt: String, userMessage: String): String? {
             return try {
-                val messages = listOf(
-                    JSONObject().apply {
-                        put("role", "system")
-                        put("content", systemPrompt)
-                    },
-                    JSONObject().apply {
-                        put("role", "user")
-                        put("content", userMessage)
-                    },
+                // 统一走 llm 层：三种线格式都能用，并且同样享受流式结束判定（截断直接抛异常，
+                // 由调用方落到模板兜底，而不是把半句话打进通知里）。
+                val text = Llm.completeText(
+                    baseUrl = provider.baseUrl,
+                    apiKey = apiKey,
+                    model = model,
+                    apiType = provider.apiType,
+                    systemPrompt = systemPrompt,
+                    userMessage = userMessage,
                 )
-
-                val result = ChatService.chatSimple(provider, apiKey, model, messages)
-                val text = result.getOrNull()
-
-                if (!text.isNullOrBlank()) text.trim() else null
+                text.ifBlank { null }
             } catch (e: Exception) {
                 Log.w(TAG, "LLM 调用失败", e)
                 null

@@ -1,6 +1,7 @@
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
+    id("org.jetbrains.kotlin.plugin.serialization")
     id("dev.detekt")
 }
 
@@ -111,6 +112,9 @@ dependencies {
 
     // Palette —— 播放页从封面位图提取主色，生成动态渐变背景（汽水音乐式取色）
     implementation("androidx.palette:palette-ktx:1.0.0")
+
+    // kotlinx.serialization —— LLM 请求体/对话历史序列化，编译期生成序列化代码，无反射
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
 
     // OkHttp —— HTTP 客户端，用于 SSE 流式聊天
     implementation("com.squareup.okhttp3:okhttp:4.12.0")

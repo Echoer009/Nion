@@ -28,6 +28,15 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -488,6 +497,10 @@ fun FormSectionLabel(text: String, modifier: Modifier = Modifier) {
  * 下划线分段选择器 —— 与新建任务里「优先级 高/中/低」同款：labelLarge 文字，
  * 选中项主色加粗 + 底部 24×3dp 指示条。用于选设备 / 选 agent。
  *
+ * 放得下时均分整行。放不下（电脑多、名字长）时按页显示：每页只放能完整显示的那几项，
+ * 平分整行，不出现被切掉一半的项；左右滑翻页，翻页时整页左右换场。选中项不在当前页时自动翻到它那页。
+ * 横滑被这一行自己吃掉，不会漏到外层去拉侧栏。
+ *
  * @param options (id, 展示名) 列表
  * @param selectedId 当前选中 id
  * @param onSelect 点击某项时触发，传入 id
@@ -498,40 +511,118 @@ fun UnderlineSelector(
     selectedId: String?,
     onSelect: (String) -> Unit,
 ) {
-    val scheme = MaterialTheme.colorScheme
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceEvenly,
-    ) {
-        options.forEach { (id, label) ->
-            val isSelected = id == selectedId
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = { onSelect(id) },
-                    )
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-            ) {
-                Text(
-                    label,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                    color = if (isSelected) scheme.primary else scheme.onSurfaceVariant,
-                    maxLines = 1,
-                )
-                Spacer(Modifier.height(6.dp))
-                Box(
-                    modifier = Modifier
-                        .width(24.dp)
-                        .height(3.dp)
-                        .clip(NionShape)
-                        .background(if (isSelected) scheme.primary else Color.Transparent),
-                )
+    val style = MaterialTheme.typography.labelLarge
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val maxPx = constraints.maxWidth
+        // 每项占的宽度：选中态的粗体文字宽（选中时最宽，按它算才不会选中后被挤出去）+ 左右各 12dp 内边距
+        val itemPx = remember(options, maxPx, style) {
+            val padPx = with(density) { 24.dp.roundToPx() }
+            options.map { (_, label) ->
+                measurer.measure(label, style.copy(fontWeight = FontWeight.Bold), maxLines = 1).size.width + padPx
             }
         }
+        // 从头贪心分页：一页里能完整放下几项就放几项，至少一项（单项超宽时它自己一页，文字在里面省略）
+        val pages = remember(itemPx, maxPx) {
+            buildList {
+                var start = 0
+                while (start < itemPx.size) {
+                    var end = start
+                    var used = 0
+                    while (end < itemPx.size && (end == start || used + itemPx[end] <= maxPx)) {
+                        used += itemPx[end]
+                        end++
+                    }
+                    add(start until end)
+                    start = end
+                }
+            }
+        }
+        // 当前页：默认是选中项所在的那页；选中项变了（外部改、或点了别页）跟着翻过去
+        val selectedPage = pages.indexOfFirst { range -> options.slice(range).any { it.first == selectedId } }.coerceAtLeast(0)
+        var page by remember(pages) { mutableStateOf(selectedPage) }
+        LaunchedEffect(selectedPage) { page = selectedPage }
+        // 横滑翻页：一次手势累计位移超过阈值才翻，一次只翻一页
+        val swipePx = with(density) { 48.dp.toPx() }
+        AnimatedContent(
+            targetState = page.coerceIn(0, (pages.size - 1).coerceAtLeast(0)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(
+                    if (pages.size > 1) Modifier.pointerInput(pages) {
+                        var total = 0f
+                        detectHorizontalDragGestures(
+                            onDragStart = { total = 0f },
+                            onHorizontalDrag = { change, delta ->
+                                change.consume()
+                                total += delta
+                            },
+                            onDragEnd = {
+                                when {
+                                    total < -swipePx -> page = (page + 1).coerceAtMost(pages.size - 1)
+                                    total > swipePx -> page = (page - 1).coerceAtLeast(0)
+                                }
+                            },
+                        )
+                    } else Modifier,
+                ),
+            // 往后翻：新页从右边进、旧页往左出；往前翻反过来。只滑一小段再配淡入淡出，不拖泥带水
+            transitionSpec = {
+                val dir = if (targetState > initialState) 1 else -1
+                (slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { it / 4 * dir } + fadeIn(tween(200))) togetherWith
+                    (slideOutHorizontally(tween(260, easing = FastOutSlowInEasing)) { -it / 4 * dir } + fadeOut(tween(140)))
+            },
+            label = "underlineSelectorPage",
+        ) { current ->
+            Row(Modifier.fillMaxWidth()) {
+                for (i in pages.getOrElse(current) { IntRange.EMPTY }) {
+                    val (id, label) = options[i]
+                    // 一页内各项平分整行：和放得下时的均分一样
+                    UnderlineSelectorItem(label, id == selectedId, Modifier.weight(1f)) { onSelect(id) }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * [UnderlineSelector] 的一项：文字 + 选中时的主色短下划线。
+ *
+ * @param label 展示名
+ * @param selected 是否选中（主色加粗 + 下划线）
+ * @param modifier 外部修饰（一页内平分宽度）
+ * @param onClick 点这一项时触发
+ */
+@Composable
+private fun UnderlineSelectorItem(label: String, selected: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = modifier
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            )
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+            color = if (selected) scheme.primary else scheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.height(6.dp))
+        Box(
+            modifier = Modifier
+                .width(24.dp)
+                .height(3.dp)
+                .clip(NionShape)
+                .background(if (selected) scheme.primary else Color.Transparent),
+        )
     }
 }
 

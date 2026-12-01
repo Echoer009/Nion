@@ -1334,6 +1334,16 @@ class AgentHub(private val app: NionApp) : AgentHubApi {
     }
 
     /**
+     * 设备排序：写本地顺序后重读设备表广播，抽屉立刻按新顺序显示。
+     *
+     * @param orderedIds 全部设备 id 的新顺序
+     */
+    override suspend fun reorderDevices(orderedIds: List<String>) = withContext(Dispatchers.IO) {
+        store.writeDeviceOrder(orderedIds)
+        reloadDevices()
+    }
+
+    /**
      * 删除设备（relay 侧解绑），本地连同其 Worker 一起删。
      *
      * @param deviceId 设备 id

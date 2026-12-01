@@ -3,7 +3,10 @@ package com.echonion.nion.ui.agent
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -35,6 +38,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.echonion.nion.agent.AgentDevice
 import com.echonion.nion.agent.DeviceSchedule
+import com.echonion.nion.agent.ScheduleMode
 import com.echonion.nion.ui.icons.LucideIcons
 import com.echonion.nion.ui.task.ReminderTimePicker
 import java.time.LocalDateTime
@@ -93,6 +97,12 @@ class ScheduleDraft(base: DeviceSchedule?, device: AgentDevice) {
     /** 伙伴设的 cron 原文：原样保留，用户点了某一段才被替换 */
     var cron by mutableStateOf("")
 
+    /** 每次触发新开 Worker（NEW）还是一直用同一个（SAME） */
+    var mode by mutableStateOf(base?.mode ?: ScheduleMode.NEW)
+
+    /** NEW 模式保留最近几个 Worker，更早的由电脑自动归档 */
+    var keep by mutableStateOf(base?.keep ?: 3)
+
     init {
         // 编辑已有任务：把 trigger 还原成对应分段和值；工作日落到「每周」并选中一到五
         base?.let { schedule ->
@@ -125,9 +135,9 @@ class ScheduleDraft(base: DeviceSchedule?, device: AgentDevice) {
 /**
  * 定时任务编辑页的表单部分（不含顶部返回和底部按钮，由外层 [ScheduleEditPage] 放）。
  *
- * 不分小节、不加标题，自上而下：指令 → 名字 → 什么时候跑 → 工作目录。
+ * 不分小节、不加标题，自上而下：指令 → 名字 → 什么时候跑 → 工作目录 → 跑在哪个对话。
  * agent 不让选：用这台电脑第一个可用的（编辑已有任务时保留原来的），一台电脑通常只用一个 agent。
- * 每次都开新对话：「接着某个对话」一旦那个对话结束，任务就再也跑不起来，手机上不再提供。
+ * 「同一个对话」时 Worker 由电脑在保存时建好（默认 Worker），手机不选已有对话。
  * 「什么时候跑」切页签时下面的具体控件左右换场。
  *
  * 工作目录不在手机上校验是否在 roots 之下：电脑会把路径解析成真实路径再比（macOS 的 /tmp 实为
@@ -158,8 +168,42 @@ fun ScheduleEditorFields(draft: ScheduleDraft, device: AgentDevice) {
             onValueChange = { draft.cwd = it },
             placeholder = roots.firstOrNull() ?: "工作目录",
         )
+
+        // 每次跑在哪个对话里：新开（只留最近几个，更早的自动归档）/ 一直用同一个（电脑上建好的默认 Worker）
+        UnderlineSelector(
+            options = MODE_TABS,
+            selectedId = draft.mode.name,
+            onSelect = { draft.mode = ScheduleMode.valueOf(it) },
+        )
+        // 切模式时下面这块高度变化：保留个数出现 / 收起，跟着弹簧伸缩，不跳
+        Column(Modifier.animateContentSize(spring(dampingRatio = 1f, stiffness = Spring.StiffnessMediumLow))) {
+            if (draft.mode == ScheduleMode.NEW) {
+                Text(
+                    "保留最近几个",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
+                NumberChips(values = KEEP_CHOICES, selected = draft.keep, onSelect = { draft.keep = it })
+            } else {
+                Text(
+                    "每次都发到同一个 Worker，结果都在一个对话里",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 }
+
+/** 模式分段：id 是 [ScheduleMode] 的枚举名。 */
+private val MODE_TABS = listOf(
+    ScheduleMode.NEW.name to "每次新开",
+    ScheduleMode.SAME.name to "同一个对话",
+)
+
+/** 「保留最近几个」的可选个数；伙伴可以设别的数（1–50），手机上只给常用的 */
+private val KEEP_CHOICES = listOf(1, 3, 5, 10)
 
 /**
  * 「什么时候跑」页签下的具体控件；切页签时新控件从切换方向滑入。
