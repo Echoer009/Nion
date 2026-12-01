@@ -116,6 +116,14 @@ dependencies {
     // kotlinx.serialization —— LLM 请求体/对话历史序列化，编译期生成序列化代码，无反射
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
 
+    // Markdown 渲染 —— JetBrains markdown 解析 + Compose 原生渲染（GFM 表格/任务列表/自动链接）。
+    // 0.41.0 是最后一个基于 Kotlin 2.3 构建的版本，更高版本要求 Kotlin 2.4
+    implementation("com.mikepenz:multiplatform-markdown-renderer-android:0.41.0")
+    implementation("com.mikepenz:multiplatform-markdown-renderer-m3-android:0.41.0")
+
+    // Custom Tabs —— 消息里的链接在 App 内打开（浏览器内核覆盖在当前界面上，关掉即回原处）
+    implementation("androidx.browser:browser:1.10.0")
+
     // OkHttp —— HTTP 客户端，用于 SSE 流式聊天
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 

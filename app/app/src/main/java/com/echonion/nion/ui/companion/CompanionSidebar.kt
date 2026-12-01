@@ -1,7 +1,6 @@
 @file:Suppress("DEPRECATION")
 package com.echonion.nion.ui.companion
 
-import android.util.Log
 import com.echonion.nion.NionApp
 import com.echonion.nion.ui.companion.phoneagent.PhoneAgentBridge
 import com.echonion.nion.ui.companion.phoneagent.PhoneAgentFloatingService
@@ -2598,14 +2597,14 @@ private fun ChatContent(
                 // ── overlay 分支：全屏展开表格，与列表分支的预览表格共用 sharedElement key ──
                 else {
                     val (msgId, tableIdx) = tableTarget
-                    // 从消息原文重新解析目标表格：列表分支移除组合树后无法直接传递数据，
-                    // 这里用 extractTableBlocks 独立解析（开销极小，单条消息文本）
-                    val block = remember(msgId, tableIdx) {
-                        messages.find { it.id == msgId }?.text?.let { extractTableBlocks(it) }
+                    // 从消息原文取出目标表格的源文本：列表分支移除组合树后无法直接传递数据，
+                    // 这里用 extractTables 独立解析（开销极小，单条消息文本）
+                    val tableSource = remember(msgId, tableIdx) {
+                        messages.find { it.id == msgId }?.text?.let { extractTables(it) }
                     }?.getOrNull(tableIdx)
-                    if (block != null) {
+                    if (tableSource != null) {
                         TableFullscreenOverlay(
-                            block = block,
+                            tableSource = tableSource,
                             // 与列表分支预览表格共用 key，触发 spring morph 动画
                             sharedElementModifier = Modifier.sharedElement(
                                 sharedContentState = rememberSharedContentState("md_table_${msgId}_$tableIdx"),
@@ -2929,7 +2928,6 @@ private fun MessageBubble(
                         }
                     }
                 } else {
-                    Log.d("MarkdownText", "MessageBubble AI msg(${message.text.take(50)}...) length=${message.text.length}")
                     Box(modifier = bubbleModifier) {
                         MarkdownText(
                             content = message.text,
@@ -2993,12 +2991,12 @@ private fun MessageBubble(
  * 配合 CompanionSidebar 的 SharedTransitionLayout + AnimatedContent 工作：
  * - [sharedElementModifier] 由调用方构造（挂全屏表格根容器），与气泡内预览表格共用
  *   `md_table_${msgId}_$idx` key，触发 spring 弹性变形动画（从气泡位置放大到全屏，关闭时缩回）。
- * - 内部用 MarkdownText.TableGrid(compact=false) 渲染完整表格（maxLines 无限，信息零丢失），
+ * - 内部用 [MarkdownText] 渲染这个表格的源文本（单元格不截断，信息零丢失），
  *   外层竖向滚动承载超高表格。
  *
  * 关闭方式（三选一）：右上角 ✕ 按钮 / 点击表格外的 scrim 暗化区 / 系统返回键（BackHandler）。
  *
- * @param block                 要展示的表格数据块
+ * @param tableSource           要展示的表格的 Markdown 源文本
  * @param sharedElementModifier 调用方构造的 sharedElement modifier（挂全屏表格根容器）
  * @param baseStyle             表格基础文字样式（应与气泡内预览一致以保证 morph 视觉连贯）
  * @param stickers              表情包列表（单元格内联表情渲染用）
@@ -3006,7 +3004,7 @@ private fun MessageBubble(
  */
 @Composable
 private fun TableFullscreenOverlay(
-    block: MdBlock.TableBlock,
+    tableSource: String,
     sharedElementModifier: Modifier,
     baseStyle: TextStyle = MaterialTheme.typography.bodyMedium,
     stickers: List<StickerData> = emptyList(),
@@ -3014,11 +3012,6 @@ private fun TableFullscreenOverlay(
 ) {
     // 支持系统返回键关闭浮层
     BackHandler(onBack = onDismiss)
-
-    // 表情包映射 + 高亮色，供 TableGrid 内联解析使用
-    val stickerMap = remember(stickers) { stickers.associateBy { it.tag } }
-    val textColor = baseStyle.color
-    val highlightColor = MaterialTheme.colorScheme.primary.copy(alpha = NionAlpha.BG_HIGHLIGHT)
 
     // 全屏 scrim 背景：半透明遮罩 + 居中表格卡片
     Box(
@@ -3076,13 +3069,13 @@ private fun TableFullscreenOverlay(
                         .padding(top = 8.dp)
                         .verticalScroll(rememberScrollState()),
                 ) {
-                    TableGrid(
-                        block = block,
-                        baseStyle = baseStyle,
-                        textColor = textColor,
-                        stickerMap = stickerMap,
-                        highlightColor = highlightColor,
-                        compact = false,
+                    MarkdownText(
+                        content = tableSource,
+                        style = baseStyle,
+                        stickers = stickers,
+                        // 展开态：不可再点、单元格完整显示
+                        onTableClick = null,
+                        compactTables = false,
                     )
                 }
             }
