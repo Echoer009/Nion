@@ -95,7 +95,7 @@ nion-relay-auth-v2
 
 - `pair_id` = `p_` + 16 个随机 base32 小写字符。
 - 一台设备同一时刻只属于一个 user。claim 一台已属于别人的设备 = 转移（设备主动出示新二维码就表示同意）。
-- 每个 user 最多绑 **5 台**；claim 自己已绑的设备不占名额。
+- 每个 user 最多绑 **10 台**；claim 自己已绑的设备不占名额。
 - offer 被 claim 后作废（再 claim 回 `409 claimed`）。
 
 ### 3.3 登录（只为 Team）
@@ -451,20 +451,26 @@ payload = {"v":1,"user":"u_…","user_sign_pub":"…","issued_at":<ms>,
 
 ```json
 {"id":"s_…","title":"晨报","agent":"claude-acp","cwd":"/Users/me/work","prompt":"总结昨天的提交",
- "trigger":{"kind":"cron","expr":"0 9 * * 1-5"},"enabled":true,"worker":null}
+ "trigger":{"kind":"cron","expr":"0 9 * * 1-5"},"enabled":true,"mode":"new","keep":3,"worker":null}
 ```
 
 - `id` 由手机生成（`s_<uuid 去横线>`）；`schedule.set` 同 `id` 整体替换。
 - `trigger` 按 `kind` 区分（以后的事件触发会是新的 `kind`，旧端不认识的整条跳过）：
   - `{"kind":"cron","expr":"…"}`：5 段标准 cron（分 时 日 月 周，周 0 或 7 都是周日，支持 `*`、`,`、`-`、`/`），按**电脑的本地时区**。
   - `{"kind":"at","ms":…}`：一次性触发的 Unix 毫秒。
-- `worker=null`：每次触发开一个新 Worker，`title` 是「<任务标题> · MM-dd HH:mm」，`worker.state` 带 `schedule`。`worker` 非空：每次往那个 Worker `worker.send` 这条 `prompt`（正在跑一轮就排队）；那个 Worker 已经 `archived` / `failed` / 不存在 → 这次不跑，记 `last_error`。
+- `mode`：`new` / `same`，缺省 `new`（旧手机不带这个字段）。
+  - `new`：每次触发开一个新 Worker，`title` 是「<任务标题> · MM-dd HH:mm」，`worker.state` 带 `schedule`。只保留最近 `keep` 个这条任务开出来、未归档的 Worker：每次新开之后，更早的自动归档（和手动归档一样连子孙一起收掉）。这条任务本身不建空闲 Worker，它就是新开 Worker 的入口。
+  - `same`：每次触发把 `prompt` 发到同一个 Worker（正在跑一轮就排队）。`worker` 非空就用那个 Worker；`worker=null` 时 `schedule.set` 立即建一个默认 Worker：标题 = 任务标题、状态 `idle`、没有 session、不起 agent 进程、`worker.state.schedule` 标记这条任务；它的 id 写回 `worker` 并随 `schedule.list` 返回，同时发一条 `worker.state`。同一 `id` 再次 `set` 且 `worker` 仍为空时，如果旧任务是 `same` 且它的 Worker 行还在（归档/失败也算），沿用那个 Worker、不重复建；只有旧 Worker 已被删除才新建。第一次触发时才走 `ensure_ready` 拉起进程并 `session/new`，之后一直续在这个 Worker 上。
+- `keep`：`new` 模式保留的最近 Worker 数，整数 1..=50，缺省 3；只对 `new` 有意义。越界 → `op.error bad_request`。
+- `worker`：`same` 模式的固定目标；`new` 模式下无意义。目标 Worker 已经 `archived` / `failed` / 不存在 → 这次不跑，记 `last_error`。
+- 兼容：旧手机不发 `mode` / `keep` 时按 `new` / 3 处理；旧手机带了非空 `worker` 的任务按 `same` 处理（旧语义就是把 prompt 发到那个 Worker）。
 - `enabled=false`：保留但不触发。
+- 删除任务（`schedule.delete`）不删 `same` 模式的默认 Worker，用户还能继续看它的结果。
 
-`schedule.list.schedules[]` 元素（设备 → 手机）= 上面的对象 + `{"next_run":ms|null,"last_run":ms|null,"last_worker":"w_…"|null,"last_error":str|null}`，按 `id` 排序。
+`schedule.list.schedules[]` 元素（设备 → 手机）= 上面的对象（含 `mode` / `keep` / 生效后的 `worker`）+ `{"next_run":ms|null,"last_run":ms|null,"last_worker":"w_…"|null,"last_error":str|null}`，按 `id` 排序。
 
 **请求与结果**：`schedule.set` / `schedule.delete` / `schedule.run` 成功回 `schedule.list {req, schedules}`，失败回 `op.error {req, code, message}`：
-- `bad_request`：cron 解析不了、`at` 的时刻已经过去、`agent` 不认识、`id` 不存在（delete / run）。
+- `bad_request`：cron 解析不了、`at` 的时刻已经过去、`agent` 不认识、`keep` 不在 1..=50、`id` 不存在（delete / run）。
 - `out_of_scope`：`cwd` 不在 roots 之下（同 §7.8）。
 
 **触发规则**：

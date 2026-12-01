@@ -14,7 +14,7 @@ pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 /// 每个 user 最多绑定的设备数。
-pub const MAX_DEVICES_PER_USER: usize = 5;
+pub const MAX_DEVICES_PER_USER: usize = 10;
 
 /// 签名时间戳允许的最大偏差（毫秒）。
 pub const MAX_CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
@@ -270,6 +270,24 @@ pub enum Trigger {
     At { ms: i64 },
 }
 
+/// 定时任务每次触发怎么开跑（§7.9）。
+///
+/// 只有两种语义，手机用 `mode` 字段下发；旧手机不带这个字段时按 [`ScheduleMode::New`] 处理。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleMode {
+    /// 每次触发开一个新 Worker，只保留最近 `keep` 个未归档的，更早的自动归档。
+    #[default]
+    New,
+    /// 每次触发都发到同一个 Worker（`worker` 指向它；`schedule.set` 时为空会建默认 Worker）。
+    Same,
+}
+
+/// `keep` 的缺省值：新开的定时任务保留最近 3 个 Worker。
+fn default_keep() -> u32 {
+    3
+}
+
 /// 一条定时任务（手机下发的部分，§7.9）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Schedule {
@@ -281,9 +299,15 @@ pub struct Schedule {
     pub prompt: String,
     pub trigger: Trigger,
     pub enabled: bool,
-    /// 非空：每次往这个 Worker 续一轮；空：每次开新 Worker
+    /// 非空：`same` 模式下每次往这个 Worker 续一轮；`new` 模式下无意义
     #[serde(default)]
     pub worker: Option<String>,
+    /// 触发方式；旧手机不带时按 `new`（每次新开 Worker）处理
+    #[serde(default)]
+    pub mode: ScheduleMode,
+    /// `new` 模式保留的最近 Worker 数，范围 1..=50；只对 `new` 有意义
+    #[serde(default = "default_keep")]
+    pub keep: u32,
 }
 
 /// `schedule.list` 的一项：定时任务 + daemon 维护的运行情况。
@@ -1063,5 +1087,39 @@ mod tests {
             .unwrap(),
             serde_json::json!({"type":"worker.spawn","worker":"w_1","agent":"a","cwd":"/","title":"t","prompt":"p","parent":null})
         );
+    }
+
+    /// 定时任务的 mode / keep（§7.9）：旧手机不发这两个字段时按 new / 3 解析；
+    /// 新手机显式下发时原样往返。
+    #[test]
+    fn schedule_mode_and_keep_are_backward_compatible() {
+        let old: Msg = serde_json::from_value(serde_json::json!({
+            "type":"schedule.set","req":"r_old",
+            "schedule":{"id":"s_1","title":"晨报","agent":"a","cwd":"/","prompt":"p",
+                        "trigger":{"kind":"cron","expr":"0 9 * * *"},"enabled":true,"worker":"w_1"}
+        }))
+        .unwrap();
+        let Msg::ScheduleSet { schedule, .. } = old else { panic!("应是 schedule.set") };
+        assert_eq!(schedule.mode, ScheduleMode::New, "旧手机缺 mode 按 new 解析");
+        assert_eq!(schedule.keep, 3, "旧手机缺 keep 按 3 解析");
+        assert_eq!(schedule.worker.as_deref(), Some("w_1"));
+
+        let same = Schedule {
+            id: "s_2".into(),
+            title: "晨报".into(),
+            agent: "a".into(),
+            cwd: "/".into(),
+            prompt: "p".into(),
+            trigger: Trigger::Cron { expr: "0 9 * * *".into() },
+            enabled: true,
+            worker: Some("w_2".into()),
+            mode: ScheduleMode::Same,
+            keep: 5,
+        };
+        let wire = serde_json::to_value(&same).unwrap();
+        assert_eq!(wire["mode"], "same");
+        assert_eq!(wire["keep"], 5);
+        let back: Schedule = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, same);
     }
 }

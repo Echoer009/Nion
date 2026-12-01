@@ -1555,6 +1555,8 @@ mod tests {
             trigger: Trigger::Cron { expr: "0 9 * * *".into() },
             enabled: true,
             worker: None,
+            mode: nion_agent_protocol::ScheduleMode::New,
+            keep: 3,
         };
 
         hub.handle(Msg::ScheduleSet {
@@ -1590,6 +1592,237 @@ mod tests {
         assert_eq!(run["schedules"][0]["last_worker"], state["worker"]);
         assert!(run["schedules"][0]["last_error"].is_null());
         assert_eq!(run["schedules"][0]["next_run"], next, "手动跑不改下次时间");
+    }
+
+    /// `new` 模式（默认）每次触发新开一个 Worker，只保留最近 keep 个未归档的：
+    /// 第 4 次触发后最早那个自动归档，剩下的 3 个都还活着。
+    #[tokio::test]
+    async fn schedule_new_mode_archives_workers_beyond_keep() {
+        use nion_agent_protocol::{Schedule, ScheduleMode, Trigger};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let hub = hub_with_fake(dir.path(), &root);
+        hub.handle(Msg::ScheduleSet {
+            req: "r_set".into(),
+            schedule: Schedule {
+                id: "s_new".into(),
+                title: "巡检".into(),
+                agent: "fake".into(),
+                cwd: root.to_string_lossy().into_owned(),
+                prompt: "hi".into(),
+                trigger: Trigger::Cron { expr: "0 9 * * *".into() },
+                enabled: true,
+                worker: None,
+                mode: ScheduleMode::New,
+                keep: 3,
+            },
+        })
+        .await;
+
+        // 连跑 4 次，每次都等这一轮结束再跑下一次，Archive 就不会撞上还在启动的 Worker。
+        let mut spawned = Vec::new();
+        for i in 0..4 {
+            let req = format!("r_run_{i}");
+            hub.handle(Msg::ScheduleRun { req: req.clone(), id: "s_new".into() }).await;
+            let msgs = messages(&hub);
+            let run = msgs
+                .iter()
+                .find(|m| m["type"] == "schedule.list" && m["req"] == req)
+                .expect("每次手动触发都应回任务列表");
+            let worker = run["schedules"][0]["last_worker"].as_str().expect("new 模式应开新 Worker").to_string();
+            let wait_id = worker.clone();
+            wait_until(&hub, "这一轮跑完", move |m| {
+                m.iter().any(|x| x["type"] == "worker.state" && x["worker"] == wait_id && x["state"] == "idle")
+            })
+            .await;
+            spawned.push(worker);
+        }
+
+        // 第 4 次触发把最早的归档掉，留下最近 3 个。
+        let first = spawned[0].clone();
+        let wait_id = first.clone();
+        wait_until(&hub, "最早的 Worker 被自动归档", move |m| {
+            m.iter().any(|x| x["type"] == "worker.state" && x["worker"] == wait_id && x["state"] == "archived")
+        })
+        .await;
+
+        let rows = hub.ctx.store.load_workers().unwrap();
+        let mut mine: Vec<_> = rows.iter().filter(|w| w.schedule.as_deref() == Some("s_new")).collect();
+        mine.sort_by(|a, b| a.sort.cmp(&b.sort).then_with(|| a.id.cmp(&b.id)));
+        let active: Vec<_> = mine.iter().filter(|w| w.state != WorkerState::Archived).map(|w| w.id.as_str()).collect();
+        assert_eq!(active.len(), 3, "new 模式只保留最近 keep 个未归档 Worker");
+        assert_eq!(active, spawned[1..].iter().map(String::as_str).collect::<Vec<_>>());
+        let oldest = mine.iter().find(|w| w.id == spawned[0]).expect("最早的 Worker 行还在");
+        assert_eq!(oldest.state, WorkerState::Archived);
+    }
+
+    /// `same` 模式：`schedule.set` 不带 worker 时立刻建一个任务标题的默认 Worker（idle、无 session、不起进程），
+    /// `schedule.list` 带回它的 id，之后两次触发都发到它。
+    #[tokio::test]
+    async fn schedule_same_mode_creates_and_reuses_default_worker() {
+        use nion_agent_protocol::{Schedule, ScheduleMode, Trigger};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let hub = hub_with_fake(dir.path(), &root);
+        hub.handle(Msg::ScheduleSet {
+            req: "r_set".into(),
+            schedule: Schedule {
+                id: "s_same".into(),
+                title: "晨报".into(),
+                agent: "fake".into(),
+                cwd: root.to_string_lossy().into_owned(),
+                prompt: "hi".into(),
+                trigger: Trigger::Cron { expr: "0 9 * * *".into() },
+                enabled: true,
+                worker: None,
+                mode: ScheduleMode::Same,
+                keep: 3,
+            },
+        })
+        .await;
+
+        let msgs = messages(&hub);
+        let list = msgs
+            .iter()
+            .find(|m| m["type"] == "schedule.list" && m["req"] == "r_set")
+            .expect("schedule.set 应回任务列表");
+        let default = list["schedules"][0]["worker"].as_str().expect("same 模式必须带回默认 Worker").to_string();
+        assert_eq!(list["schedules"][0]["mode"], "same");
+        assert_eq!(list["schedules"][0]["keep"], 3);
+        let state = msgs
+            .iter()
+            .find(|m| m["type"] == "worker.state" && m["worker"] == default)
+            .expect("默认 Worker 要立刻发一条 worker.state");
+        assert_eq!(state["state"], "idle");
+        assert_eq!(state["schedule"], "s_same");
+        assert_eq!(state["title"], "晨报");
+        assert!(state["session_id"].is_null(), "默认 Worker 只是空行，不建会话");
+
+        // 两次触发都落到同一个 Worker：用 user 块计数确认 prompt 真的发了两次。
+        for round in 1usize..=2 {
+            let req = format!("r_run_{round}");
+            hub.handle(Msg::ScheduleRun { req: req.clone(), id: "s_same".into() }).await;
+            let msgs = messages(&hub);
+            let run = msgs
+                .iter()
+                .find(|m| m["type"] == "schedule.list" && m["req"] == req)
+                .expect("手动触发应回任务列表");
+            assert_eq!(run["schedules"][0]["last_worker"], default);
+            let wait_id = default.clone();
+            wait_until(&hub, "默认 Worker 收到这一轮的 prompt", move |m| {
+                m.iter()
+                    .filter(|x| {
+                        x["type"] == "worker.event"
+                            && x["worker"] == wait_id
+                            && x["kind"] == "user"
+                            && x["text"] == "hi"
+                    })
+                    .count()
+                    >= round
+            })
+            .await;
+        }
+        // 第一次触发时才拉起进程并 session/new。
+        let row = hub.ctx.store.load_worker(&default).unwrap().expect("默认 Worker 行还在");
+        assert!(row.session_id.is_some());
+    }
+
+    /// `same` 模式用空 worker 再次 `set`（比如只改标题）：沿用旧任务还在的默认 Worker，
+    /// workers 表里属于这条任务的行仍只有 1 条、`schedule.list` 的 worker 不变；
+    /// 只有旧 Worker 被删掉后才新建一个。
+    #[tokio::test]
+    async fn schedule_same_mode_reuses_existing_default_worker() {
+        use nion_agent_protocol::{Schedule, ScheduleMode, Trigger};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let hub = hub_with_fake(dir.path(), &root);
+        let base = Schedule {
+            id: "s_reuse".into(),
+            title: "晨报".into(),
+            agent: "fake".into(),
+            cwd: root.to_string_lossy().into_owned(),
+            prompt: "hi".into(),
+            trigger: Trigger::Cron { expr: "0 9 * * *".into() },
+            enabled: true,
+            worker: None,
+            mode: ScheduleMode::Same,
+            keep: 3,
+        };
+        hub.handle(Msg::ScheduleSet { req: "r1".into(), schedule: base.clone() }).await;
+        let msgs = messages(&hub);
+        let first = msgs
+            .iter()
+            .find(|m| m["type"] == "schedule.list" && m["req"] == "r1")
+            .unwrap()["schedules"][0]["worker"]
+            .as_str()
+            .expect("第一次 set 应建默认 Worker")
+            .to_string();
+
+        // 第二次 set：worker 仍为空，只改标题 —— 必须沿用同一个 Worker。
+        hub.handle(Msg::ScheduleSet {
+            req: "r2".into(),
+            schedule: Schedule { title: "晨报（改）".into(), ..base.clone() },
+        })
+        .await;
+        let msgs = messages(&hub);
+        let second = msgs
+            .iter()
+            .find(|m| m["type"] == "schedule.list" && m["req"] == "r2")
+            .expect("第二次 set 应回任务列表");
+        assert_eq!(second["schedules"][0]["worker"], first, "worker 留空时必须沿用旧默认 Worker");
+        assert_eq!(second["schedules"][0]["title"], "晨报（改）");
+        let rows: Vec<_> =
+            hub.ctx.store.load_workers().unwrap().into_iter().filter(|w| w.schedule.as_deref() == Some("s_reuse")).collect();
+        assert_eq!(rows.len(), 1, "重复 set 不能多建默认 Worker");
+        assert_eq!(rows[0].id, first);
+
+        // 默认 Worker 被删掉（用户在手机上删了它）后再 set：这次才新建。
+        hub.ctx.store.delete_worker(&first).unwrap();
+        hub.handle(Msg::ScheduleSet { req: "r3".into(), schedule: base }).await;
+        let msgs = messages(&hub);
+        let third = msgs
+            .iter()
+            .find(|m| m["type"] == "schedule.list" && m["req"] == "r3")
+            .unwrap()["schedules"][0]["worker"]
+            .as_str()
+            .expect("旧 Worker 已删时应新建默认 Worker")
+            .to_string();
+        assert_ne!(third, first);
+        let rows = hub.ctx.store.load_workers().unwrap();
+        let mine: Vec<_> = rows.iter().filter(|w| w.schedule.as_deref() == Some("s_reuse")).collect();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].id, third);
+    }
+
+    /// `keep` 只接受 1..=50，越界在 `schedule.set` 就回 `bad_request`，不会落库。
+    #[tokio::test]
+    async fn schedule_keep_out_of_range_is_bad_request() {
+        use nion_agent_protocol::{Schedule, ScheduleMode, Trigger};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let hub = hub_with_fake(dir.path(), &root);
+        let schedule = Schedule {
+            id: "s_keep".into(),
+            title: "巡检".into(),
+            agent: "fake".into(),
+            cwd: root.to_string_lossy().into_owned(),
+            prompt: "hi".into(),
+            trigger: Trigger::Cron { expr: "0 9 * * *".into() },
+            enabled: true,
+            worker: None,
+            mode: ScheduleMode::New,
+            keep: 3,
+        };
+        for (req, keep) in [("r_zero", 0u32), ("r_big", 51u32)] {
+            hub.handle(Msg::ScheduleSet { req: req.into(), schedule: Schedule { keep, ..schedule.clone() } }).await;
+            let msgs = messages(&hub);
+            let error = msgs
+                .iter()
+                .find(|m| m["type"] == "op.error" && m["req"] == req)
+                .expect("keep 越界必须回 op.error");
+            assert_eq!(error["code"], "bad_request");
+        }
+        assert!(hub.ctx.store.load_schedules().unwrap().is_empty(), "校验失败不落库");
     }
 
     /// 模拟 daemon 重启后留下的 Worker 行。

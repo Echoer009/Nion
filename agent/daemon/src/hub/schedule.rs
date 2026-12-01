@@ -9,11 +9,14 @@ use std::time::Duration;
 use chrono::{Local, TimeZone};
 use croner::parser::{CronParser, Seconds, Year};
 use croner::Cron;
-use nion_agent_protocol::{now_ms, Msg, OpErrorCode, Schedule, ScheduleInfo, Trigger, WorkerState};
+use nion_agent_protocol::{
+    now_ms, Msg, OpErrorCode, Schedule, ScheduleInfo, ScheduleMode, Trigger, WorkerState,
+};
 
-use super::{Hub, NewWorker};
+use super::{state_msg, Hub, NewWorker};
 use crate::peer;
 use crate::process;
+use crate::store::WorkerRow;
 use crate::worker::WorkerCmd;
 
 /// 调度循环最长睡这么久就醒来看一眼：电脑睡眠 / 改系统时间之后，单靠 sleep 到点不可靠。
@@ -111,11 +114,13 @@ impl Hub {
         }
     }
 
-    /// 真正开跑：开新 Worker 或往已有 Worker 发一句，返回跑在哪个 Worker 上。
+    /// 真正开跑：`same` 模式往固定 Worker 发一句，`new` 模式开新 Worker，返回跑在哪个 Worker 上。
     ///
     /// 开新 Worker 之前先看 agent 可不可用：不可用的原因要记进 `last_error` 给手机看，
     /// 而 `spawn` 只会把失败写成那个 Worker 的状态。
     async fn start_run(self: &Arc<Self>, s: &Schedule, now: i64) -> Result<String, String> {
+        // 目标 Worker 非空就续到它（`same` 模式的正常路径，也是旧库里只有 worker 没有 mode 的任务的兼容路径）；
+        // `same` 模式却找不到目标 Worker 属于数据坏了，这次不跑并记 last_error。
         if let Some(worker) = &s.worker {
             let row = self
                 .ctx
@@ -128,6 +133,9 @@ impl Hub {
             }
             self.dispatch(worker, WorkerCmd::Send { text: s.prompt.clone(), images: Vec::new() }).await;
             return Ok(worker.clone());
+        }
+        if s.mode == ScheduleMode::Same {
+            return Err("same 模式的任务没有默认 Worker".to_string());
         }
 
         if self.probes.lock().unwrap().is_empty() {
@@ -161,13 +169,42 @@ impl Hub {
             keep: true,
         })
         .await;
+        // 新 Worker 行已经落盘：把这条任务留下、未归档的 Worker 按新旧排一遍，超出 keep 的从最旧的开始归档。
+        // 归档走现成的 `Hub::archive`，子孙一起收掉，手机照常收到 archived 状态。
+        self.archive_excess_scheduled(&s.id, s.keep);
         Ok(worker)
     }
 
-    /// `schedule.set`：校验 → 规范化 cwd → 算下次时间 → 落盘（保留原来的运行记录）。
+    /// 把一条 `new` 模式任务开出来、还没归档的 Worker 只保留最近 `keep` 个，更早的归档。
+    ///
+    /// 「新旧」用顶层 Worker 的 `sort` 判断：`next_sort` 每次发一个更大的值，所以 sort 越小越早。
+    /// 排序时同 sort 用 id 兜底，保证同一批数据每次选出来的人都一样。
+    fn archive_excess_scheduled(&self, schedule: &str, keep: u32) {
+        let Ok(rows) = self.ctx.store.load_workers() else { return };
+        let mut mine: Vec<WorkerRow> = rows
+            .into_iter()
+            .filter(|w| w.schedule.as_deref() == Some(schedule) && w.state != WorkerState::Archived)
+            .collect();
+        mine.sort_by(|a, b| a.sort.cmp(&b.sort).then_with(|| a.id.cmp(&b.id)));
+        let keep = keep as usize;
+        if mine.len() <= keep {
+            return;
+        }
+        // 只归档最早的那几个；刚开出来的 Worker sort 最大，永远留在保留集合里。
+        let excess = mine.len() - keep;
+        for row in mine.into_iter().take(excess) {
+            self.archive(&row.id);
+        }
+    }
+
+    /// `schedule.set`：校验 → 规范化 cwd →（same 模式补默认 Worker）→ 算下次时间 → 落盘（保留原来的运行记录）。
     pub(super) async fn set_schedule(&self, mut s: Schedule) -> Result<(), (OpErrorCode, String)> {
         let bad = |m: String| (OpErrorCode::BadRequest, m);
         let now = now_ms();
+        // keep 只约束 new 模式的保留数量；范围写死在协议里，越界直接拒绝，免得库里的值被后续归档逻辑误用。
+        if !(1..=50).contains(&s.keep) {
+            return Err(bad(format!("keep 只能在 1 到 50 之间，收到 {}", s.keep)));
+        }
         match &s.trigger {
             Trigger::Cron { expr } => {
                 parse_cron(expr).map_err(bad)?;
@@ -185,6 +222,11 @@ impl Hub {
         let cwd = process::validate_cwd(&s.cwd, &self.ctx.cfg().roots)
             .map_err(|e| (OpErrorCode::OutOfScope, format!("{e:#}")))?;
         s.cwd = cwd.to_string_lossy().into_owned();
+        // 兼容旧手机 / 旧库：只带了 worker 没带 mode 的任务，旧语义就是“每次发到那个 Worker”，按 same 处理。
+        // 反之 new 模式不需要 worker，手机要新开 Worker 清空 worker 即可。
+        if s.worker.is_some() {
+            s.mode = ScheduleMode::Same;
+        }
 
         let old = self
             .ctx
@@ -193,13 +235,63 @@ impl Hub {
             .map_err(|e| (OpErrorCode::Io, format!("{e:#}")))?
             .into_iter()
             .find(|o| o.schedule.id == s.id);
-        let info = ScheduleInfo {
+        // same 模式整体替换时手机可能把 worker 传空（编辑表单只改标题等）：先看旧任务是不是 same、
+        // 它原来的固定 Worker 还在不在（归档 / 失败也算还在，交给 start_run 记 last_error）。
+        // 在就沿用，避免每次保存都多建一个空跑不起来的默认 Worker；只有新任务或旧 Worker 已被删才新建。
+        let reusable_worker = old
+            .as_ref()
+            .filter(|o| o.schedule.mode == ScheduleMode::Same)
+            .and_then(|o| o.schedule.worker.clone())
+            .filter(|worker| matches!(self.ctx.store.load_worker(worker), Ok(Some(_))));
+        let mut info = ScheduleInfo {
             next_run: next_run(&s, now),
             last_run: old.as_ref().and_then(|o| o.last_run),
             last_worker: old.as_ref().and_then(|o| o.last_worker.clone()),
             last_error: old.and_then(|o| o.last_error),
             schedule: s,
         };
+
+        // same 模式必须有一个固定目标：能沿用旧的就沿用，否则现在建一个属于这条任务的默认 Worker。
+        // 只落一行 idle、没有 session、不起 agent 进程；第一次触发时 worker.send 会走 revive →
+        // ensure_ready 拉起进程并 session/new，之后就一直续在这个 Worker 上。
+        // 行里带 `schedule` 标记，手机列表把它归到这条任务下；删任务时不删它（用户还要看结果）。
+        if info.schedule.mode == ScheduleMode::Same && info.schedule.worker.is_none() {
+            if let Some(worker) = reusable_worker {
+                info.schedule.worker = Some(worker);
+            } else {
+                let row = WorkerRow {
+                    id: peer::new_id("w_"),
+                    agent: info.schedule.agent.clone(),
+                    cwd: info.schedule.cwd.clone(),
+                    // 默认 Worker 的标题就是任务标题本身（不是每次触发那种带时间的标题）
+                    title: info.schedule.title.clone(),
+                    state: WorkerState::Idle,
+                    session_id: None,
+                    queue: Vec::new(),
+                    needs_reload: false,
+                    detail: None,
+                    origin: None,
+                    schedule: Some(info.schedule.id.clone()),
+                    replay: false,
+                    // 定时任务开的都是顶层 Worker（§7.10）
+                    parent: None,
+                    parent_device: None,
+                    depth: 0,
+                    keep: true,
+                    sort: self
+                        .ctx
+                        .store
+                        .next_sort(None)
+                        .map_err(|e| (OpErrorCode::Io, format!("{e:#}")))?,
+                    archived_at: None,
+                };
+                self.ctx.store.save_worker(&row).map_err(|e| (OpErrorCode::Io, format!("{e:#}")))?;
+                info.schedule.worker = Some(row.id.clone());
+                // 手机列表要立刻出现这个 Worker（它就是这条任务的入口）
+                self.ctx.emit(&state_msg(&row, WorkerState::Idle, None, None));
+            }
+        }
+
         self.ctx.store.save_schedule(&info).map_err(|e| (OpErrorCode::Io, format!("{e:#}")))?;
         self.schedule_wake.notify_one();
         Ok(())
@@ -262,6 +354,8 @@ mod tests {
             trigger: Trigger::Cron { expr: "30 9 * * *".into() },
             enabled: true,
             worker: None,
+            mode: ScheduleMode::New,
+            keep: 3,
         };
         let start = Local.with_ymd_and_hms(2026, 11, 27, 9, 30, 0).unwrap().timestamp_millis();
         let expected = Local.with_ymd_and_hms(2026, 11, 28, 9, 30, 0).unwrap().timestamp_millis();

@@ -371,9 +371,9 @@ async fn pair_claim_covers_not_found_claimed_and_expired() {
     assert_eq!(code(&err), "expired");
 }
 
-/// 每个 user 最多 5 台；claim 自己已绑的不占名额。
+/// 每个 user 最多 MAX_DEVICES_PER_USER 台；claim 自己已绑的不占名额。
 #[tokio::test]
-async fn pair_device_limit_is_five_and_reclaim_does_not_count() {
+async fn pair_device_limit_and_reclaim_does_not_count() {
     let relay = TestRelay::start(None, 20_000).await;
     let user = relay.peer(Identity::generate(Role::User));
     let mut devices = Vec::new();
@@ -383,9 +383,9 @@ async fn pair_device_limit_is_five_and_reclaim_does_not_count() {
         devices.push(device);
     }
 
-    // 第 6 台被拒。
-    let sixth = relay.peer(Identity::generate(Role::Device));
-    let pair_id = offer_from(&sixth).await;
+    // 超出上限的那台被拒。
+    let extra = relay.peer(Identity::generate(Role::Device));
+    let pair_id = offer_from(&extra).await;
     let (status, err) = user.call("POST", "/v2/pair/claim", Some(&json!({"pair_id": pair_id}))).await;
     assert_eq!(status, reqwest::StatusCode::CONFLICT);
     assert_eq!(code(&err), "device_limit");
